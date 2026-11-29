@@ -136,11 +136,15 @@ GO
    measured on the same copy after this script): any other text - a later script's version that kept the words
    'script 128' included - stops the script, so running it again never overwrites a later change. The two objects only
    read (fn_PayrollReadiness, copied per run, and production's supplemental generator, whose totals are copied) have no
-   such escape. */
+   such escape.
+   The supplemental generator has two known versions: the repository's (the stand-in's, by its hash) and the one the live
+   server really holds, an older one the repository never had (29 Nov 2026: same parameters, no employer-cost totals, a
+   note on every payslip). The live one is recognised by two texts of its own (Alt1, Alt2); this script only adds lines
+   to the payslips it makes and totals them again with the repository's statements, which give the same figures. */
 DECLARE @stale NVARCHAR(MAX) = NULL;
 DECLARE @g TABLE (Obj NVARCHAR(128) NOT NULL, FromScript VARCHAR(12) NOT NULL, Params NVARCHAR(400) NOT NULL,
                   Text1 NVARCHAR(200) NOT NULL, Text2 NVARCHAR(200) NULL, Hash VARBINARY(32) NULL, Redefined BIT NOT NULL,
-                  Own128 VARBINARY(32) NULL);
+                  Own128 VARBINARY(32) NULL, Alt1 NVARCHAR(200) NULL, Alt2 NVARCHAR(200) NULL);
 INSERT INTO @g (Obj, FromScript, Params, Text1, Text2, Hash, Redefined) VALUES
  (N'payroll.usp_PayrollRun_Generate', '117', N'|@PayrollRunId|@ActedByUserId|@AsOfDate|',
      N'%script 117: THE HOURS OF A DAY COME FROM THE SHIFTS%', N'%QA3 PAY-5: what every payslip was computed from%',
@@ -166,6 +170,10 @@ INSERT INTO @g (Obj, FromScript, Params, Text1, Text2, Hash, Redefined) VALUES
  (N'payroll.usp_PayrollRun_Create', '124', N'|@PeriodYearMonth|@CreatedByUserId|@Notes|@RunType|@AsOfDate|',
      N'%usp_PayrollRun_AssertReady @PeriodYearMonth = @PeriodYearMonth%', N'%script 124%', NULL, 0);
 /* this script's own bodies (the -- OWN128 -- values are measured after every change to one of them) */
+/* the live server's own supplemental generator (see above) */
+UPDATE @g SET Alt1 = N'%/* totals + comparable net (same shape as the primary) */%',
+              Alt2 = N'%Off-cycle payment. Statutory contributions are not computed on supplemental runs.%'
+WHERE Obj = N'payroll.usp_PayrollRun_GenerateSupplemental';
 UPDATE g SET Own128 = o.H
 FROM @g g JOIN (VALUES
  (N'payroll.usp_PayrollRun_Generate',     0xB024A47EC8952C6F01E3729D9673D769386DF968ED13DBFC2B5292420CCDAF51 /* OWN128 Generate */),
@@ -182,6 +190,8 @@ WHERE OBJECT_ID(g.Obj) IS NULL
    OR EXISTS (SELECT 1 FROM sys.parameters p WHERE p.object_id = OBJECT_ID(g.Obj) AND p.parameter_id > 0
               AND CHARINDEX(N'|' + p.name + N'|', g.Params) = 0)
    OR (NOT (g.Redefined = 1 AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) = g.Own128)
+       AND NOT (g.Alt1 IS NOT NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') LIKE g.Alt1
+                AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') LIKE g.Alt2)
        AND (ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text1
             OR (g.Text2 IS NOT NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text2)
             OR (g.Hash IS NOT NULL AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) <> g.Hash)));
@@ -2306,7 +2316,11 @@ BEGIN
         UPDATE ps SET
             NetPrimary = CASE WHEN ps.NetUsd = 0 THEN 0 ELSE ISNULL(payroll.fn_ToPrimary(@PayrollRunId, ps.NetUsd, 'USD'), 0) END
                        + CASE WHEN ps.NetLbp = 0 THEN 0 ELSE ISNULL(payroll.fn_ToPrimary(@PayrollRunId, ps.NetLbp, 'LBP'), 0) END,
-            Notes = IIF(ps.NetUsd < 0 OR ps.NetLbp < 0, N'NEGATIVE NET - review deductions.', NULL)
+            /* the warning as the repository's generator writes it; the live server's generator writes its own note on
+               every payslip ("Off-cycle payment..."), which stays unless the net is now negative */
+            Notes = CASE WHEN ps.NetUsd < 0 OR ps.NetLbp < 0 THEN N'NEGATIVE NET - review deductions.'
+                         WHEN ps.Notes = N'NEGATIVE NET - review deductions.' THEN NULL
+                         ELSE ps.Notes END
         FROM payroll.PAYSLIP ps
         WHERE ps.PayrollRunId=@PayrollRunId;
 

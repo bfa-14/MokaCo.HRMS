@@ -128,7 +128,9 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'script 128 (lock order)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt')), N'')) > 0
                                                        AND OBJECT_ID('payroll.usp_LineEdit_LockRun') IS NOT NULL
                                                        AND COL_LENGTH('payroll.PAYSLIP_LINE_EDIT', 'SourceLimitAtApproval') IS NOT NULL, 1, 0),
-       N'usp_LineEdit_GetForPayslip; script 128 in Generate, fn_PayslipInputs, Approve, AssertReady, usp_SisPosting_Costs and SetExempt');
+       N'usp_LineEdit_GetForPayslip; script 128 in Generate, fn_PayslipInputs, Approve, AssertReady, usp_SisPosting_Costs and SetExempt'),
+ (129, N'129_live_role_checks_full_access.sql',    IIF(EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'MokaCo129'), 1, 0),
+       N'the database mark MokaCo129 (the live server''s own SendToReview, salary and cancel checks let the Owner and Admin pass)');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),
