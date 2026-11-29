@@ -61,7 +61,8 @@ public class PayslipLineEditRequest
 {
     public string? SourceType { get; set; }
     public int? SourceId { get; set; }
-    public int ComponentTypeId { get; set; }
+    /// <summary>Null when the body leaves it out: the procedure then says which line is missing (never "no longer on the payslip").</summary>
+    public int? ComponentTypeId { get; set; }
     public string? CurrencyCode { get; set; }
     public int? LineEditId { get; set; }
     public decimal? SeenAmount { get; set; }
@@ -72,7 +73,8 @@ public class PayslipLineEditRequest
 /// <summary>POST runs/{id}/employees/{employeeId}/lines: a line added by hand.</summary>
 public class PayslipLineAddRequest
 {
-    public int ComponentTypeId { get; set; }
+    /// <summary>Null when the body leaves it out: the procedure asks for the type of the line.</summary>
+    public int? ComponentTypeId { get; set; }
     public decimal? Amount { get; set; }
     public string? CurrencyCode { get; set; }
     /// <summary>Counts for NSSF and income tax; null = the way the generator counts that kind of line.</summary>
@@ -131,8 +133,13 @@ public class RunChangeSummary
     public string? BasisReason { get; set; }
     public string? BasisSetByName { get; set; }
     public DateTime? BasisSetAtUtc { get; set; }
-    /// <summary>The person who set the run's basis is paid by this run (red for the Owner).</summary>
+    /// <summary>The person who set the run's basis is paid by this run (a grey note for the Owner).</summary>
     public bool BasisSetByIsPaid { get; set; }
+    /// <summary>
+    /// ...and gained from it: they are on full salary in this run and attendance would have deducted something from their
+    /// own payslip (payroll.fn_PayBasis_FullWaives). Red for the Owner; otherwise the routine run basis stays neutral.
+    /// </summary>
+    public bool BasisSetByGains { get; set; }
     public int FullCount { get; set; }
     public int OwnBasisCount { get; set; }
     public int EditCount { get; set; }

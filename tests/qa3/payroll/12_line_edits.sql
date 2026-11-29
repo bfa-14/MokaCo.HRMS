@@ -837,6 +837,64 @@ IF @@TRANCOUNT > 0 ROLLBACK TRAN;
 IF @fails > 0 RAISERROR('12: block C9c failed.', 16, 1);
 GO
 
+/* ======== C14. from the second review of 128: an edit that matches no line at approval is named in the approval's event;
+             the person who put the run on full salary and is paid by it gained from it only when attendance would have
+             deducted something from them (payroll.fn_PayBasis_FullWaives: red for the Owner, otherwise a grey note); the
+             open runs of a person set to "No salary, attendance or roster" are locked before the clean-up (the block in
+             script 124's procedure); 0 as the component type is "no type" (the refusals come last) ======== */
+DECLARE @fails INT = 0, @E INT, @Hr INT, @Owner INT, @Phone INT, @Bonus INT, @Adv INT, @B INT, @May INT, @Edit INT, @x NVARCHAR(2048),
+        @y NVARCHAR(2048), @Unpaid INT, @Ri INT, @WD INT, @RT INT;
+DECLARE @r TABLE (PayrollRunId INT, EmployeeId INT, LineEditId INT);
+BEGIN TRAN;
+EXEC #qa3_12_setup @E OUTPUT, @Hr OUTPUT, @Owner OUTPUT, @Phone OUTPUT, @Bonus OUTPUT, @Adv OUTPUT, @B OUTPUT;
+EXEC #qa3_12_run '2099-05', '2099-06-02', @May OUTPUT;
+/* the bonus edited, then its adjustment withdrawn: the edit is kept, matches no line, never blocks */
+EXEC #qa3_12_edit @May, @E, 'Adjustment', NULL, @Bonus, 120, @Hr, @Edit OUTPUT;
+DELETE FROM payroll.PAYROLL_ADJUSTMENT WHERE EmployeeId = @E AND TargetPeriod = '2099-05';
+/* HR is the person E: HR puts the whole run on full salary (allowed: it is not one person's pay) */
+UPDATE hr.EMPLOYEE SET UserId = NULL WHERE UserId = @Hr;
+UPDATE hr.EMPLOYEE SET UserId = @Hr WHERE EmployeeId = @E;
+INSERT INTO @r EXEC payroll.usp_PayBasis_SetRun @PayrollRunId = @May, @PayBasis = 'Full', @Reason = N'QA3 the whole month on full salary', @ActedByUserId = @Hr;
+EXEC #qa3_12_gen @May, '2099-06-02';
+IF (SELECT [State] FROM payroll.fn_LineEdit_ForRun(@May) WHERE LineEditId = @Edit) <> 'NotApplied'
+    BEGIN SET @fails += 1; RAISERROR('12 C14: the bonus edit with no adjustment left does not read as not applied.', 16, 1); END
+/* nothing attendance would have deducted from E this month: full salary gave HR nothing */
+IF (SELECT Waives FROM payroll.fn_PayBasis_FullWaives(@May, @E)) <> 0
+    BEGIN SET @fails += 1; RAISERROR('12 C14: full salary waives something for a person with no leave, absence or short day.', 16, 1); END
+/* two days of unpaid leave in May: by attendance they would have been deducted - now HR gained from full salary */
+SELECT TOP 1 @WD = WorkflowDefinitionId, @RT = RequestTypeId FROM workflow.WORKFLOW_DEFINITION ORDER BY WorkflowDefinitionId;
+INSERT INTO hr.LEAVE_TYPE (Name, IsPaid) VALUES (N'QA3 Edit Unpaid', 0); SET @Unpaid = SCOPE_IDENTITY();
+INSERT INTO workflow.REQUEST_INSTANCE (RequestTypeId, WorkflowDefinitionId, EmployeeId, RaisedByUserId, [Status], Title) VALUES (@RT, @WD, @E, @Owner, 'Approved', N'QA3 unpaid');
+SET @Ri = SCOPE_IDENTITY();
+INSERT INTO workflow.LEAVE_REQUEST (RequestInstanceId, EmployeeId, LeaveTypeId, FromDate, ToDate, DaysRequested, DaysApproved, ApprovedToDate, PaidSnapshot)
+VALUES (@Ri, @E, @Unpaid, '2099-05-12', '2099-05-13', 2, 2, '2099-05-13', 0);
+IF (SELECT Waives FROM payroll.fn_PayBasis_FullWaives(@May, @E)) <> 1
+    BEGIN SET @fails += 1; RAISERROR('12 C14: two unpaid days are not seen as waived by full salary.', 16, 1); END
+/* approval: the event names the edit that matched no line */
+EXEC #qa3_12_gen @May, '2099-06-02';
+EXEC #qa3_12_approve @May, '2099-06-02';
+IF NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN_EVENT WHERE PayrollRunId = @May AND [Action] = 'Approved'
+               AND Detail LIKE N'%1 line edit(s) not applied (they match no line)%')
+    BEGIN SET @fails += 1; RAISERROR('12 C14: the approval''s event does not name the edit that was not applied.', 16, 1); END
+/* script 124's procedure carries the lock-order block (its behaviour: MokaCo.HRMS.Tests, PayrollLockOrderDbTests) */
+IF CHARINDEX(N'script 128 (lock order)', OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt'))) = 0
+    BEGIN SET @fails += 1; RAISERROR('12 C14: hr.usp_Employee_SetExempt has no lock-order block.', 16, 1); END
+/* the refusals, last: a component type of 0 (what a body without it carries) is no type at all */
+UPDATE hr.EMPLOYEE SET UserId = NULL WHERE EmployeeId = @E;
+SET @x = NULL; BEGIN TRY
+    INSERT INTO @r EXEC payroll.usp_LineEdit_Save @PayrollRunId = @May, @EmployeeId = @E, @SourceType = 'Salary', @SourceId = 1, @ComponentTypeId = 0,
+                        @CurrencyCode = 'USD', @SeenAmount = 2000, @NewAmount = 2100, @Reason = N'QA3 no type', @ActedByUserId = @Hr;
+END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
+SET @y = NULL; BEGIN TRY
+    INSERT INTO @r EXEC payroll.usp_LineEdit_Add @PayrollRunId = @May, @EmployeeId = @E, @ComponentTypeId = 0, @Amount = 10, @CurrencyCode = 'USD',
+                        @Reason = N'QA3 no type', @ActedByUserId = @Hr;
+END TRY BEGIN CATCH SET @y = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@x, N'') NOT LIKE N'Say which line is edited%' OR ISNULL(@y, N'') <> N'Choose the type of the line.'
+    BEGIN SET @fails += 1; RAISERROR('12 C14: a component type of 0 was not refused as missing: "%s" / "%s"', 16, 1, @x, @y); END
+IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+IF @fails > 0 RAISERROR('12: block C14 failed.', 16, 1);
+GO
+
 /* ======== C12. an NSSF line added for somebody with no salary on file: a statutory edit, nothing computed under it ======== */
 DECLARE @fails INT = 0, @E INT, @Hr INT, @Owner INT, @Phone INT, @Bonus INT, @Adv INT, @B INT, @May INT, @N INT, @Nssf INT, @x NVARCHAR(2000);
 DECLARE @r TABLE (PayrollRunId INT, EmployeeId INT, LineEditId INT);

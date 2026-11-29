@@ -106,8 +106,10 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve')), N'')) > 0
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_AssertReady')), N'')) > 0
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisPosting_Costs')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128 (lock order)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt')), N'')) > 0
+                                                       AND OBJECT_ID('payroll.usp_LineEdit_LockRun') IS NOT NULL
                                                        AND COL_LENGTH('payroll.PAYSLIP_LINE_EDIT', 'SourceLimitAtApproval') IS NOT NULL, 1, 0),
-       N'payroll.usp_LineEdit_GetForPayslip; Generate, fn_PayslipInputs, Approve, AssertReady and usp_SisPosting_Costs carry script 128 (re-running 103, 108, 117, 124 or 127 shows 128 missing again)');
+       N'usp_LineEdit_GetForPayslip; script 128 in Generate, fn_PayslipInputs, Approve, AssertReady, usp_SisPosting_Costs and SetExempt');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

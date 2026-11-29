@@ -140,7 +140,8 @@ public static class Scripts
         // carries two), so a database with an earlier copy of 125 reads it as missing there.
         new(RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck"),
         // The last procedure the script creates. check-scripts.sql also reads 'script 128' in Generate, fn_PayslipInputs,
-        // Approve, AssertReady and 127's usp_SisPosting_Costs, so re-running 103, 108, 117, 124 or 127 shows 128 as missing again.
+        // Approve, AssertReady and 127's usp_SisPosting_Costs, and its lock-order block in 124's hr.usp_Employee_SetExempt, so
+        // re-running 103, 108, 117 or 124 shows 128 as missing again (127 refuses to run again over 128's cost reader).
         new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
     ];
 }

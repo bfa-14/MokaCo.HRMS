@@ -30,6 +30,8 @@ public class PayrollRunListItem
     public DateTime? LockedAt { get; set; }
     public int PayslipCount { get; set; }
     public decimal? TotalNetPrimary { get; set; }
+    /// <summary>Script 128: "Full" for a run paid on full salary (the list's mark); null otherwise, and without the script.</summary>
+    public string? PayBasis { get; set; }
 }
 
 /// <summary>

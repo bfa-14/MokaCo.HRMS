@@ -198,4 +198,31 @@ public class PayrollChangeServiceTests
 
         repo.Verify(r => r.ApproveAsync(5, 7, false, shown), Times.Once);
     }
+
+    /// <summary>
+    /// A body that leaves out the component type reaches the procedure as "none" (it then says which line is missing), not as
+    /// 0 - which read "This line is no longer on the payslip" (the second review of 128). The API binds JSON the web way.
+    /// </summary>
+    [Fact]
+    public void A_body_without_a_component_type_binds_it_as_missing_not_as_0()
+    {
+        var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var edit = System.Text.Json.JsonSerializer.Deserialize<PayslipLineEditRequest>(
+            """{"sourceType":"Salary","sourceId":3,"currencyCode":"USD","seenAmount":2000,"amount":2100,"reason":"raise"}""", web)!;
+        var add = System.Text.Json.JsonSerializer.Deserialize<PayslipLineAddRequest>("""{"amount":25,"currencyCode":"USD","reason":"phone"}""", web)!;
+
+        Assert.Null((object?)edit.ComponentTypeId);
+        Assert.Null((object?)add.ComponentTypeId);
+    }
+
+    /// <summary>The runs list marks the months paid on full salary, and only those (the second review of 128).</summary>
+    [Fact]
+    public void The_runs_list_marks_the_months_paid_on_full_salary()
+    {
+        var runs = new List<PayrollRunListItem> { new() { PayrollRunId = 1 }, new() { PayrollRunId = 2, PayBasis = "Full" }, new() { PayrollRunId = 3 } };
+
+        PayrollRepository.MarkFullSalary(runs, [3]);
+
+        Assert.Equal([null, null, "Full"], runs.Select(r => r.PayBasis));
+    }
 }

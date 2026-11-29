@@ -62,9 +62,17 @@
    edit then reads as not applied. The statutory report's wage base gets the manual lines in the base and the
    exit-permission deductions from payroll.usp_LineEdit_GetExtraBase (the API adds them; past runs included).
 
+   ONE LOCK ORDER: every payroll writer locks the run row first, then its payslips. Production's supplemental generator is
+   preceded by payroll.usp_LineEdit_LockRun in the API's transaction; script 124's hr.usp_Employee_SetExempt is EDITED IN
+   PLACE (a block marked 'script 128 (lock order)' after its employee lock); both took the payslips first and could
+   deadlock with a save or a Generate. The run's full salary is red for the Owner only when the person who set it is paid
+   by the run and gained from it (payroll.fn_PayBasis_FullWaives); otherwise a grey note says they are paid by it too.
+
    REDEFINED FROM THE LIVE TEXT (hash-guarded below; every change in them is marked 'script 128'):
    payroll.usp_PayrollRun_Generate (117), payroll.fn_PayslipInputs (103), payroll.usp_PayrollRun_AssertReady (108),
-   payroll.usp_PayrollRun_Approve (124), payroll.usp_SisPosting_Costs (127). Read, not redefined:
+   payroll.usp_PayrollRun_Approve (124), payroll.usp_SisPosting_Costs (127; its text never carries 127's own words for its
+   procedures, so running 127 again after this script stops with nothing applied instead of putting back its version
+   without the split above). Read, not redefined:
    attendance.fn_PayrollReadiness (124, copied per run), payroll.usp_PayrollRun_GenerateSupplemental (production's, its
    totals copied), payroll.usp_PayrollRun_Create.
    A later script that redefines one of the five starts from THIS body (deploy/check-scripts.sql reads 'script 128' in
@@ -105,6 +113,7 @@ FROM (VALUES (N'payroll.PAYROLL_RUN_BASIS', N'PayBasis'), (N'payroll.PAYROLL_RUN
              (N'payroll.usp_LineEdit_ApplySupplemental', NULL), (N'payroll.usp_LineEdit_FindPayslip', NULL),
              (N'payroll.usp_LineEdit_GetMarks', NULL), (N'payroll.usp_LineEdit_GetExtraBase', NULL),
              (N'payroll.usp_LineEdit_GetForRun', NULL), (N'payroll.fn_LineEdit_ForRun', NULL), (N'payroll.fn_LineEdit_SourceLimit', NULL),
+             (N'payroll.usp_LineEdit_LockRun', NULL), (N'payroll.fn_PayBasis_FullWaives', NULL), (N'payroll.usp_PayBasis_GetFullRuns', NULL),
              (N'payroll.usp_LineEdit_GetForPayslip', NULL)) n(Name, OwnColumn)
 WHERE OBJECT_ID(n.Name) IS NOT NULL
   AND CASE WHEN n.OwnColumn IS NOT NULL
@@ -160,19 +169,31 @@ FROM @g g JOIN (VALUES
  (N'payroll.usp_PayrollRun_Generate',     0xB024A47EC8952C6F01E3729D9673D769386DF968ED13DBFC2B5292420CCDAF51 /* OWN128 Generate */),
  (N'payroll.fn_PayslipInputs',            0x3EF1A8C0E527B05BB86A24CAF6B947EF5804AF698677EE5589E15B39E36BBF44 /* OWN128 fn_PayslipInputs */),
  (N'payroll.usp_PayrollRun_AssertReady',  0x10A4A3EEB31589FA37B1566FA1EA19CFBB1A5E7F98203264C6A2A4CD2BD775A4 /* OWN128 AssertReady */),
- (N'payroll.usp_PayrollRun_Approve',      0xCD44D9BC9390E0ED4EAB07D149198A886D7A0C5CC96B62C9F43C73CE1CB4709B /* OWN128 Approve */),
- (N'payroll.usp_SisPosting_Costs',        0xEF8FEE11B50524994339BE79BC1EC07617803564113B388A17B1BBBB68A5B86A /* OWN128 SisPosting_Costs */)) o(Obj, H) ON o.Obj = g.Obj;
+ (N'payroll.usp_PayrollRun_Approve',      0xAB163556260A3438E898AB4FA4BBC1124B614283F7EC69D0F56AB33C70FC0520 /* OWN128 Approve */),
+ (N'payroll.usp_SisPosting_Costs',        0x096BF95225B772515810D97D3CCB9F1E39AAFAD142BE6148F32B7AD350ACFB15 /* OWN128 SisPosting_Costs */)) o(Obj, H) ON o.Obj = g.Obj;
 
+/* this script's own body passes as it is (its cost reader no longer says "script 127", on purpose: running 127 again
+   then refuses that procedure as somebody else's instead of putting back the version without 128's split) */
 SELECT @stale = STRING_AGG(CONCAT(g.Obj, N' (script ', g.FromScript, N')'), N', ')
 FROM @g g
 WHERE OBJECT_ID(g.Obj) IS NULL
    OR EXISTS (SELECT 1 FROM sys.parameters p WHERE p.object_id = OBJECT_ID(g.Obj) AND p.parameter_id > 0
               AND CHARINDEX(N'|' + p.name + N'|', g.Params) = 0)
-   OR ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text1
-   OR (g.Text2 IS NOT NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text2)
-   OR (g.Hash IS NOT NULL
-       AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) <> g.Hash
-       AND NOT (g.Redefined = 1 AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) = g.Own128));
+   OR (NOT (g.Redefined = 1 AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) = g.Own128)
+       AND (ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text1
+            OR (g.Text2 IS NOT NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text2)
+            OR (g.Hash IS NOT NULL AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) <> g.Hash)));
+
+/* script 124's hr.usp_Employee_SetExempt is EDITED IN PLACE (section 10c): the statement its block goes after must be
+   there exactly once, unless the block is already in (a re-run) */
+IF OBJECT_ID('hr.usp_Employee_SetExempt') IS NOT NULL
+   AND CHARINDEX(N'script 128 (lock order)', OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt'))) = 0
+   AND (DATALENGTH(OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt')))
+        - DATALENGTH(REPLACE(OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt')),
+                             N'FROM hr.EMPLOYEE WITH (UPDLOCK, HOLDLOCK) WHERE EmployeeId = @EmployeeId;', N'')))
+       / DATALENGTH(N'FROM hr.EMPLOYEE WITH (UPDLOCK, HOLDLOCK) WHERE EmployeeId = @EmployeeId;') <> 1
+    SET @stale = CONCAT(@stale, CASE WHEN @stale IS NULL THEN N'' ELSE N', ' END,
+                        N'hr.usp_Employee_SetExempt (script 124: the employee lock its block goes after)');
 
 /* the two table functions return exactly the columns their readers select */
 IF (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('payroll.fn_PayslipInputs')) <> 3
@@ -1686,6 +1707,9 @@ BEGIN
 
     /* script 128: what the approved figures hold of the changes made by hand */
     DECLARE @EditN INT = (SELECT COUNT(*) FROM payroll.PAYSLIP_LINE_EDIT WHERE PayrollRunId = @PayrollRunId AND AppliedGeneratedAt = @Gen),
+            /* kept but matching no line now (the leave was withdrawn, the person set to full salary...): named too */
+            @NotAppliedN INT = (SELECT COUNT(*) FROM payroll.PAYSLIP_LINE_EDIT WHERE PayrollRunId = @PayrollRunId
+                                AND (AppliedGeneratedAt IS NULL OR AppliedGeneratedAt <> @Gen)),
             @FullN INT = (SELECT COUNT(*) FROM payroll.PAYSLIP ps
                           JOIN payroll.fn_PayBasis_ForRun(@PayrollRunId) b ON b.EmployeeId = ps.EmployeeId AND b.Basis = 'Full'
                           WHERE ps.PayrollRunId = @PayrollRunId);
@@ -1698,6 +1722,7 @@ BEGIN
                         ELSE N'' END,
                    IIF(@EditN > 0, CONCAT(N'; ', @EditN, N' line edit(s)'), N''),            -- script 128
                    IIF(@AboveN > 0, CONCAT(N' (', @AboveN, N' above their record)'), N''),
+                   IIF(@NotAppliedN > 0, CONCAT(N'; ', @NotAppliedN, N' line edit(s) not applied (they match no line)'), N''),
                    IIF(@FullN > 0, CONCAT(N'; ', @FullN, N' on full salary'), N'')), 500));
     COMMIT TRAN;
 
@@ -1916,6 +1941,7 @@ BEGIN
     IF @NewAmount IS NULL BEGIN RAISERROR('Type the new amount (0 removes the line).',16,1); RETURN 1; END
     IF @NewAmount < 0 BEGIN RAISERROR('The amount cannot be negative. Type 0 to remove the line.',16,1); RETURN 1; END
     SET @SourceType = NULLIF(LTRIM(RTRIM(@SourceType)), '');
+    SET @ComponentTypeId = NULLIF(@ComponentTypeId, 0);   -- a body without it reaches here as 0
     IF @LineEditId IS NULL AND (@SourceType IS NULL OR @SourceType = 'Manual' OR @ComponentTypeId IS NULL OR @CurrencyCode IS NULL)
     BEGIN RAISERROR('Say which line is edited: its kind, its record, its component and its currency.',16,1); RETURN 1; END
 
@@ -2057,6 +2083,7 @@ BEGIN
     SET @Label = NULLIF(TRIM(NCHAR(32) + NCHAR(9) + NCHAR(10) + NCHAR(13) FROM ISNULL(@Label, N'')), N'');
     IF LEN(@Label) > 200 BEGIN RAISERROR('The text shown on the payslip can be 200 characters at most.',16,1); RETURN 1; END
     SET @CurrencyCode = UPPER(NULLIF(LTRIM(RTRIM(@CurrencyCode)), ''));
+    IF NULLIF(@ComponentTypeId, 0) IS NULL BEGIN RAISERROR('Choose the type of the line.',16,1); RETURN 1; END   -- a body without it reaches here as 0
 
     DECLARE @Code VARCHAR(30), @CtName NVARCHAR(120), @Active BIT, @Standing BIT;
     SELECT @Code = ct.SystemCode, @CtName = ct.Name, @Active = ct.IsActive, @Standing = ct.IsStanding
@@ -2352,6 +2379,39 @@ AS RETURN
     WHERE le.PayrollRunId = @PayrollRunId;
 GO
 
+CREATE OR ALTER FUNCTION payroll.fn_PayBasis_FullWaives (@PayrollRunId INT, @EmployeeId INT)
+RETURNS TABLE
+AS RETURN
+    /* script 128: Waives = 1 when paying this person BY ATTENDANCE would have deducted something in the run's period -
+       what full salary switches off (Generate B, C, D, the unpaid public holiday, D3): an approved unpaid leave, an
+       approved leave of a type with sick-pay bands, a short or absent day (payroll.fn_ShortDays, the generator's own
+       rule), a rostered unpaid public holiday with nothing worked, exit permissions beyond the leave balance. Asked as
+       "is there any", never less than the generator would deduct (a sick day inside the full-pay band reads 1 too).
+       The run's full salary is marked red for the Owner when the person who set it is paid by the run on full salary
+       and this reads 1 for their own payslip: they gained from it. */
+    SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM payroll.fn_ShortDays(r.PeriodStart, r.PeriodEnd) sd
+                                  WHERE sd.EmployeeId = @EmployeeId AND sd.MissingDays > 0.0005)
+                       OR EXISTS (SELECT 1 FROM workflow.LEAVE_REQUEST lr
+                                  JOIN workflow.REQUEST_INSTANCE ri ON ri.RequestInstanceId = lr.RequestInstanceId AND ri.[Status] = 'Approved'
+                                  JOIN hr.LEAVE_TYPE lt ON lt.LeaveTypeId = lr.LeaveTypeId
+                                  WHERE lr.EmployeeId = @EmployeeId AND lr.FromDate <= r.PeriodEnd
+                                    AND ISNULL(lr.ApprovedToDate, lr.ToDate) >= r.PeriodStart
+                                    AND (ISNULL(lr.PaidSnapshot, lt.IsPaid) = 0
+                                         OR EXISTS (SELECT 1 FROM hr.LEAVE_PAY_TIER pt WHERE pt.LeaveTypeId = lr.LeaveTypeId)))
+                       OR EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT sa
+                                  JOIN core.HOLIDAY h ON h.HolidayDate = sa.WorkDate AND h.IsPaid = 0
+                                                     AND (h.BranchId IS NULL OR h.BranchId = hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate))
+                                  WHERE sa.EmployeeId = @EmployeeId AND sa.WorkDate BETWEEN r.PeriodStart AND r.PeriodEnd
+                                    AND sa.IsRestDay = 0 AND sa.ShiftId IS NOT NULL
+                                    AND NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a
+                                                    WHERE a.EmployeeId = sa.EmployeeId AND a.WorkDate = sa.WorkDate AND a.WorkedMinutes > 0))
+                       OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a
+                                  WHERE a.EmployeeId = @EmployeeId AND a.WorkDate BETWEEN r.PeriodStart AND r.PeriodEnd AND a.ExitUnpaidDays > 0)
+                     THEN 1 ELSE 0 END AS BIT) AS Waives
+    FROM payroll.PAYROLL_RUN r
+    WHERE r.PayrollRunId = @PayrollRunId;
+GO
+
 CREATE OR ALTER PROCEDURE payroll.usp_LineEdit_GetForRun
     @PayrollRunId INT, @ViewerUserId INT = NULL
 AS
@@ -2366,6 +2426,13 @@ BEGIN
            CAST(CASE WHEN rb.SetByUserId IS NOT NULL
                       AND EXISTS (SELECT 1 FROM payroll.PAYSLIP ps JOIN hr.EMPLOYEE e ON e.EmployeeId = ps.EmployeeId
                                   WHERE ps.PayrollRunId = r.PayrollRunId AND e.UserId = rb.SetByUserId) THEN 1 ELSE 0 END AS BIT) AS BasisSetByIsPaid,
+           /* ... and gained from it: on full salary themselves, with something attendance would have deducted (red) */
+           CAST(CASE WHEN rb.SetByUserId IS NOT NULL AND rb.PayBasis = 'Full'
+                      AND EXISTS (SELECT 1 FROM payroll.PAYSLIP ps JOIN hr.EMPLOYEE e ON e.EmployeeId = ps.EmployeeId
+                                  JOIN payroll.fn_PayBasis_ForRun(r.PayrollRunId) b ON b.EmployeeId = ps.EmployeeId AND b.Basis = 'Full'
+                                  CROSS APPLY payroll.fn_PayBasis_FullWaives(r.PayrollRunId, ps.EmployeeId) w
+                                  WHERE ps.PayrollRunId = r.PayrollRunId AND e.UserId = rb.SetByUserId AND w.Waives = 1)
+                     THEN 1 ELSE 0 END AS BIT) AS BasisSetByGains,
            (SELECT COUNT(*) FROM payroll.PAYSLIP ps JOIN payroll.fn_PayBasis_ForRun(r.PayrollRunId) b ON b.EmployeeId = ps.EmployeeId AND b.Basis = 'Full'
             WHERE ps.PayrollRunId = r.PayrollRunId) AS FullCount,
            (SELECT COUNT(*) FROM payroll.PAYROLL_RUN_EMPLOYEE_BASIS eb WHERE eb.PayrollRunId = r.PayrollRunId) AS OwnBasisCount,
@@ -2456,6 +2523,16 @@ BEGIN
 END;
 GO
 
+CREATE OR ALTER PROCEDURE payroll.usp_PayBasis_GetFullRuns
+AS
+BEGIN
+    SET NOCOUNT ON;
+    /* script 128: the runs paid on full salary, for the "Full salary" mark of the runs list (production's list procedure is
+       not redefined: the API adds the mark to its rows) */
+    SELECT rb.PayrollRunId FROM payroll.PAYROLL_RUN_BASIS rb WHERE rb.PayBasis = 'Full';
+END;
+GO
+
 CREATE OR ALTER PROCEDURE payroll.usp_LineEdit_FindPayslip
     @PayrollRunId INT, @EmployeeId INT
 AS
@@ -2492,9 +2569,11 @@ BEGIN
 END;
 GO
 
-/* ------------------------- 10b. the cost sent to SIS: script 127's procedure, with the parts above a record -------------------------
+/* ------------------------- 10b. the cost sent to SIS: 127's procedure, with the parts above a record -------------------------
    Redefined from 127's text (hash-guarded above); every change is marked 'script 128'. A later script that redefines it
-   starts from THIS body. */
+   starts from THIS body. This text never carries the words 127 looks for in its own procedures (the word "script", a
+   space, then its number), on purpose: running 127 again after this script stops at its first check, naming this
+   procedure, with nothing applied - instead of quietly putting back its version without the split described below. */
 /* Two result sets.
    1. the run: its period, type, status, the day it was approved (Beirut), and MissingRate = a currency of its lines that
       has no frozen rate to USD (NULL when every line converts).
@@ -2516,7 +2595,7 @@ GO
 CREATE OR ALTER PROCEDURE payroll.usp_SisPosting_Costs
     @PayrollRunId INT,
     @Part VARCHAR(10) = NULL        -- 'run' | 'branches': one result set only, for a SQL caller (INSERT ... EXEC reads one shape)
-AS BEGIN /* script 127, redefined by script 128 */
+AS BEGIN /* 127's cost reader, redefined by script 128 */
     SET NOCOUNT ON;
     DECLARE @End DATE, @Status VARCHAR(12), @Gen DATETIME2;
     SELECT @End = PeriodEnd, @Status = [Status], @Gen = GeneratedAt FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
@@ -2574,6 +2653,88 @@ AS BEGIN /* script 127, redefined by script 128 */
     LEFT JOIN hr.BRANCH b ON b.BranchId = s.BranchId
     ORDER BY CASE WHEN s.BranchId IS NULL THEN 1 ELSE 0 END, b.Name, s.BranchId;
 END;
+GO
+
+/* ------------------------- 10c. one lock order for every payroll writer: the run row first, then its payslips -------------------------
+   Generate, the pay basis and the line edits lock the run row (UPDLOCK, HOLDLOCK) before they read or write a payslip.
+   Two writers outside this script took the payslips first and the run row last, which can deadlock with them (error
+   1205, one side's work lost):
+   - production's supplemental generator (DELETE FROM PAYSLIP, then UPDATE PAYROLL_RUN). It is not redefined (trap 13):
+     the API calls payroll.usp_LineEdit_LockRun first, in the generator's own transaction.
+   - script 124's hr.usp_Employee_SetExempt (the person's payslips in open runs deleted, then those runs updated). Its
+     live text is EDITED IN PLACE: a block marked 'script 128 (lock order)' goes right after its employee lock and locks
+     the open runs that hold the person's payslip before anything else changes. Re-running 124 removes the block; running
+     this script again puts it back (deploy/check-scripts.sql reads it). */
+CREATE OR ALTER PROCEDURE payroll.usp_LineEdit_LockRun
+    @PayrollRunId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    /* script 128: inside the caller's transaction (it does nothing useful outside one) - the run row, as Generate and the
+       line edits take it, so a supplemental's regenerate waits for a save in progress instead of deadlocking with it */
+    DECLARE @x INT;
+    SELECT @x = PayrollRunId FROM payroll.PAYROLL_RUN WITH (UPDLOCK, HOLDLOCK) WHERE PayrollRunId = @PayrollRunId;
+END;
+GO
+
+DECLARE @def NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt'));
+DECLARE @anchor NVARCHAR(200) = N'FROM hr.EMPLOYEE WITH (UPDLOCK, HOLDLOCK) WHERE EmployeeId = @EmployeeId;';
+IF CHARINDEX(N'script 128 (lock order)', @def) > 0
+    PRINT 'hr.usp_Employee_SetExempt already carries the block "script 128 (lock order)"';
+ELSE
+BEGIN
+    DECLARE @at INT = CHARINDEX(@anchor, @def) + DATALENGTH(@anchor) / 2;
+    SET @def = STUFF(@def, @at, 0, N'
+    /* script 128 (lock order): turning the setting ON, the open payroll runs that hold the person''s payslip are locked
+       NOW, before anything of the person changes - every payroll writer takes the run row first, then its payslips
+       (usp_PayrollRun_Generate, the pay basis, the line edits); deleting the payslip first and updating the run last
+       could deadlock with a Generate of the same run */
+    IF @IsExempt = 1 AND ISNULL(@Was, 0) = 0
+    BEGIN
+        DECLARE @lockRuns128 TABLE (PayrollRunId INT NOT NULL PRIMARY KEY);
+        INSERT INTO @lockRuns128 (PayrollRunId)
+        SELECT DISTINCT ps.PayrollRunId
+        FROM payroll.PAYSLIP ps
+        JOIN payroll.PAYROLL_RUN r ON r.PayrollRunId = ps.PayrollRunId
+        WHERE ps.EmployeeId = @EmployeeId AND r.[Status] IN (''Draft'', ''Review'');
+        DECLARE @lockRun128 INT = (SELECT MIN(PayrollRunId) FROM @lockRuns128), @lockSeen128 INT;
+        WHILE @lockRun128 IS NOT NULL
+        BEGIN
+            SELECT @lockSeen128 = PayrollRunId FROM payroll.PAYROLL_RUN WITH (UPDLOCK, HOLDLOCK) WHERE PayrollRunId = @lockRun128;
+            SET @lockRun128 = (SELECT MIN(PayrollRunId) FROM @lockRuns128 WHERE PayrollRunId > @lockRun128);
+        END
+    END');
+    /* the module's own CREATE - the first word after the leading blanks and comments (block comments nest) - becomes ALTER */
+    DECLARE @i INT = 1, @len INT = DATALENGTH(@def) / 2, @depth INT;
+    WHILE @i <= @len
+    BEGIN
+        IF SUBSTRING(@def, @i, 1) IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13)) SET @i += 1;
+        ELSE IF SUBSTRING(@def, @i, 2) = N'--'
+        BEGIN
+            SET @i = CHARINDEX(NCHAR(10), @def, @i);
+            IF @i = 0 SET @i = @len + 1;
+        END
+        ELSE IF SUBSTRING(@def, @i, 2) = N'/*'
+        BEGIN
+            SELECT @depth = 1, @i += 2;
+            WHILE @depth > 0 AND @i <= @len
+            BEGIN
+                IF SUBSTRING(@def, @i, 2) = N'/*' SELECT @depth += 1, @i += 2;
+                ELSE IF SUBSTRING(@def, @i, 2) = N'*/' SELECT @depth -= 1, @i += 2;
+                ELSE SET @i += 1;
+            END
+        END
+        ELSE BREAK;
+    END
+    IF UPPER(SUBSTRING(@def, @i, 6)) <> N'CREATE' OR SUBSTRING(@def, @i + 6, 1) NOT IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13))
+    BEGIN RAISERROR('128: the text of hr.usp_Employee_SetExempt does not start with CREATE. Nothing more was applied; tell the developer.', 16, 1); SET NOEXEC ON; END
+    ELSE
+    BEGIN
+        SET @def = STUFF(@def, @i, 6, N'ALTER');
+        EXEC sp_executesql @def;
+        PRINT 'hr.usp_Employee_SetExempt: the open runs of the person are locked before the clean-up (script 128 (lock order))';
+    END
+END
 GO
 
 /* ------------------------- 11. one payslip's changes (the LAST object: the deploy guard's marker) ------------------------- */
@@ -2649,9 +2810,16 @@ DECLARE @full INT = (SELECT COUNT(*) FROM payroll.PAYROLL_RUN_BASIS WHERE PayBas
                                   FROM security.[ROLE] r
                                   WHERE EXISTS (SELECT 1 FROM security.ROLE_PERMISSION rp JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
                                                 WHERE rp.RoleId = r.RoleId AND p.Code IN ('PAYROLL_BASIS_SET','PAYROLL_LINE_EDIT')));
+/* which open runs read out of date NOW - measured, never assumed (Approve refuses such a run until it is regenerated; a run
+   with no pay basis change and no line edit is not made out of date by this script) */
+DECLARE @outOfDate NVARCHAR(MAX) = (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(r.PeriodYearMonth, N' (run ', r.PayrollRunId, N', ', s.N, N' item(s))')), N', ')
+                                    WITHIN GROUP (ORDER BY r.PeriodYearMonth)
+                                    FROM payroll.PAYROLL_RUN r
+                                    CROSS APPLY (SELECT COUNT(*) AS N FROM payroll.fn_RunStaleness(r.PayrollRunId)) s
+                                    WHERE r.RunType = 'Primary' AND r.[Status] IN ('Draft','Review') AND r.GeneratedAt IS NOT NULL AND s.N > 0);
 PRINT CONCAT(N'OWNER CHECK (128): open primary runs: ', ISNULL(@open, N'none'),
-             N'. None of them went out of date: a run with no pay basis change and no line edit reads as before. Runs or people on full salary: ',
-             @full, N', line edits: ', @edits, N'.');
+             N'. Reading out of date now: ', ISNULL(@outOfDate + N' - regenerate before approving', N'none'),
+             N'. Runs or people on full salary: ', @full, N', line edits: ', @edits, N'.');
 PRINT CONCAT(N'OWNER CHECK (128): the pay basis and payslip lines can be changed by: ', ISNULL(@holders + N', ', N''), N'the Owner and the Admin (always). ',
              N'Change it on Security > Role permissions (card Payroll).');
 PRINT N'128_pay_basis_and_line_edits.sql: full salary or attendance per run and per person, and payslip lines edited by hand, are in place.';

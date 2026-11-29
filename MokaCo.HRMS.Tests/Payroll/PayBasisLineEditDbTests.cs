@@ -157,6 +157,9 @@ public class PayBasisLineEditDbTests
         Assert.Equal("Draft", created.Status);
         Assert.Equal("Full", await f.Db.ExecuteScalarAsync<string>(
             "SELECT PayBasis FROM payroll.PAYROLL_RUN_BASIS WHERE PayrollRunId = @run", new { run = created.PayrollRunId }, f.Tx));
+        // the runs list marks it (the second review of 128)
+        Assert.Contains(created.PayrollRunId, await f.Db.QueryAsync<int>(PayrollRepository.FullRunsProcedure, transaction: f.Tx,
+            commandType: CommandType.StoredProcedure));
     }
 
     [DbFact]
@@ -177,6 +180,50 @@ public class PayBasisLineEditDbTests
 
         Assert.Equal(("Full", "Attendance"), (plain.PayBasis, plain.RunBasis));
         Assert.Equal(["PayslipId", "PayBasis", "RunBasis"], columns);          // no reason, no name: the employee may read it
+    }
+
+    /// <summary>
+    /// The run put on full salary by somebody it pays (HR, every month) is red for the Owner only when they gained from it:
+    /// on full salary themselves, with something attendance would have deducted from them (the second review of 128).
+    /// Set 1 of the changes carries both flags; the run page reads them by name.
+    /// </summary>
+    [DbFact]
+    public async Task The_run_on_full_salary_is_red_only_when_its_setter_gained_from_it()
+    {
+        await using var f = await Fixture.OpenAsync();
+        if (f is null) return;
+        var run = await f.ReviewedRunAsync();
+        await f.Db.ExecuteAsync("UPDATE hr.EMPLOYEE SET UserId = NULL WHERE UserId = @hr; UPDATE hr.EMPLOYEE SET UserId = @hr WHERE EmployeeId = @e;",
+            new { hr = f.Hr, e = f.Employee }, f.Tx);
+        await f.Db.QueryAsync("payroll.usp_PayBasis_SetRun",
+            new { PayrollRunId = run, PayBasis = "Full", Reason = "ZZ the whole month", ActedByUserId = f.Hr }, f.Tx, commandType: CommandType.StoredProcedure);
+        await f.Db.ExecuteAsync("payroll.usp_PayrollRun_Generate", new { PayrollRunId = run, ActedByUserId = f.Hr, AsOfDate = new DateTime(2099, 8, 2) },
+            f.Tx, commandType: CommandType.StoredProcedure, commandTimeout: 300);
+
+        async Task<RunChangeSummary> SummaryAsync()
+        {
+            using var multi = await f.Db.QueryMultipleAsync("payroll.usp_LineEdit_GetForRun", new { PayrollRunId = run, ViewerUserId = f.Owner }, f.Tx,
+                commandType: CommandType.StoredProcedure);
+            return await multi.ReadSingleAsync<RunChangeSummary>();
+        }
+
+        var plain = await SummaryAsync();
+        Assert.Equal((true, false), (plain.BasisSetByIsPaid, plain.BasisSetByGains));   // a grey note: HR lost nothing to attendance
+
+        await f.Db.ExecuteAsync(
+            """
+            DECLARE @WD INT, @RT INT, @Ri INT, @Lt INT;
+            SELECT TOP 1 @WD = WorkflowDefinitionId, @RT = RequestTypeId FROM workflow.WORKFLOW_DEFINITION ORDER BY WorkflowDefinitionId;
+            INSERT INTO hr.LEAVE_TYPE (Name, IsPaid) VALUES (N'ZZ Script 128 Unpaid', 0); SET @Lt = SCOPE_IDENTITY();
+            INSERT INTO workflow.REQUEST_INSTANCE (RequestTypeId, WorkflowDefinitionId, EmployeeId, RaisedByUserId, [Status], Title)
+            VALUES (@RT, @WD, @e, @owner, 'Approved', N'ZZ unpaid');
+            SET @Ri = SCOPE_IDENTITY();
+            INSERT INTO workflow.LEAVE_REQUEST (RequestInstanceId, EmployeeId, LeaveTypeId, FromDate, ToDate, DaysRequested, DaysApproved, ApprovedToDate, PaidSnapshot)
+            VALUES (@Ri, @e, @Lt, '2099-07-14', '2099-07-15', 2, 2, '2099-07-15', 0);
+            """, new { e = f.Employee, owner = f.Owner }, f.Tx);
+
+        var gained = await SummaryAsync();
+        Assert.Equal((true, true), (gained.BasisSetByIsPaid, gained.BasisSetByGains));   // two unpaid days paid: red
     }
 
     [DbFact]

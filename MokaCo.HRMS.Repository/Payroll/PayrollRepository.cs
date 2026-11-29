@@ -35,9 +35,30 @@ public class PayrollRepository : IPayrollRepository
     public async Task<IEnumerable<PayrollRunListItem>> GetRunsAsync()
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<PayrollRunListItem>(
+        var runs = (await db.QueryAsync<PayrollRunListItem>(
             "payroll.usp_PayrollRun_GetList",
-            commandType: CommandType.StoredProcedure);
+            commandType: CommandType.StoredProcedure)).ToList();
+        // SCRIPT 128: the months paid on full salary carry a mark (production's list procedure is not redefined)
+        try
+        {
+            MarkFullSalary(runs, await db.QueryAsync<int>(FullRunsProcedure, commandType: CommandType.StoredProcedure));
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+            // an API ahead of the database: the list without the mark
+        }
+        return runs;
+    }
+
+    /// <summary>Script 128: the runs paid on full salary.</summary>
+    public const string FullRunsProcedure = "payroll.usp_PayBasis_GetFullRuns";
+
+    /// <summary>Sets PayBasis = "Full" on the listed runs paid on full salary; the others keep null.</summary>
+    public static void MarkFullSalary(IEnumerable<PayrollRunListItem> runs, IEnumerable<int> fullRunIds)
+    {
+        var full = fullRunIds.ToHashSet();
+        foreach (var run in runs)
+            run.PayBasis = full.Contains(run.PayrollRunId) ? PayBases.Full : null;
     }
 
     public async Task<PayrollRunCreated?> CreateRunAsync(
@@ -158,6 +179,12 @@ public class PayrollRepository : IPayrollRepository
     /// </summary>
     public static async Task<PayrollRunGenerateResult?> GenerateSupplementalAsync(IDbConnection db, IDbTransaction tx, int payrollRunId, int actedByUserId)
     {
+        // SCRIPT 128: the run row first, in this transaction - the lock order of every payroll writer (Generate, the pay
+        // basis, the line edits lock the run row, then read the payslips). Production's generator deletes the payslips
+        // first and updates the run last, so a save arriving between the two deadlocked with it (error 1205).
+        if (await db.ExecuteScalarAsync<int?>("SELECT OBJECT_ID(@name)", new { name = LockRunProcedure }, tx) is not null)
+            await db.ExecuteAsync(LockRunProcedure, new { PayrollRunId = payrollRunId }, tx, commandType: CommandType.StoredProcedure, commandTimeout: 300);
+
         var generated = await db.QuerySingleOrDefaultAsync<PayrollRunGenerateResult>(
             "payroll.usp_PayrollRun_GenerateSupplemental",
             new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId },
@@ -209,6 +236,9 @@ public class PayrollRepository : IPayrollRepository
 
     /// <summary>The procedure that applies HR's edits to a supplemental run, after its generator (script 128).</summary>
     public const string ApplySupplementalEditsProcedure = "payroll.usp_LineEdit_ApplySupplemental";
+
+    /// <summary>Script 128: locks the run row inside the caller's transaction (the supplemental's regenerate takes it first).</summary>
+    public const string LockRunProcedure = "payroll.usp_LineEdit_LockRun";
 
     /// <summary>payroll.usp_LineEdit_ApplySupplemental's one row: the run's counts as they now are, and the edits it applied.</summary>
     private sealed class ApplySupplementalAnswer
