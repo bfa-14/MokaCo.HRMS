@@ -140,8 +140,10 @@ public static class Scripts
         // (the day rule, the roster guard, readiness, payroll Create and Approve...), its roster trigger and the
         // supplemental clean-up, so re-running 103, 108 or 117 - or a later script built on their bodies - shows 124 as missing again.
         new(OwnerExemption124, "hr.usp_Employee_SetExempt"),
-        // The last procedure the script creates, after it edits three procedures in place: a run that stopped half-way
-        // still reads as missing. check-scripts.sql also reads the three edited procedures for the script's block.
+        // The last procedure the script creates, after it edits four procedures in place (usp_RosterMonth_Get,
+        // usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide): a run that stopped half-way still reads
+        // as missing. check-scripts.sql also reads the four edited procedures for the script's blocks (usp_Anomaly_Decide
+        // carries two), so a database with an earlier copy of 125 reads it as missing there.
         new(RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck"),
         // The last procedure the script creates, after it has aligned the live permission checks: a run that stopped
         // half-way still reads as missing. check-scripts.sql also asks security.fn_FullAccess_Pending() whether a later

@@ -15,6 +15,11 @@
      exactly 1 punch         the same suggestion, listed for a person to confirm or change (any active shift - the
                              branch's are offered first - or a rest day). A choice made by an earlier rebuild is kept while
                              the day still has the same punch.
+     the 1st's lone punch    early in the morning of the 1st, of a person who works nights, within OvernightAttributionHours
+     from last month's night of the end of one of the branch's nights: probably the OUT of the night of the last day of
+                             the month before, which this month cannot change (the night before the 1st keeps its row).
+                             To confirm with a REST DAY suggested (PrevNightOut): the shift starting nearest the punch was a
+                             morning the person never worked.
      a night without its IN  a day with no punch of its own, of a person who works nights, before a day that begins
                              within an hour of the end of one of the branch's nights and either runs longer than the
                              branch's limit or holds that one punch alone: the punch is the night's OUT, the day a night
@@ -95,9 +100,13 @@
                                         finish of the run).
      attendance.usp_RosterRebuild_GetDaysToCheck  @RebuildId, @CallerUserId -> those days named (who, which day, the
                                         punches before and now): the result lists them, each a link to Daily attendance.
-   The permission's first application also grants ATTENDANCE_VIEW to the Owner and Admin roles that lack it: the button
-   is on the Roster page, which the web opens with ATTENDANCE_VIEW (the stand-in's Owner role had neither) - with
-   REPORT_VIEW, which every role holding ATTENDANCE_VIEW holds (script 103, QA3 PAY-12).
+   The Owner and Admin roles also get, ONCE per database and only where they lack them, the view permissions the two
+   pages need: EMP_VIEW (the employee's page, where script 124's setting is), ATTENDANCE_VIEW (the Roster page, where the
+   button is; the stand-in's Owner role had neither) and REPORT_VIEW, which every role holding ATTENDANCE_VIEW holds
+   (script 103, QA3 PAY-12). Done when attendance.ROSTER_REBUILD_CHECK is created, and recorded on that table (the
+   extended property MokaCo125ViewGrants), so a database that ran an earlier copy of 124 and 125 (which granted them
+   only when each script's permission was first created) gets them once too, and a later run never undoes an
+   administrator's removal.
 
    HOW THE MONTH IS APPROVED, AND WHY THIS WAY. Without a workflow request: ROSTER_MONTH.Status = 'Approved',
    ApprovedAt = the commit's moment (never earlier than the last row it wrote), RequestInstanceId = NULL; the commit
@@ -123,7 +132,11 @@
      attendance.usp_Anomaly_Decide (a Correct ruling, script 100's body): a missing punch on a day with ONE punch takes
      a time entered before that punch as the IN and the punch as the OUT. A night whose IN punch is missing (NightNoIn,
      which the rebuild proposes) has its one punch, the next morning's, read as the IN (PunchDirectionMode Alternate):
-     every out time HR could enter was refused, and only entering the whole day by hand fixed it.
+     every out time HR could enter was refused, and only entering the whole day by hand fixed it. A second block, marked
+     "script 125 (late arrival on a lone punch)" and inserted BEFORE that one, makes a Correct of such a day's LATE
+     ARRIVAL (its one punch nearer the shift's end than its start, its missing punch undecided) the missing punch's
+     Correct: the "late" IN is the missing IN. It replaced the punch with the time: no time out, nothing worked, both
+     anomalies closed and nothing left to block payroll.
 
    The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_GetDaysToCheck, the LAST object this script creates
    (an earlier copy of 125, from before the merge or before the review of 29 Nov, lacks it and reads as missing).
@@ -133,8 +146,10 @@
    attribution check never reads them. It has to: script 124's trigger attendance.trg_ShiftAssignment_NoExempt refuses
    a whole statement that adds a roster row for such a person, so one row of theirs would refuse the month.
    A later script that redefines one of the four edited procedures must keep its "script 125 (rebuild approval)" /
-   "script 125 (lone punch)" block (deploy/check-scripts.sql reads them; applying 125 again only re-inserts a missing
-   block, it never replaces a body).
+   "script 125 (lone punch)" / "script 125 (late arrival on a lone punch)" block, in that order in usp_Anomaly_Decide:
+   the late arrival's block first (deploy/check-scripts.sql reads them; applying 125 again only re-inserts a missing
+   block, it never replaces a body: a database with the copy of 125 from before the late arrival's block reads 125 as
+   missing, and applying it again adds that block).
 
    Needs 96 (ROSTER_CELL), 101, 102, 108 (fn_UnrosteredDays), 117 (fn_ShiftHoursOn), 124 (IsExempt). Idempotent.
    Apply: sqlcmd -C -I -b -d <database> -i docs/125_roster_rebuild_from_attendance.sql
@@ -178,7 +193,7 @@ BEGIN
     IF @def IS NULL BEGIN RAISERROR('125: %s is missing. Nothing more was applied.', 16, 1, @Object); RETURN 1; END
     IF CHARINDEX(@Marker, @def) > 0
     BEGIN
-        IF @Try = 0 PRINT CONCAT(@Object, ' already carries script 125''s block');
+        IF @Try = 0 PRINT CONCAT(@Object, ' already carries the block "', @Marker, '"');
         RETURN 0;
     END
     IF (DATALENGTH(@def) - DATALENGTH(REPLACE(@def, @Anchor, N''))) / DATALENGTH(@Anchor) <> 1
@@ -230,7 +245,7 @@ BEGIN
         RETURN 0;
     END
     EXEC sp_executesql @def;
-    PRINT CONCAT(@Object, ': script 125''s block inserted');
+    PRINT CONCAT(@Object, ': the block "', @Marker, '" inserted');
     RETURN 0;
 END;
 GO
@@ -290,6 +305,28 @@ DECLARE @Lone NVARCHAR(MAX) = CONCAT(@nl,
     N'        IF @Type = ''MissingPunch'' AND (@In IS NULL OR @Out IS NULL) AND COALESCE(@In, @Out) IS NOT NULL', @nl,
     N'            SELECT @NewIn  = CASE WHEN @CorrectedTimeUtc < COALESCE(@In, @Out) THEN @CorrectedTimeUtc ELSE COALESCE(@In, @Out) END,', @nl,
     N'                   @NewOut = CASE WHEN @CorrectedTimeUtc < COALESCE(@In, @Out) THEN COALESCE(@In, @Out) ELSE @CorrectedTimeUtc END;');
+/* inserted right after the same statement as @Lone, AFTER it is applied: so it runs before @Lone, which then takes the
+   time as the IN and the punch as the OUT. The shift and the side are read as the Anomalies page reads them (its
+   loneSide): the one punch nearer the shift's end than its start is the day's OUT. */
+DECLARE @LateLone NVARCHAR(MAX) = CONCAT(@nl,
+    N'        /* script 125 (late arrival on a lone punch): a LATE ARRIVAL corrected on a day with ONE punch, nearer the shift''s', @nl,
+    N'           end than its start, and an undecided missing punch: the punch is the day''s OUT (a night whose IN punch is', @nl,
+    N'           missing has its one punch, the next morning''s, read as the IN, "late" by the whole night), so the time is the', @nl,
+    N'           missing IN and the ruling is the missing punch''s Correct, exactly (the next block takes the time as the IN and', @nl,
+    N'           the punch as the OUT). It replaced the punch with the time: no time out, nothing worked, both closed. */', @nl,
+    N'        IF @Type = ''LateArrival'' AND (@In IS NULL OR @Out IS NULL) AND COALESCE(@In, @Out) IS NOT NULL', @nl,
+    N'        BEGIN', @nl,
+    N'            DECLARE @rb125Missing BIGINT = NULL, @rb125Start DATETIME2 = NULL, @rb125End DATETIME2 = NULL;', @nl,
+    N'            SELECT TOP (1) @rb125Missing = m.AnomalyId,', @nl,
+    N'                   @rb125Start = COALESCE(m.ShiftStartUtc, la.ShiftStartUtc), @rb125End = COALESCE(m.ShiftEndUtc, la.ShiftEndUtc)', @nl,
+    N'            FROM attendance.ATTENDANCE_ANOMALY m', @nl,
+    N'            JOIN attendance.ATTENDANCE_ANOMALY la ON la.AnomalyId = @AnomalyId', @nl,
+    N'            WHERE m.AttendanceId = @AttId AND m.[Type] = ''MissingPunch'' AND m.Decision IS NULL', @nl,
+    N'            ORDER BY m.AnomalyId;', @nl,
+    N'            IF @rb125Missing IS NOT NULL', @nl,
+    N'               AND ABS(DATEDIFF(SECOND, COALESCE(@In, @Out), @rb125End)) < ABS(DATEDIFF(SECOND, COALESCE(@In, @Out), @rb125Start))', @nl,
+    N'                SELECT @AnomalyId = @rb125Missing, @Type = ''MissingPunch'';', @nl,
+    N'        END');
 INSERT INTO #rb125_edit (Seq, Name, Anchor, Needs, Params, Marker, InsertText, TryFirst) VALUES
     (1, N'attendance.usp_RosterMonth_Get', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
      N'@BranchId,@MonthDate,@CallerUserId', N'script 125 (rebuild approval)', @Measure, NULL),
@@ -301,7 +338,9 @@ INSERT INTO #rb125_edit (Seq, Name, Anchor, Needs, Params, Marker, InsertText, T
      N'IF OBJECT_ID(''attendance.usp_RosterRebuild_KeepApproval'') IS NULL
            EXEC (N''CREATE PROCEDURE attendance.usp_RosterRebuild_KeepApproval @BranchId INT, @MonthDate DATE AS RETURN 0;'');'),
     (4, N'attendance.usp_Anomaly_Decide', N'ELSE SET @NewOut = @CorrectedTimeUtc;', N'DECLARE @NewIn DATETIME2 = @In, @NewOut DATETIME2 = @Out;',
-     N'@AnomalyId,@Decision,@CorrectedTimeUtc,@Note,@DecidedByUserId', N'script 125 (lone punch)', @Lone, NULL);
+     N'@AnomalyId,@Decision,@CorrectedTimeUtc,@Note,@DecidedByUserId', N'script 125 (lone punch)', @Lone, NULL),
+    (5, N'attendance.usp_Anomaly_Decide', N'ELSE SET @NewOut = @CorrectedTimeUtc;', N'DECLARE @NewIn DATETIME2 = @In, @NewOut DATETIME2 = @Out;',
+     N'@AnomalyId,@Decision,@CorrectedTimeUtc,@Note,@DecidedByUserId', N'script 125 (late arrival on a lone punch)', @LateLone, NULL);
 SELECT @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END,
                          STRING_AGG(CONCAT(x.Name, N' (not the version script 125 knows)'), N', '))
 FROM (SELECT e.Name
@@ -351,24 +390,7 @@ BEGIN
     WHERE p.Code = 'ROSTER_REBUILD' AND r.Name IN (N'Owner', N'Admin')
       AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
     PRINT CONCAT('ROSTER_REBUILD: default role grants made now: ', @@ROWCOUNT);
-
-    /* the button is on the Roster page, which the web opens with ATTENDANCE_VIEW: a role given the rebuild here can
-       reach it (the stand-in's Owner role had neither, so the owner could not get to the button) */
-    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId)
-    SELECT r.RoleId, p.PermissionId
-    FROM security.[ROLE] r
-    CROSS JOIN security.PERMISSION p
-    WHERE p.Code = 'ATTENDANCE_VIEW' AND r.Name IN (N'Owner', N'Admin')
-      AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
-    PRINT CONCAT('ATTENDANCE_VIEW (the Roster page) granted now to ', @@ROWCOUNT, ' of the roles Owner and Admin that lacked it');
-    /* and, as script 103 keeps it (QA3 PAY-12), REPORT_VIEW goes with ATTENDANCE_VIEW */
-    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId)
-    SELECT r.RoleId, p.PermissionId
-    FROM security.[ROLE] r
-    CROSS JOIN security.PERMISSION p
-    WHERE p.Code = 'REPORT_VIEW' AND r.Name IN (N'Owner', N'Admin')
-      AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
-    PRINT CONCAT('REPORT_VIEW (held with ATTENDANCE_VIEW, script 103) granted now to ', @@ROWCOUNT, ' of the roles Owner and Admin that lacked it');
+    /* the view permissions the two pages need are granted with the days-to-check table (section 2), once */
 END
 ELSE PRINT 'permission ROSTER_REBUILD already there (its role grants are left as they are)';
 GO
@@ -459,6 +481,28 @@ BEGIN
     );
     PRINT 'table attendance.ROSTER_REBUILD_CHECK created';
 END
+/* THE VIEW PERMISSIONS THE TWO PAGES NEED, granted ONCE to the Owner and Admin roles where they lack them: EMP_VIEW (the
+   employee's page, where script 124's setting is - the stand-in's Owner role had EMP_VIEW_ALL but not EMP_VIEW),
+   ATTENDANCE_VIEW (the Roster page, where the rebuild's button is) and REPORT_VIEW, which every role holding
+   ATTENDANCE_VIEW holds (script 103, QA3 PAY-12). Earlier copies of 124 and 125 granted them only when each script's
+   permission was first created, so a database that ran one of those copies never got them; done now with the newest
+   table and recorded on it (the extended property MokaCo125ViewGrants): never again, so an administrator's removal
+   stands. */
+IF NOT EXISTS (SELECT 1 FROM sys.extended_properties
+               WHERE class = 1 AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK') AND minor_id = 0 AND name = N'MokaCo125ViewGrants')
+BEGIN
+    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId)
+    SELECT r.RoleId, p.PermissionId
+    FROM security.[ROLE] r
+    JOIN security.PERMISSION p ON p.Code IN ('EMP_VIEW', 'ATTENDANCE_VIEW', 'REPORT_VIEW')
+    WHERE r.Name IN (N'Owner', N'Admin')
+      AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
+    PRINT CONCAT('EMP_VIEW, ATTENDANCE_VIEW and REPORT_VIEW (the employee''s page, the Roster page): ', @@ROWCOUNT,
+                 ' grant(s) made now to the roles Owner and Admin that lacked them (once per database)');
+    EXEC sys.sp_addextendedproperty @name = N'MokaCo125ViewGrants', @value = N'the view grants of script 125 were made',
+         @level0type = N'SCHEMA', @level0name = N'attendance', @level1type = N'TABLE', @level1name = N'ROSTER_REBUILD_CHECK';
+END
+ELSE PRINT 'the view permissions of the two pages were granted once already (left as they are)';
 GO
 
 /* Append-only (as attendance.SHIFT_CHANGE): the run row may only be completed by the finish, never deleted; the branch
@@ -659,9 +703,10 @@ BEGIN
        the branch @BranchId (NULL = every active branch the caller may see: EMP_VIEW_ALL, or the branches they manage).
        Reasons: Paid, Manual, Pinned, Dismissed, Decided, Holiday, NoShift (left alone); Leave, HalfDayLeave;
        Worked, OtherShift, WorkedRestDay, WorkedNoRow, WorkedHoliday (2+ punches); to confirm: OnePunch, NightNoIn (one
-       punch, early the next morning: a night whose IN is missing) and LongDay (punches running longer than any of the
-       branch's shifts by more than 4 hours - a double shift, or a night split the wrong way); NoPunches, Rest (no punch:
-       a rest day). */
+       punch, early the next morning: a night whose IN is missing), PrevNightOut (the 1st's one punch, early in the
+       morning, of a night worker: the out of last month's last night, a rest day suggested) and LongDay (punches running
+       longer than any of the branch's shifts by more than 4 hours - a double shift, or a night split the wrong way);
+       NoPunches, Rest (no punch: a rest day). */
     DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
     DECLARE @MonthEnd DATE = EOMONTH(@From);
     DECLARE @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
@@ -1018,7 +1063,7 @@ BEGIN
                  WHERE rd.EmployeeId = pl.EmployeeId AND rd.WorkDate = pl.WorkDate
                  ORDER BY rd.RebuildDayId DESC) rd
     WHERE pl.PunchCount >= 1 AND pl.CurExists = 1
-      AND rd.Reason IN ('OnePunch', 'NightNoIn', 'LongDay') AND rd.PunchCount = pl.PunchCount AND rd.FirstPunch = pl.FirstPunch
+      AND rd.Reason IN ('OnePunch', 'NightNoIn', 'PrevNightOut', 'LongDay') AND rd.PunchCount = pl.PunchCount AND rd.FirstPunch = pl.FirstPunch
       AND rd.AfterIsRestDay = pl.CurIsRestDay AND ISNULL(rd.AfterShiftId, -1) = ISNULL(pl.CurShiftId, -1);
 
     /* rule D5's other fallback: the shift the person worked most that month */
@@ -1067,6 +1112,25 @@ BEGIN
                       WHEN CurShiftId = SuggestedShiftId THEN 'Worked'
                       ELSE 'OtherShift' END
     WHERE Reason = '' AND PunchCount >= 2 AND SuggestedShiftId IS NOT NULL;
+
+    /* THE 1st'S ONE PUNCH, EARLY IN THE MORNING, OF A PERSON WHO WORKS NIGHTS (@nw), within @Hours of the end of one of
+       the branch's nights: probably the OUT of the night of the last day of the month before, which this plan cannot
+       change (the night before the 1st keeps its row; saved as a night, it would have taken the punch). To confirm with
+       a REST DAY suggested (PrevNightOut): the shift starting nearest the punch is a morning the person never worked,
+       and keeping it gave a working day with a missing punch. Like any rest day picked for a day with a punch, the
+       punch stays: the day is then entered as a rest day on Daily attendance (or the month before is rebuilt first). */
+    UPDATE pl SET Reason = 'PrevNightOut', NeedsConfirm = 1, NewExists = 1,
+        NewShiftId = CASE WHEN pl.PrevChoice = 1 THEN pl.CurShiftId END,
+        NewIsRestDay = CASE WHEN pl.PrevChoice = 1 THEN pl.CurIsRestDay ELSE 1 END
+    FROM @plan pl
+    WHERE pl.Reason = '' AND pl.WorkDate = @From AND pl.PunchCount = 1 AND pl.NightNoIn = 0
+      AND CAST(pl.FirstPunch AS DATE) = @From
+      AND pl.EmployeeId IN (SELECT EmployeeId FROM @nw)
+      AND EXISTS (SELECT 1 FROM @bs bs
+                  JOIN attendance.SHIFT s ON s.ShiftId = bs.ShiftId AND s.CrossesMidnight = 1
+                  WHERE bs.BranchId = pl.BranchId
+                    AND pl.FirstPunch <= DATEADD(HOUR, @Hours, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime),
+                                                                       CAST(@From AS DATETIME2))));
 
     UPDATE @plan SET Reason = CASE WHEN NightNoIn = 1 THEN 'NightNoIn' ELSE 'OnePunch' END, NeedsConfirm = 1, NewExists = 1,
         NewShiftId = CASE WHEN PrevChoice = 1 THEN CurShiftId ELSE SuggestedShiftId END,
@@ -1600,7 +1664,11 @@ BEGIN
        lateness - it waits with the missing punch for HR, who enters the IN (the missing punch's Correct takes a time
        before the punch as the IN, section 12). The day after the rebuilt days (today, or the 1st of the next month)
        is worked out again for the people of the run's branches, as attendance.usp_Attendance_ReprocessDay does for
-       one day: a record built there before the rebuild may hold the last night's out punch.
+       one day: a record built there before the rebuild may hold the last night's out punch. When nothing is left for
+       that day - no punch attributed to it and no roster row of an approved month - its record is removed (unless HR
+       touched it: manual, a decided anomaly, a correction request), as a day worked out from nothing has none: the day
+       rule alone rewrote it as 'Absent' (it returns early only when no record exists), shown on Daily attendance and
+       My attendance for a night worker resting on the 1st.
        DecideAll is RUN, not captured: its result set goes through to the caller (trap 14 - an INSERT...EXEC around it
        breaks as soon as anything it calls captures a procedure, and production holds bodies the repository has not);
        what it excused is counted by the note it files. Then the saved month is checked against
@@ -1621,7 +1689,7 @@ BEGIN
 
     DECLARE @Note NVARCHAR(300) = CONCAT(N'Excused when the roster was rebuilt from attendance (#', @RebuildId, N').');
     DECLARE @Rederived INT = 0, @n INT, @rc INT, @B INT, @Rederive BIT;
-    DECLARE @NxEmp INT, @NxDay DATE;
+    DECLARE @NxEmp INT, @NxDay DATE, @NxAtt BIGINT;
     DECLARE @nx TABLE (EmployeeId INT NOT NULL PRIMARY KEY);
     DECLARE @nn TABLE (AttendanceId BIGINT NOT NULL PRIMARY KEY, EmployeeId INT NOT NULL, WorkDate DATE NOT NULL);
     SET @Next = DATEADD(DAY, 1, @RunTo);
@@ -1645,7 +1713,35 @@ BEGIN
             WHILE EXISTS (SELECT 1 FROM @nx)
             BEGIN
                 SELECT TOP 1 @NxEmp = EmployeeId FROM @nx ORDER BY EmployeeId;
-                EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @NxEmp, @WorkDate = @Next;
+                /* nothing left for that day - no punch attributed to it, no roster row of an approved month (the day rule:
+                   "nothing rostered, nothing punched, nothing to say", no absence): the record built there before goes,
+                   unless HR touched it (manual, a decided anomaly, a correction request) or the day is paid. Its punch
+                   pairs and undecided anomalies go with it (cascade), and the exit leave posted for it is posted again,
+                   as for a day outside the employment (script 124's day rule) */
+                SET @NxAtt = NULL;
+                IF NOT EXISTS (SELECT 1 FROM attendance.RAW_DEVICE_LOG r
+                               WHERE r.EmployeeId = @NxEmp AND r.PunchTimeUtc >= CAST(@Next AS DATETIME2)
+                                 AND r.PunchTimeUtc < CAST(DATEADD(DAY, 2, @Next) AS DATETIME2)
+                                 AND attendance.fn_AttributedWorkDate(r.EmployeeId, r.PunchTimeUtc) = @Next)
+                   AND NOT EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT sa
+                                   JOIN attendance.ROSTER_MONTH rm ON rm.BranchId = hr.fn_EmployeeBranchOn(@NxEmp, @Next)
+                                                                  AND rm.MonthDate = DATEFROMPARTS(YEAR(@Next), MONTH(@Next), 1)
+                                                                  AND rm.[Status] = 'Approved'
+                                   WHERE sa.EmployeeId = @NxEmp AND sa.WorkDate = @Next)
+                   AND payroll.fn_IsPeriodPaid(@NxEmp, @Next) = 0
+                    SELECT @NxAtt = a.AttendanceId
+                    FROM attendance.ATTENDANCE_RECORD a
+                    WHERE a.EmployeeId = @NxEmp AND a.WorkDate = @Next AND a.IsManual = 0
+                      AND NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY an WHERE an.AttendanceId = a.AttendanceId AND an.Decision IS NOT NULL)
+                      AND NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_CORRECTION c WHERE c.AttendanceId = a.AttendanceId);
+                IF @NxAtt IS NOT NULL
+                BEGIN
+                    BEGIN TRAN;
+                    DELETE FROM attendance.ATTENDANCE_RECORD WHERE AttendanceId = @NxAtt AND IsManual = 0;   -- pairs and anomalies cascade
+                    EXEC workflow.usp_ExitPermission_RepostDay @EmployeeId = @NxEmp, @WorkDate = @Next;
+                    COMMIT TRAN;
+                END
+                ELSE EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @NxEmp, @WorkDate = @Next;
                 SET @Rederived += 1;
                 DELETE FROM @nx WHERE EmployeeId = @NxEmp;
             END
@@ -1768,9 +1864,10 @@ GO
 
 /* ---------------------------------------------------------------- 12. four procedures patched in place */
 /* THE LIVE TEXT IS EDITED, NOT REPLACED (trap 13 / CON-7): each procedure keeps whatever production holds; a short block
-   marked "script 125 (rebuild approval)" (or "script 125 (lone punch)") is inserted right after one statement it is
-   known by, which the guard at the top found exactly once and tried (#rb125_patch, #rb125_edit). Then CREATE becomes
-   ALTER and the text is run.
+   marked "script 125 (rebuild approval)" (or "script 125 (lone punch)", "script 125 (late arrival on a lone punch)") is
+   inserted right after one statement it is known by, which the guard at the top found exactly once and tried
+   (#rb125_patch, #rb125_edit). Then CREATE becomes ALTER and the text is run. Each block is inserted only where it is
+   missing, so a database that already carries the others gets the missing one alone.
    - attendance.usp_RosterMonth_Get (the banner) and workflow.usp_RosterApproval_Create (submitting again) measure
      "changed since approval" against the later of the latest approved request and the month's own approval while the
      month is Approved (they read the month's own only when no request ever approved it): a rebuilt month does not read
@@ -1781,7 +1878,9 @@ GO
    - attendance.usp_Anomaly_Decide (script 100's body: a Correct ruling): a missing punch on a day with one punch takes
      the time entered BEFORE that punch as the IN and the punch as the OUT (it refused: "the corrected time leaves the
      out time at or before the in time"). A night whose IN punch is missing - the rebuild proposes them (NightNoIn) -
-     has its one punch, the next morning's, read as the IN; HR could only enter the whole day by hand. */
+     has its one punch, the next morning's, read as the IN; HR could only enter the whole day by hand. Then the late
+     arrival's block, inserted after the same statement, so before that one: a Correct of such a day's LATE ARRIVAL (its
+     one punch nearer the shift's end than its start, its missing punch undecided) is the missing punch's Correct. */
 DECLARE @rc INT = 0, @Name NVARCHAR(128), @Anchor NVARCHAR(400), @Insert NVARCHAR(MAX), @Marker NVARCHAR(60);
 DECLARE e_cur CURSOR LOCAL STATIC FOR SELECT Name, Anchor, InsertText, Marker FROM #rb125_edit ORDER BY Seq;
 OPEN e_cur; FETCH NEXT FROM e_cur INTO @Name, @Anchor, @Insert, @Marker;
@@ -1857,7 +1956,7 @@ BEGIN
            CAST(CASE WHEN EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
                                   WHERE d.RebuildId = c.RebuildId AND d.EmployeeId = c.EmployeeId
                                     AND d.WorkDate BETWEEN DATEADD(DAY, -1, c.WorkDate) AND DATEADD(DAY, 1, c.WorkDate)
-                                    AND d.Reason IN ('OnePunch', 'NightNoIn', 'LongDay')) THEN 1 ELSE 0 END AS BIT) AS NextToConfirmed
+                                    AND d.Reason IN ('OnePunch', 'NightNoIn', 'PrevNightOut', 'LongDay')) THEN 1 ELSE 0 END AS BIT) AS NextToConfirmed
     FROM attendance.ROSTER_REBUILD_CHECK c
     JOIN hr.EMPLOYEE e ON e.EmployeeId = c.EmployeeId
     WHERE c.RebuildId = @RebuildId

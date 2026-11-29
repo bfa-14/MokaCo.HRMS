@@ -106,8 +106,11 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterMonth_Get')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_RosterApproval_Create')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_Reversal_UndoEffects')), N'')) > 0
-                                                      AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0, 1, 0),
-       N'attendance.usp_RosterRebuild_GetDaysToCheck (an earlier copy of 125 lacks it); usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide carry its block'),
+                                                      AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
+                                                      AND CHARINDEX(N'script 125 (late arrival on a lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
+                                                      AND EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND minor_id = 0 AND name = N'MokaCo125ViewGrants'
+                                                                    AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK')), 1, 0),
+       N'usp_RosterRebuild_GetDaysToCheck; its block in usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, its two in usp_Anomaly_Decide; the view grants made once'),
  (126, N'126_owner_admin_full_access.sql',         @fa126,
        N'security.usp_Role_SavePermissions, and no check it edited holds its old text (security.fn_FullAccess_Pending): a later script put one back, run 126 again'),
  (127, N'127_sis_payroll_posting.sql',             IIF(OBJECT_ID('payroll.usp_SisLink_SignInRefused') IS NOT NULL

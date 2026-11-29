@@ -593,4 +593,82 @@ public class AttendanceAnomalyTests
         Assert.Equal(1, all.DaysRecomputed);
         Assert.Equal(10, (await f.RecordAsync(day)).LateDeductMinutes);
     }
+
+    /* ---- script 125 (late arrival on a lone punch): "Correct time" on the late arrival of a day whose one punch is its OUT ---- */
+    private sealed class CorrectedRow
+    {
+        public long AnomalyId { get; set; }
+        public string Type { get; set; } = string.Empty;
+        public string? Decision { get; set; }
+        public DateTime? FirstInUtc { get; set; }
+        public DateTime? LastOutUtc { get; set; }
+        public int WorkedMinutes { get; set; }
+        public decimal? DayFraction { get; set; }
+        public bool HasAnomaly { get; set; }
+    }
+
+    /// <summary>A night 22:00-06:00 on <paramref name="day"/> whose IN punch is missing: its one punch, 06:05 the next
+    /// morning, is read as the IN - "late" by the whole night - with a missing punch.</summary>
+    private static async Task NightWithoutInAsync(Fixture f, DateTime day)
+    {
+        await f.Db.ExecuteAsync(
+            """
+            INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+            VALUES (N'ZZ 22-06', '22:00', '06:00', NULL, 1, 0, 1);
+            INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@E, SCOPE_IDENTITY(), @D, 0);
+            """, new { E = f.EmployeeId, D = day }, f.Tx);
+        await f.PunchAsync(day.AddDays(1).AddHours(6).AddMinutes(5), isOut: false);
+        await f.ComputeAsync(day);
+    }
+
+    [DbFact]
+    public async Task Correcting_the_late_arrival_of_a_night_whose_IN_is_missing_enters_the_IN_as_its_missing_punch_would()
+    {
+        await using var f = await Fixture.OpenAsync();
+        var day = Day.AddDays(4);
+        await NightWithoutInAsync(f, day);
+        var before = await f.AnomaliesAsync(day);
+        var late = before.Single(a => a.Type == "LateArrival");
+        var missing = before.Single(a => a.Type == "MissingPunch");
+        Assert.Equal(day.AddDays(1).AddHours(6).AddMinutes(5), late.PunchInUtc);
+        Assert.Null(late.PunchOutUtc);
+
+        // HR clicks "Correct time" on the LATE ARRIVAL row and enters when the night really began: the time is the IN and
+        // the morning punch the OUT, exactly as the missing punch's Correct does (it used to replace the punch with the
+        // time: no time out, 0 minutes worked, both anomalies closed and nothing left to block payroll).
+        var answer = await f.Db.QuerySingleAsync<CorrectedRow>(
+            "attendance.usp_Anomaly_Decide",
+            new { AnomalyId = late.AnomalyId, Decision = "Correct", CorrectedTimeUtc = day.AddHours(22), Note = (string?)null, DecidedByUserId = (int?)null },
+            f.Tx, commandType: System.Data.CommandType.StoredProcedure);
+
+        Assert.Equal((missing.AnomalyId, "MissingPunch", "Corrected"), (answer.AnomalyId, answer.Type, answer.Decision));
+        Assert.Equal((day.AddHours(22), day.AddDays(1).AddHours(6).AddMinutes(5)), (answer.FirstInUtc, answer.LastOutUtc));
+        var r = await f.RecordAsync(day);
+        Assert.True(r.IsManual);
+        Assert.True(r.WorkedMinutes >= 480, $"worked {r.WorkedMinutes}");
+        Assert.Equal((0, 1.00m, 0), (r.LateMinutes, r.DayFraction, r.UndecidedAnomalies));
+        Assert.Equal("Corrected", (await f.AnomaliesAsync(day)).Single(a => a.AnomalyId == missing.AnomalyId).Decision);
+    }
+
+    [DbFact]
+    public async Task Correcting_a_late_IN_on_a_day_whose_out_is_missing_still_corrects_the_IN()
+    {
+        await using var f = await Fixture.OpenAsync();
+        var day = Day.AddDays(2);
+        await f.PunchAsync(day.AddHours(7).AddMinutes(40), isOut: false);      // 07:00-15:00: 40 minutes late, no out
+        await f.ComputeAsync(day);
+        var before = await f.AnomaliesAsync(day);
+        var late = before.Single(a => a.Type == "LateArrival");
+        var missing = before.Single(a => a.Type == "MissingPunch");
+
+        // The one punch is nearer the shift's start: it is the IN, so the late arrival's own Correct, as before.
+        var answer = await f.Db.QuerySingleAsync<CorrectedRow>(
+            "attendance.usp_Anomaly_Decide",
+            new { AnomalyId = late.AnomalyId, Decision = "Correct", CorrectedTimeUtc = day.AddHours(7), Note = (string?)null, DecidedByUserId = (int?)null },
+            f.Tx, commandType: System.Data.CommandType.StoredProcedure);
+
+        Assert.Equal((late.AnomalyId, "LateArrival", "Corrected"), (answer.AnomalyId, answer.Type, answer.Decision));
+        Assert.Equal(day.AddHours(7), answer.FirstInUtc);
+        Assert.DoesNotContain(await f.AnomaliesAsync(day), a => a.AnomalyId == missing.AnomalyId && a.Decision == "Corrected");
+    }
 }
