@@ -65,8 +65,10 @@
    ONE LOCK ORDER: every payroll writer locks the run row first, then its payslips. Production's supplemental generator is
    preceded by payroll.usp_LineEdit_LockRun in the API's transaction; script 124's hr.usp_Employee_SetExempt is EDITED IN
    PLACE (a block marked 'script 128 (lock order)' after its employee lock); both took the payslips first and could
-   deadlock with a save or a Generate. The run's full salary is red for the Owner only when the person who set it is paid
-   by the run and gained from it (payroll.fn_PayBasis_FullWaives); otherwise a grey note says they are paid by it too.
+   deadlock with a save or a Generate. That procedure holds two of script 126's checks, so the edit is followed by
+   EXEC security.usp_FullAccess_Align, as 124 and 125 end (MOKACO_HANDOFF.md §11 trap 38). The run's full salary is red
+   for the Owner only when the person who set it is paid by the run and gained from it (payroll.fn_PayBasis_FullWaives);
+   otherwise a grey note says they are paid by it too.
 
    REDEFINED FROM THE LIVE TEXT (hash-guarded below; every change in them is marked 'script 128'):
    payroll.usp_PayrollRun_Generate (117), payroll.fn_PayslipInputs (103), payroll.usp_PayrollRun_AssertReady (108),
@@ -2663,8 +2665,10 @@ GO
      the API calls payroll.usp_LineEdit_LockRun first, in the generator's own transaction.
    - script 124's hr.usp_Employee_SetExempt (the person's payslips in open runs deleted, then those runs updated). Its
      live text is EDITED IN PLACE: a block marked 'script 128 (lock order)' goes right after its employee lock and locks
-     the open runs that hold the person's payslip before anything else changes. Re-running 124 removes the block; running
-     this script again puts it back (deploy/check-scripts.sql reads it). */
+     the open runs that hold the person's payslip before anything else changes. 124 run again over this script stops at
+     its own guard with nothing applied (this script's Approve has a parameter it does not know); once 103 is run again,
+     124 runs and puts back its copy without the block, and running this script again puts it back (deploy/check-scripts.sql
+     reads it). */
 CREATE OR ALTER PROCEDURE payroll.usp_LineEdit_LockRun
     @PayrollRunId INT
 AS
@@ -2735,6 +2739,13 @@ BEGIN
         PRINT 'hr.usp_Employee_SetExempt: the open runs of the person are locked before the clean-up (script 128 (lock order))';
     END
 END
+GO
+
+/* script 126 edits the live text of hr.usp_Employee_SetExempt (its two Owner and Admin checks), which this script has just
+   installed again with its block: its edits are made again here, so the Owner and Admin keep passing it whatever text
+   the block was put into, and check-scripts does not show 126 missing (MOKACO_HANDOFF.md §11 trap 38). 128 needs 126, so
+   the procedure is there; the guard keeps the rule of 124 and 125. */
+IF OBJECT_ID('security.usp_FullAccess_Align') IS NOT NULL EXEC security.usp_FullAccess_Align;
 GO
 
 /* ------------------------- 11. one payslip's changes (the LAST object: the deploy guard's marker) ------------------------- */

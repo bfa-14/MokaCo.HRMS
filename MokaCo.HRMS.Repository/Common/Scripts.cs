@@ -166,7 +166,8 @@ public static class Scripts
         new(SisPayrollPosting127, "payroll.usp_SisLink_SignInRefused"),
         // The last procedure the script creates. check-scripts.sql also reads 'script 128' in Generate, fn_PayslipInputs,
         // Approve, AssertReady and 127's usp_SisPosting_Costs, and its lock-order block in 124's hr.usp_Employee_SetExempt, so
-        // re-running 103, 108, 117 or 124 shows 128 as missing again (127 refuses to run again over 128's cost reader).
+        // re-running 103, 108 or 117 shows 128 as missing again. 124 and 127 refuse to run again over 128 (124's guard does
+        // not know Approve's @ExpectedGeneratedAt; 127 does not own 128's cost reader) and apply nothing.
         new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
     ];
 }

@@ -7,6 +7,8 @@ using Moq;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Api.Controllers;
 using MokaCo.HRMS.Api.Hubs;
+using MokaCo.HRMS.Model.Payroll;
+using MokaCo.HRMS.Services.Payroll;
 using MokaCo.HRMS.Services.Payroll.Sis;
 using MokaCo.HRMS.Services.Workflow;
 
@@ -16,7 +18,8 @@ namespace MokaCo.HRMS.Tests.Payroll;
 /// "Post to SIS" / "Retry" on the payroll run page (script 127): SIS_LINK_ADMIN or PAYROLL_APPROVE may post (neither
 /// needs PAYROLL_VIEW besides), anyone else gets 403; the post runs to its end even when the browser goes away (the
 /// request's own token is never handed to the posting, which a disconnect would cancel half-way through); the posting's
-/// refusals keep their status.
+/// refusals keep their status. And the approval itself, since 127 met 128: it passes the generation the Owner was shown
+/// and queues the run for SIS once, only when it succeeded.
 /// </summary>
 public class PayrollSisControllerTests
 {
@@ -94,5 +97,55 @@ public class PayrollSisControllerTests
             .ThrowsAsync(new WorkflowException(409, "This run is being sent to SIS right now. Wait a moment and look again."));
         var answer = Assert.IsType<ObjectResult>(await controller.Post(12));
         Assert.Equal(409, answer.StatusCode);
+    }
+
+    /* ---- the approval (127 + 128): 128 sends the generation the Owner was shown; 127 queues the run for SIS ---- */
+
+    private static (PayrollController Controller, Mock<IPayrollService> Payroll, Mock<ISisPostingQueue> Queue) MakeApprove()
+    {
+        var payroll = new Mock<IPayrollService>();
+        var queue = new Mock<ISisPostingQueue>();
+        var context = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                [new Claim(ClaimTypes.NameIdentifier, "7"), new Claim("perm", "PAYROLL_APPROVE")], "test")),
+        };
+        var controller = new PayrollController(payroll.Object, Mock.Of<ILiveNotifier>(), queue.Object)
+        {
+            ControllerContext = new ControllerContext { HttpContext = context },
+        };
+        return (controller, payroll, queue);
+    }
+
+    [Fact]
+    public async Task An_approval_passes_the_generation_shown_and_queues_the_run_for_SIS_once()
+    {
+        var shown = new DateTime(2026, 11, 29, 10, 15, 30, 123, DateTimeKind.Unspecified).AddTicks(4567);
+        var (controller, payroll, queue) = MakeApprove();
+        payroll.Setup(p => p.ApproveAsync(12, 7, false, shown))
+            .ReturnsAsync(new PayrollRunStatusResult { PayrollRunId = 12, Status = "Approved", LockedAt = DateTime.UtcNow });
+
+        Assert.IsType<OkObjectResult>(await controller.Approve(12, new PayrollRunApproveRequest { ExpectedGeneratedAt = shown }));
+
+        payroll.Verify(p => p.ApproveAsync(12, 7, false, shown), Times.Once());
+        queue.Verify(q => q.Enqueue(12, 7), Times.Once());
+        queue.Verify(q => q.Enqueue(It.IsAny<int>(), It.IsAny<int?>()), Times.Once());
+    }
+
+    [Fact]
+    public async Task A_refused_or_missing_approval_queues_nothing_for_SIS()
+    {
+        var (controller, payroll, queue) = MakeApprove();
+        // 128's refusal of a run regenerated after the Owner's list of changes was read
+        payroll.Setup(p => p.ApproveAsync(12, 7, false, It.IsAny<DateTime?>()))
+            .ThrowsAsync(new WorkflowException(409, "This run was generated again after you opened it. Read its changes again before approving."));
+        payroll.Setup(p => p.ApproveAsync(13, 7, false, It.IsAny<DateTime?>()))
+            .ReturnsAsync((PayrollRunStatusResult?)null);
+
+        var refused = Assert.IsType<ObjectResult>(await controller.Approve(12, new PayrollRunApproveRequest { ExpectedGeneratedAt = DateTime.UtcNow }));
+        Assert.Equal(409, refused.StatusCode);
+        Assert.IsType<NotFoundResult>(await controller.Approve(13, null));
+
+        queue.Verify(q => q.Enqueue(It.IsAny<int>(), It.IsAny<int?>()), Times.Never());
     }
 }

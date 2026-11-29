@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Api.Controllers;
+using MokaCo.HRMS.Model.Security;
 
 namespace MokaCo.HRMS.Tests.Security;
 
@@ -86,5 +87,25 @@ public class PermissionDeniedResultHandlerTests
         Assert.Equal(["PAYROLL_BASIS_SET"], PermissionDeniedResultHandler.MissingPermissions(policy, SignedIn("PAYROLL_VIEW")));
         // the fallback policy (signed in, nothing more) names no permission: the framework's own answer stands
         Assert.Empty(PermissionDeniedResultHandler.MissingPermissions(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build(), SignedIn()));
+    }
+
+    [Fact]
+    public async Task The_requirement_HasPermission_builds_since_script_126_is_read()
+    {
+        // 126 swapped RequireClaim("perm", code) for its own PermissionRequirement: read both, or the 403 is empty again
+        var policy = await PolicyOfAsync(nameof(PayrollController.SetRunBasis));
+        Assert.Contains(policy.Requirements, r => r is PermissionRequirement { Code: "PAYROLL_BASIS_SET" });
+        Assert.Equal(["PAYROLL_BASIS_SET"], PermissionDeniedResultHandler.MissingPermissions(policy, SignedIn("PAYROLL_VIEW")));
+        Assert.Empty(PermissionDeniedResultHandler.MissingPermissions(policy, SignedIn("PAYROLL_BASIS_SET")));
+    }
+
+    [Fact]
+    public async Task The_Owner_and_the_Admin_are_never_told_a_code_is_missing()
+    {
+        // the full-access claim passes every code (script 126), one added after the token was issued too
+        var policy = await PolicyOfAsync(nameof(PayrollController.EditLine));
+        var fullAccess = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, "1"), new Claim(FullAccessRoles.ClaimType, "true")], "Test"));
+        Assert.Empty(PermissionDeniedResultHandler.MissingPermissions(policy, fullAccess));
     }
 }

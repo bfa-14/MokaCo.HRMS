@@ -30,16 +30,31 @@ public sealed class PermissionDeniedResultHandler : IAuthorizationMiddlewareResu
         await _default.HandleAsync(next, context, policy, authorizeResult);
     }
 
-    /// <summary>The permission codes the policy asks for (its "perm" claim requirements) that the caller does not hold.</summary>
+    /// <summary>
+    /// The permission codes the policy asks for that the caller does not hold. [HasPermission] builds a
+    /// <see cref="PermissionRequirement"/> since script 126 (the Owner and Admin's full-access claim passes it, so they are
+    /// never told a code is missing); a policy built with RequireClaim("perm", ...) - the form before 126, or one written
+    /// by hand - is read too, and is met by ANY of its values.
+    /// </summary>
     public static IReadOnlyList<string> MissingPermissions(AuthorizationPolicy policy, System.Security.Claims.ClaimsPrincipal user)
-        => policy.Requirements
-            .OfType<ClaimsAuthorizationRequirement>()
-            .Where(r => r.ClaimType == "perm" && r.AllowedValues is not null)
-            // a requirement is met by ANY of its values: it is unmet when the caller holds none of them
-            .Where(r => !r.AllowedValues!.Any(user.HasPermission))
-            .SelectMany(r => r.AllowedValues!)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
+    {
+        var missing = new List<string>();
+        foreach (var requirement in policy.Requirements)
+        {
+            switch (requirement)
+            {
+                case PermissionRequirement p when !user.HasPermission(p.Code):
+                    missing.Add(p.Code);
+                    break;
+                // a requirement is met by ANY of its values: it is unmet when the caller holds none of them
+                case ClaimsAuthorizationRequirement c when c.ClaimType == "perm" && c.AllowedValues is not null
+                                                           && !c.AllowedValues.Any(user.HasPermission):
+                    missing.AddRange(c.AllowedValues);
+                    break;
+            }
+        }
+        return missing.Distinct(StringComparer.Ordinal).ToList();
+    }
 
     public static string Message(IReadOnlyList<string> codes)
         => $"You do not have the permission this needs ({string.Join(", ", codes)}). Ask the Owner or an Admin to give it to your role on Security > Role permissions.";
