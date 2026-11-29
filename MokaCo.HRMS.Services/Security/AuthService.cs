@@ -116,6 +116,7 @@ public class AuthService : IAuthService
             return AuthResult.Fail("Account is disabled.");
         if (stampFromRotation)
             user.SessionStamp = rotated.SessionStamp;
+        user.FullAccess = await HasFullAccessAsync(user.UserId);
 
         var perms = (await _users.GetPermissionsAsync(user.UserId)).Select(p => p.Code);
         var (access, accessExp) = _jwt.CreateAccessToken(user, perms);
@@ -147,9 +148,18 @@ public class AuthService : IAuthService
             UserId = user.UserId,
             Username = user.Username,
             Roles = roles,
-            Permissions = perms
+            Permissions = perms,
+            FullAccess = FullAccessRoles.AnyFullAccess(roles)
         };
     }
+
+    /// <summary>
+    /// The Owner or the Admin (script 126): read from the account's roles at every token, so a role given or taken
+    /// away counts from the next refresh. The token then carries the full-access claim, which passes every
+    /// permission check - a code added after the token was issued included.
+    /// </summary>
+    private async Task<bool> HasFullAccessAsync(int userId)
+        => FullAccessRoles.AnyFullAccess(await _users.GetRoleNamesAsync(userId) ?? []);
 
     /// <summary>
     /// The refresh token first, and only while the account is active with the password hash just
@@ -177,6 +187,7 @@ public class AuthService : IAuthService
             _missingScript?.FellBack(missing, "sign-in issues its refresh token with the inline insert from before it");
             await _tokens.CreateLegacyAsync(user.UserId, hash, expires, ip);
         }
+        user.FullAccess = await HasFullAccessAsync(user.UserId);
 
         var perms = (await _users.GetPermissionsAsync(user.UserId)).Select(p => p.Code);
         var (access, accessExp) = _jwt.CreateAccessToken(user, perms);

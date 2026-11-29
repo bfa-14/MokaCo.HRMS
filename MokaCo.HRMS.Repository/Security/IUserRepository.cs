@@ -44,4 +44,12 @@ public interface IUserRepository
     /// on an unknown user or role, and when the change would leave no active Admin.
     /// </summary>
     Task<IEnumerable<UserRoleItem>> SetRolesAsync(int userId, IEnumerable<int> roleIds, int? assignedBy);
+
+    /// <summary>
+    /// security.usp_User_AssertOwnerRoleChange (script 126): may <paramref name="actedBy"/> give these roles to the user
+    /// (null = an account being created)? Null when yes - the Owner role is not added or removed, or the caller is the
+    /// Owner, or nobody is the Owner yet and it is not for himself - else the refusal sentence. Throws
+    /// <see cref="Common.MissingScriptException"/> while script 126 is not applied.
+    /// </summary>
+    Task<string?> CheckOwnerRoleChangeAsync(int? userId, IEnumerable<int> roleIds, int actedBy);
 }
