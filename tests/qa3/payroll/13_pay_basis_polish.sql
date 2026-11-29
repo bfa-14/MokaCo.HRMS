@@ -2,7 +2,9 @@
    payroll.usp_PayBasis_GetPeople), a person's basis set before the first Generate, the readiness refusal for a run naming
    the people paid by attendance who hold it back (and Create's sentence unchanged), a run that reads out of date not sent
    to review (payroll.usp_PayrollRun_SendToReviewChecked: a change saved after the last generation, a payslip's inputs
-   changed), a current run sent, and Approve's sentence for a run regenerated after the Owner's list was read.
+   changed), a current run sent, and Approve's sentence for a run regenerated after the Owner's list was read; the row of
+   the person reading (IsViewerOwn); a long list of people out of date cut between two of them ("and N more"), and a user
+   production's send to review refuses hearing its own sentence first (where its text checks a role).
    Runs on a dev database with scripts 124-130 applied (the stand-in, or a copy of the live server: production's send to
    review is the live text there, called and never changed), in transactions that are rolled back; months of 2099, the
    procedures' clock injected; its own NSSF / tax / rate / settings (those of 11_pay_basis).
@@ -64,7 +66,9 @@ DECLARE @r TABLE (PayrollRunId INT, EmployeeId INT, LineEditId INT);
 DECLARE @s TABLE (PayrollRunId INT, [Status] VARCHAR(12));
 DECLARE @people TABLE (EmployeeId INT, EmployeeName NVARCHAR(150), BranchName NVARCHAR(150), Basis VARCHAR(12), IsOwn BIT, OwnReason NVARCHAR(400),
                        PayslipId INT, CountedUpTo DATE, UnprocessedPunches INT, OpenAnomalies INT, PendingCorrections INT, RosteredDaysWithNoRecord INT,
-                       UndecidedExitVariances INT, UndecidedAnomalies INT, UndecidedUnrosteredDays INT, UnrosteredDaysBlock BIT, IsReady BIT);
+                       UndecidedExitVariances INT, UndecidedAnomalies INT, UndecidedUnrosteredDays INT, UnrosteredDaysBlock BIT, IsReady BIT,
+                       IsViewerOwn BIT);
+DECLARE @Viewer INT;
 
 /* ======== A. who holds a run back, a run sent to review out of date, Approve's sentence ======== */
 BEGIN TRAN;
@@ -94,6 +98,21 @@ IF (SELECT CONCAT(EmployeeName, '|', BranchName, '|', Basis, '|', IsOwn, '|', Ow
        <> N'QA3 Polish One|QA3 Polish Branch|Attendance|1|P1 came every day|0|0'
    OR (SELECT CONCAT(Basis, '|', IsOwn, '|', IsReady) FROM @people WHERE EmployeeId = @P2) <> 'Full|0|1'
     BEGIN SET @fails += 1; RAISERROR('13 A2: the run''s people before Generate are not as set.', 16, 1); END
+/* the row that pays the reader is marked (a user who is nobody's employee becomes P1's), and only for that reader */
+SET @Viewer = (SELECT TOP 1 u.UserId FROM security.[USER] u WHERE NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE e WHERE e.UserId = u.UserId) ORDER BY u.UserId);
+IF @Viewer IS NOT NULL
+BEGIN
+    UPDATE hr.EMPLOYEE SET UserId = @Viewer WHERE EmployeeId = @P1;
+    DELETE FROM @people;
+    INSERT INTO @people EXEC payroll.usp_PayBasis_GetPeople @PayrollRunId = @Run, @AsOfDate = '2099-04-02', @ViewerUserId = @Viewer;
+    IF (SELECT IsViewerOwn FROM @people WHERE EmployeeId = @P1) <> 1 OR EXISTS (SELECT 1 FROM @people WHERE EmployeeId <> @P1 AND IsViewerOwn = 1)
+        BEGIN SET @fails += 1; RAISERROR('13 A2: the reader''s own row is not the only one marked.', 16, 1); END
+    DELETE FROM @people;
+    INSERT INTO @people EXEC payroll.usp_PayBasis_GetPeople @PayrollRunId = @Run, @AsOfDate = '2099-04-02';
+    IF EXISTS (SELECT 1 FROM @people WHERE IsViewerOwn = 1)
+        BEGIN SET @fails += 1; RAISERROR('13 A2: a row is marked as the reader''s with no reader.', 16, 1); END
+    UPDATE hr.EMPLOYEE SET UserId = NULL WHERE EmployeeId = @P1;
+END
 
 /* 3. readiness for the run names P1 (paid by attendance, one undecided anomaly) before 128's sentence; Create does not */
 SET @x = NULL;
@@ -178,6 +197,95 @@ IF @z IS NULL OR @z <> N'The run was regenerated after you opened it. Open it ag
     BEGIN SET @fails += 1; RAISERROR('13 A10: Approve''s sentence for another generation is not the new one (%s).', 16, 1, @z); END
 IF @@TRANCOUNT > 0 ROLLBACK TRAN;
 IF @fails > 0 RAISERROR('13: block A failed.', 16, 1);
+GO
+
+/* ======== M. many people out of date: at most ten named, cut between two of them, then "and N more"; a user production's
+   send to review refuses (where its text checks a role) hears its sentence, not who changed what ======== */
+DECLARE @fails INT = 0, @P1 INT, @P2 INT, @Hr INT, @Owner INT, @Run INT, @B INT, @Basic INT, @Extra INT, @i INT = 1, @E INT, @N INT,
+        @Plain INT, @x NVARCHAR(2048), @list NVARCHAR(2048), @more NVARCHAR(40);
+DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
+DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
+BEGIN TRAN;
+EXEC #qa3_13_setup @P1 OUTPUT, @P2 OUTPUT, @Hr OUTPUT, @Owner OUTPUT;
+SET @B = (SELECT BranchId FROM hr.EMPLOYEE WHERE EmployeeId = @P1);
+SET @Basic = (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC');
+SET @Extra = (SELECT TOP 1 ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode IS NULL AND IsStanding = 1 AND Category = 'Earning' AND IsActive = 1 ORDER BY ComponentTypeId);
+WHILE @i <= 12
+BEGIN
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+    VALUES (@B, (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId), (SELECT TOP 1 PositionId FROM hr.POSITION ORDER BY PositionId),
+            CONCAT(N'QA3 Many ', RIGHT(CONCAT('0', @i), 2)), '2020-01-01');
+    SET @E = SCOPE_IDENTITY();
+    INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom)
+    SELECT @E, @B, '2020-01-01' WHERE NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE_BRANCH_HISTORY h WHERE h.EmployeeId = @E);
+    INSERT INTO hr.SALARY_COMPONENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, EffectiveFrom) VALUES (@E, @Basic, 1000, 'USD', '2020-01-01');
+    SET @i += 1;
+END
+INSERT INTO @c EXEC payroll.usp_PayBasis_CreateRun @PeriodYearMonth = '2099-03', @CreatedByUserId = @Hr, @Notes = N'QA3 130 many',
+                                                    @Reason = N'QA3 many people', @AsOfDate = '2099-04-02';
+SET @Run = (SELECT PayrollRunId FROM @c);
+INSERT INTO @g EXEC payroll.usp_PayrollRun_Generate @PayrollRunId = @Run, @ActedByUserId = @Hr, @AsOfDate = '2099-04-02';
+SET @N = (SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @Run);
+INSERT INTO hr.SALARY_COMPONENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, EffectiveFrom, EffectiveTo)
+SELECT ps.EmployeeId, @Extra, 50, 'USD', '2099-03-01', '2099-03-31' FROM payroll.PAYSLIP ps WHERE ps.PayrollRunId = @Run;
+SET @x = NULL;
+BEGIN TRY EXEC payroll.usp_PayrollRun_SendToReviewChecked @PayrollRunId = @Run, @ActedByUserId = @Hr; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
+/* the list between "(" and ")": ten "Name: Salary" entries, then " and N-10 more" */
+SET @more = CONCAT(N' and ', @N - 10, N' more');
+SET @list = SUBSTRING(@x, CHARINDEX(N'generated (', @x) + 11, LEN(@x) - CHARINDEX(N'generated (', @x) - 10 - LEN(N'). Regenerate the run, check it, then send it to review.'));
+IF @N <= 10 OR @x IS NULL OR @x NOT LIKE CONCAT(N'This run is out of date: what ', @N, N' payslip(s) were computed from changed after it was generated (%')
+   OR RIGHT(@list, LEN(@more)) <> @more
+   OR (SELECT COUNT(*) FROM STRING_SPLIT(LEFT(@list, LEN(@list) - LEN(@more)), N';')) <> 10
+   OR EXISTS (SELECT 1 FROM STRING_SPLIT(LEFT(@list, LEN(@list) - LEN(@more)), N';') v WHERE LTRIM(v.value) NOT LIKE N'%: Salary')
+    BEGIN SET @fails += 1; RAISERROR('13 M1: %d people out of date are not listed as ten, then "and N more" (%s).', 16, 1, @N, @x); END
+/* LAST: a user who is not HR, the Admin or the Owner */
+SET @Plain = (SELECT TOP 1 u.UserId FROM security.[USER] u
+              WHERE payroll.fn_UserHasRole(u.UserId, N'HR') = 0 AND payroll.fn_UserHasRole(u.UserId, N'Admin') = 0
+                AND security.fn_UserHasFullAccess(u.UserId) = 0 ORDER BY u.UserId);
+SET @x = NULL;
+BEGIN TRY EXEC payroll.usp_PayrollRun_SendToReviewChecked @PayrollRunId = @Run, @ActedByUserId = @Plain; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
+IF CHARINDEX(N'fn_UserHasRole', OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_SendToReview'))) > 0
+BEGIN
+    IF @x IS NULL OR @x <> N'Payroll runs are prepared and submitted for review by HR.'
+        BEGIN SET @fails += 1; RAISERROR('13 M1: a user production refuses was told who changed what (%s).', 16, 1, @x); END
+END
+ELSE IF @x IS NULL OR @x NOT LIKE N'This run is out of date: %'
+    BEGIN SET @fails += 1; RAISERROR('13 M1: on a send to review with no role check, the run out of date was sent (%s).', 16, 1, @x); END
+IF (SELECT [Status] FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @Run) <> 'Draft'
+    BEGIN SET @fails += 1; RAISERROR('13 M1: the run out of date left Draft.', 16, 1); END
+IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+IF @fails > 0 RAISERROR('13: block M1 failed.', 16, 1);
+GO
+
+/* M2: long names - the list stops before about 900 characters, between two people, and counts the rest */
+DECLARE @fails INT = 0, @P1 INT, @P2 INT, @Hr INT, @Owner INT, @Run INT, @Extra INT, @N INT, @x NVARCHAR(2048), @list NVARCHAR(2048), @shown INT;
+DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
+DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
+BEGIN TRAN;
+EXEC #qa3_13_setup @P1 OUTPUT, @P2 OUTPUT, @Hr OUTPUT, @Owner OUTPUT;
+/* every name 150 characters: "Name: Salary" is 158, so five of them (with "; ") stay within 900 */
+UPDATE hr.EMPLOYEE SET FullName = LEFT(CONCAT(N'QA3 Long ', RIGHT(CONCAT('00', EmployeeId), 3), N' ', REPLICATE(N'x', 150)), 150)
+WHERE IsDeleted = 0 AND IsExempt = 0;
+SET @Extra = (SELECT TOP 1 ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode IS NULL AND IsStanding = 1 AND Category = 'Earning' AND IsActive = 1 ORDER BY ComponentTypeId);
+INSERT INTO @c EXEC payroll.usp_PayBasis_CreateRun @PeriodYearMonth = '2099-03', @CreatedByUserId = @Hr, @Notes = N'QA3 130 long',
+                                                    @Reason = N'QA3 long names', @AsOfDate = '2099-04-02';
+SET @Run = (SELECT PayrollRunId FROM @c);
+INSERT INTO @g EXEC payroll.usp_PayrollRun_Generate @PayrollRunId = @Run, @ActedByUserId = @Hr, @AsOfDate = '2099-04-02';
+SET @N = (SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @Run);
+INSERT INTO hr.SALARY_COMPONENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, EffectiveFrom, EffectiveTo)
+SELECT ps.EmployeeId, @Extra, 50, 'USD', '2099-03-01', '2099-03-31' FROM payroll.PAYSLIP ps WHERE ps.PayrollRunId = @Run;
+SET @x = NULL;
+BEGIN TRY EXEC payroll.usp_PayrollRun_SendToReviewChecked @PayrollRunId = @Run, @ActedByUserId = @Hr; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
+SET @list = SUBSTRING(@x, CHARINDEX(N'generated (', @x) + 11, LEN(@x) - CHARINDEX(N'generated (', @x) - 10 - LEN(N'). Regenerate the run, check it, then send it to review.'));
+SET @shown = IIF(@N > 5, 5, @N);
+IF @N < 6 OR @x IS NULL
+   OR RIGHT(@list, LEN(CONCAT(N' and ', @N - @shown, N' more'))) <> CONCAT(N' and ', @N - @shown, N' more')
+   OR (SELECT COUNT(*) FROM STRING_SPLIT(@list, N';')) <> @shown
+   OR EXISTS (SELECT 1 FROM STRING_SPLIT(REPLACE(@list, CONCAT(N' and ', @N - @shown, N' more'), N''), N';') v
+              WHERE LTRIM(v.value) NOT LIKE N'QA3 Long ___ x%x: Salary' OR LEN(LTRIM(v.value)) <> 158)
+    BEGIN SET @fails += 1; RAISERROR('13 M2: %d people with long names are not listed as five whole ones, then "and N more" (%s).', 16, 1, @N, @x); END
+IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+IF @fails > 0 RAISERROR('13: block M2 failed.', 16, 1);
 GO
 
 /* ======== S. a supplemental: a line edited after its generation is not sent to review ======== */

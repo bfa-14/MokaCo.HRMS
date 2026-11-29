@@ -103,6 +103,11 @@ public class PayrollChangeResult
     public bool Regenerated { get; set; }
     /// <summary>Why the run was not regenerated (the generator's own sentence, or that the caller may not); null when it was.</summary>
     public string? RegenerateError { get; set; }
+    /// <summary>
+    /// The run had never been generated, so nothing was regenerated (a basis set before the first Generate): the change
+    /// waits for the first Generate, and nothing reads out of date. RegenerateError is then null.
+    /// </summary>
+    public bool NotGeneratedYet { get; set; }
     public DateTime? GeneratedAt { get; set; }
 }
 
@@ -338,6 +343,8 @@ public class PayrollRunPerson
     public int UndecidedUnrosteredDays { get; set; }
     public bool UnrosteredDaysBlock { get; set; }
     public bool IsReady { get; set; }
+    /// <summary>The row pays the person reading: the page offers no change of it unless they hold every permission.</summary>
+    public bool IsViewerOwn { get; set; }
 }
 
 /// <summary>The people of a run (script 130); Available = false on a database without the script.</summary>

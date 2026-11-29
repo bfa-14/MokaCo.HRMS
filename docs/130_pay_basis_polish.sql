@@ -14,7 +14,8 @@
       nobody and are not in it. payroll.usp_PayBasis_GetPeople (new) reads it for the run page: the run's people before
       the first Generate, each with a Basis choice (128's payroll.usp_PayBasis_SetEmployee already takes a person who is
       in the run before any payslip exists), and the Change dialog's warning before somebody whose month is not ready is
-      set to attendance (their Generate would be refused from then on).
+      set to attendance (their Generate would be refused from then on). It marks the row that pays the reader (IsViewerOwn),
+      so the page offers no change of one's own basis, except to the Owner and the Admin, with the red note of their own pay.
       A LATER SCRIPT THAT CHANGES attendance.fn_PayrollReadiness (and so 128's copy for a run) MUST CHANGE THIS ONE TOO.
    2. payroll.usp_PayrollRun_AssertReady (128's body; the change is marked 'script 130'): a refusal FOR A RUN (Generate,
       Approve) names the people paid by attendance whose month carries the counts - "Paid by attendance and not ready:
@@ -25,15 +26,19 @@
       the last generation (both run types), what a primary's payslips were computed from (payroll.fn_RunStaleness, the
       comparison Approve makes), a supplemental's adjustment gone or paid by another run - is not sent to review: "This
       run is out of date: ... Regenerate the run, check it, then send it to review." The Owner used to learn it only at
-      Approve. Otherwise it calls production's payroll.usp_PayrollRun_SendToReview, untouched, whichever text it holds
+      Approve. The list names at most ten people (about 900 characters, cut only between two of them), then "and N
+      more". Otherwise it calls production's payroll.usp_PayrollRun_SendToReview, untouched, whichever text it holds
       (the live server's older one with 129's line, or the stand-in's): its role check, its refusals, its answer and its
-      event stay its own. The API calls this procedure (production's when this script is missing).
+      event stay its own - and its role check comes first: where production's text checks a role, a user it would refuse
+      (not HR, not the Admin, not the Owner) is sent straight to it and hears its sentence, not who changed what. The API
+      calls this procedure (production's when this script is missing).
    4. payroll.usp_PayrollRun_Approve: EDITED IN PLACE, one sentence. "The run was regenerated after you opened it - a line
       was edited or a pay basis changed." claimed a reason whenever the generation moved (a plain Regenerate moves it
       too); it now says "The run was regenerated after you opened it. Open it again, check it, then approve." (the line
       carries 'script 130'). Nothing else in it changes.
 
-   GUARDED like 128: a new name that exists must be this script's own; payroll.usp_PayrollRun_AssertReady and
+   GUARDED like 128: a new name that exists must hold this script's own text (its OWN130 hash below, or the hash of the
+   earlier text of this script, which never reached production); payroll.usp_PayrollRun_AssertReady and
    payroll.usp_PayrollRun_Approve must hold 128's own body (128's OWN128 hashes) or THIS script's (OWN130), anything else
    - a later script's version - stops the script with nothing applied, and the sentence names the body it expected.
    attendance.fn_PayrollReadinessForRun must be 128's (this script copies its counts per person).
@@ -41,8 +46,10 @@
    Running 128 again after this script stops at 128's guard with nothing applied (its OWN128 hashes no longer match):
    128's sentence then names the redefined procedure by the script 128 was written from ("(script 108)", "(script 124)"),
    which 128's text, not to be edited, cannot say otherwise; deploy/check-scripts.sql still reads 128 as applied, so the
-   update scripts never run it again. Re-running 103 or 108 (or 124) puts back an older AssertReady or Approve:
-   check-scripts.sql then shows 128 AND 130 missing, and they run again in that order.
+   update scripts never run it again. Running 108 or 124 again after this script stops at their own guards with nothing
+   applied. Running 103 again puts back its older AssertReady and Approve (and more): check-scripts.sql then lists 124,
+   126, 128 and 130 as missing, but 124 and 128 refuse to run over what 103 left, so deploy/update-prod.sh stops at 124.
+   Do not count on 124, 128 and 130 running again: restore the backup update-prod.sh takes before it applies anything (its step 2).
 
    MARKER for the deploy guard: payroll.usp_PayBasis_GetPeople - the last object the script creates.
    Needs 128 (applied before it; 129 too, in number order, though nothing here depends on it). Idempotent.
@@ -64,16 +71,26 @@ BEGIN
 END
 GO
 
-/* ------------------------- a new name that already exists must be this script's own ------------------------- */
+/* ------------------------- a new name that already exists must be this script's own -------------------------
+   Its own text, by hash (SHA-256 of the live text without carriage returns), not by the words 'script 130' in it: a later
+   script that copies one of these objects and keeps those words is not overwritten by running this one again (trap 49).
+   OWN130: this script's text, measured on the stand-in after scripts 124-130. Earlier: the earlier text of this script
+   (before its review), which never reached production; it is replaced. */
 DECLARE @foreign NVARCHAR(MAX) = NULL;
 SELECT @foreign = STRING_AGG(n.Name, N', ')
-FROM (VALUES (N'attendance.fn_PayrollReadinessByPerson'), (N'payroll.usp_PayrollRun_SendToReviewChecked'),
-             (N'payroll.usp_PayBasis_GetPeople')) n(Name)
+FROM (VALUES (N'attendance.fn_PayrollReadinessByPerson',
+                 0x955C1161524E05583D19F64DF81ED28CF6CC30FFC5726A032B0BBD90DCDFD683 /* OWN130 */, NULL),
+             (N'payroll.usp_PayrollRun_SendToReviewChecked',
+                 0x1D7DB24295CC007CF140629BEA8788879881E9991DE114C0DD537CA07541BAB0 /* OWN130 */, 0x806DDBD9FEBD0DBD721115D878D82BB1E888D943F7E0BB5ED78BF5FC3F7F2DD8 /* earlier */),
+             (N'payroll.usp_PayBasis_GetPeople',
+                 0x82FEBA4A5486C6658A22B8277299697297FA4B4B0501D8662823023D2BC5786E /* OWN130 */, 0xBEB5B907D73ED2F53826AEA5F446E8E71C4C908E830C683E984DD267156B2B09 /* earlier */)
+     ) n(Name, Own130, Earlier)
 WHERE OBJECT_ID(n.Name) IS NOT NULL
-  AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(n.Name)), N'') NOT LIKE N'%script 130%';
+  AND ISNULL(HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(n.Name)), NCHAR(13), N'')), 0x)
+      NOT IN (n.Own130, ISNULL(n.Earlier, n.Own130));
 IF NULLIF(@foreign, N'') IS NOT NULL
 BEGIN
-    RAISERROR('130_pay_basis_polish.sql: this database already has object(s) with a name this script uses, which it did not create: %s. Nothing was applied.', 16, 1, @foreign);
+    RAISERROR('130_pay_basis_polish.sql: this database already has object(s) with a name this script uses whose text is not this script''s (one it did not create, or a later script''s version): %s. Nothing was applied.', 16, 1, @foreign);
     SET NOEXEC ON;
 END
 GO
@@ -297,38 +314,49 @@ BEGIN
        catches a refusal keeps a transaction it can still commit (trap 21), as with the readiness gate. */
     DECLARE @S VARCHAR(12), @Gen DATETIME2, @Type VARCHAR(12);
     SELECT @S = [Status], @Gen = GeneratedAt, @Type = RunType FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
-    IF @S = 'Draft' AND @Gen IS NOT NULL
+    /* production's own role check comes first: where its text checks a role (the live server's: HR or the Admin, and since
+       script 129 the Owner and the Admin through security.fn_UserHasFullAccess), a user it would refuse is not told who
+       changed what - it refuses in its own words. The stand-in's text checks no role, so the checks run for everybody. */
+    DECLARE @Checks BIT = 1;
+    IF CHARINDEX(N'fn_UserHasRole', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_SendToReview')), N'')) > 0
+       AND security.fn_UserHasFullAccess(@ActedByUserId) = 0 AND payroll.fn_UserHasRole(@ActedByUserId, N'Owner') = 0
+       AND payroll.fn_UserHasRole(@ActedByUserId, N'HR') = 0
+       AND payroll.fn_UserHasRole(@ActedByUserId, N'Admin') = 0
+        SET @Checks = 0;
+    IF @Checks = 1 AND @S = 'Draft' AND @Gen IS NOT NULL
     BEGIN
         IF EXISTS (SELECT 1 FROM payroll.PAYROLL_EDIT_LOG g WHERE g.PayrollRunId = @PayrollRunId AND g.ActedAtUtc > @Gen)
         BEGIN RAISERROR('A change was saved after the run was last generated. Regenerate the run, check it, then send it to review.',16,1); RETURN 1; END
-        DECLARE @StaleN INT = 0, @StaleWhat NVARCHAR(1000);
+        DECLARE @Stale TABLE (EmployeeId INT NULL, EmployeeName NVARCHAR(200) NULL, Sources NVARCHAR(MAX) NOT NULL);
         IF @Type = 'Primary'
         BEGIN
-            ;WITH st AS (SELECT DISTINCT EmployeeId, EmployeeName, Source FROM payroll.fn_RunStaleness(@PayrollRunId)),
-                 per AS (SELECT EmployeeId, EmployeeName, STRING_AGG(CAST(Source AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY Source) AS Sources
-                         FROM st GROUP BY EmployeeId, EmployeeName)
-            SELECT @StaleN = COUNT(*),
-                   @StaleWhat = LEFT(STRING_AGG(CAST(CONCAT(ISNULL(EmployeeName, N'the run'), N': ', Sources) AS NVARCHAR(MAX)), N'; ')
-                                     WITHIN GROUP (ORDER BY EmployeeName), 900)
-            FROM per;
+            ;WITH st AS (SELECT DISTINCT EmployeeId, EmployeeName, Source FROM payroll.fn_RunStaleness(@PayrollRunId))
+            INSERT INTO @Stale (EmployeeId, EmployeeName, Sources)
+            SELECT EmployeeId, EmployeeName, STRING_AGG(CAST(Source AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY Source)
+            FROM st GROUP BY EmployeeId, EmployeeName;
         END
         ELSE
-        BEGIN
-            ;WITH gone AS (
-                SELECT DISTINCT ps.EmployeeId, ps.EmployeeName
-                FROM payroll.PAYSLIP_LINE l
-                JOIN payroll.PAYSLIP ps ON ps.PayslipId = l.PayslipId AND ps.PayrollRunId = @PayrollRunId
-                LEFT JOIN payroll.PAYROLL_ADJUSTMENT adj ON adj.PayrollAdjustmentId = l.SourceId
-                WHERE l.SourceType = 'Adjustment'
-                  AND (adj.PayrollAdjustmentId IS NULL
-                       OR EXISTS (SELECT 1 FROM payroll.PAYSLIP paid WHERE paid.PayslipId = adj.AppliedToPayslipId AND paid.PayrollRunId <> @PayrollRunId)))
-            SELECT @StaleN = COUNT(*),
-                   @StaleWhat = LEFT(STRING_AGG(CAST(CONCAT(EmployeeName, N': Adjustments') AS NVARCHAR(MAX)), N'; ')
-                                     WITHIN GROUP (ORDER BY EmployeeName), 900)
-            FROM gone;
-        END
+            INSERT INTO @Stale (EmployeeId, EmployeeName, Sources)
+            SELECT DISTINCT ps.EmployeeId, ps.EmployeeName, N'Adjustments'
+            FROM payroll.PAYSLIP_LINE l
+            JOIN payroll.PAYSLIP ps ON ps.PayslipId = l.PayslipId AND ps.PayrollRunId = @PayrollRunId
+            LEFT JOIN payroll.PAYROLL_ADJUSTMENT adj ON adj.PayrollAdjustmentId = l.SourceId
+            WHERE l.SourceType = 'Adjustment'
+              AND (adj.PayrollAdjustmentId IS NULL
+                   OR EXISTS (SELECT 1 FROM payroll.PAYSLIP paid WHERE paid.PayslipId = adj.AppliedToPayslipId AND paid.PayrollRunId <> @PayrollRunId));
+        DECLARE @StaleN INT = (SELECT COUNT(*) FROM @Stale), @StaleWhat NVARCHAR(1800);
         IF @StaleN > 0
         BEGIN
+            /* "Name: Source, Source; ..." - at most ten people and about 900 characters of them, cut only between two of
+               them, then "and N more": the web page reads the list back to translate it, which a name cut in half defeats */
+            ;WITH e AS (SELECT CONCAT(ISNULL(EmployeeName, N'the run'), N': ', Sources) AS Entry,
+                               ROW_NUMBER() OVER (ORDER BY EmployeeName, EmployeeId) AS Rn
+                        FROM @Stale),
+                  c AS (SELECT Entry, Rn, SUM(LEN(Entry) + 2) OVER (ORDER BY Rn ROWS UNBOUNDED PRECEDING) AS Upto FROM e)
+            SELECT @StaleWhat = CONCAT(STRING_AGG(CAST(Entry AS NVARCHAR(MAX)), N'; ') WITHIN GROUP (ORDER BY Rn),
+                                       IIF(@StaleN > COUNT(*), CONCAT(N' and ', @StaleN - COUNT(*), N' more'), N''))
+            FROM c
+            WHERE Rn = 1 OR (Rn <= 10 AND Upto <= 902);
             RAISERROR(N'This run is out of date: what %d payslip(s) were computed from changed after it was generated (%s). Regenerate the run, check it, then send it to review.',16,1,@StaleN,@StaleWhat);
             RETURN 1;
         END
@@ -365,19 +393,24 @@ GO
 
 /* ------------------------- 5. the run's people, their pay basis and what would hold them back ------------------------- */
 CREATE OR ALTER PROCEDURE payroll.usp_PayBasis_GetPeople
-    @PayrollRunId INT, @AsOfDate DATE = NULL
+    @PayrollRunId INT, @AsOfDate DATE = NULL,
+    @ViewerUserId INT = NULL      -- the reader: IsViewerOwn marks the row that pays them
 AS
 BEGIN
     SET NOCOUNT ON;
     /* script 130: one row per person a PRIMARY run pays (none for a supplemental): their branch at the period's end, their
        pay basis in the run (their own or the run's) with the reason of their own, their payslip once generated, and the
        readiness counts of their month (attendance.fn_PayrollReadinessByPerson) - what would refuse Generate if they were
-       paid by attendance. The run page lists them before the first Generate, and the Change dialog warns from it. */
+       paid by attendance. The run page lists them before the first Generate, and the Change dialog warns from it.
+       IsViewerOwn, last: the row pays the person reading, so the page offers no change of it unless they hold every
+       permission (the Owner and the Admin, who then see the red note of their own pay), as on the payslips. */
     DECLARE @End DATE = (SELECT PeriodEnd FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId AND RunType = 'Primary');
     SELECT p.EmployeeId, p.EmployeeName, b.Name AS BranchName, p.Basis, p.IsOwn, eb.Reason AS OwnReason, ps.PayslipId,
            p.CountedUpTo, p.UnprocessedPunches, p.OpenAnomalies, p.PendingCorrections, p.RosteredDaysWithNoRecord,
-           p.UndecidedExitVariances, p.UndecidedAnomalies, p.UndecidedUnrosteredDays, p.UnrosteredDaysBlock, p.IsReady
+           p.UndecidedExitVariances, p.UndecidedAnomalies, p.UndecidedUnrosteredDays, p.UnrosteredDaysBlock, p.IsReady,
+           CAST(CASE WHEN e.UserId IS NOT NULL AND e.UserId = @ViewerUserId THEN 1 ELSE 0 END AS BIT) AS IsViewerOwn
     FROM attendance.fn_PayrollReadinessByPerson(@PayrollRunId, @AsOfDate) p
+    JOIN hr.EMPLOYEE e ON e.EmployeeId = p.EmployeeId
     LEFT JOIN hr.BRANCH b ON b.BranchId = hr.fn_EmployeeBranchOn(p.EmployeeId, @End)
     LEFT JOIN payroll.PAYROLL_RUN_EMPLOYEE_BASIS eb ON eb.PayrollRunId = @PayrollRunId AND eb.EmployeeId = p.EmployeeId
     LEFT JOIN payroll.PAYSLIP ps ON ps.PayrollRunId = @PayrollRunId AND ps.EmployeeId = p.EmployeeId

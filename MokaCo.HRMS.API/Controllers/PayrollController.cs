@@ -537,11 +537,12 @@ public class PayrollController : ControllerBase
     /// <summary>
     /// SCRIPT 130: the people a primary run pays, each with their pay basis in it and the readiness counts of their own
     /// month (what would refuse Generate if they were paid by attendance). The run page lists them before the first
-    /// Generate, so a person's basis can be set then, and the pay basis dialog warns from it.
+    /// Generate, so a person's basis can be set then, and the pay basis dialog warns from it. The reader's own row is marked
+    /// (isViewerOwn), as on the payslips.
     /// </summary>
     [HttpGet("runs/{id:int}/people")]
     [HasPermission("PAYROLL_VIEW")]
-    public async Task<IActionResult> GetRunPeople(int id) => Ok(await _payroll.GetRunPeopleAsync(id));
+    public async Task<IActionResult> GetRunPeople(int id) => Ok(await _payroll.GetRunPeopleAsync(id, User.UserId()));
 
     /// <summary>
     /// One payslip's changes: its pay basis with the reason, the edits and their record, the line keys. Here, on the

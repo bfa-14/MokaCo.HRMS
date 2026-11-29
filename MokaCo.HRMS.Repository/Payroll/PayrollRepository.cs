@@ -771,14 +771,14 @@ ORDER BY Category, Name;";
         }
     }
 
-    /// <summary>Script 130: the run's people (none for a supplemental); Available = false without the script.</summary>
-    public async Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId)
+    /// <summary>Script 130: the run's people (none for a supplemental), the reader's own row marked; Available = false without the script.</summary>
+    public async Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId, int? viewerUserId)
     {
         using var db = _factory.Create();
         try
         {
             var people = await db.QueryAsync<PayrollRunPerson>(
-                "payroll.usp_PayBasis_GetPeople", new { PayrollRunId = payrollRunId },
+                "payroll.usp_PayBasis_GetPeople", new { PayrollRunId = payrollRunId, ViewerUserId = viewerUserId },
                 commandType: CommandType.StoredProcedure, commandTimeout: 120);
             return new PayrollRunPeople { People = people.ToList() };
         }

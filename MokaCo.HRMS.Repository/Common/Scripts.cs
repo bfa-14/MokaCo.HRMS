@@ -177,8 +177,10 @@ public static class Scripts
         // not know Approve's @ExpectedGeneratedAt; 127 does not own 128's cost reader) and apply nothing.
         new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
         // The last procedure the script creates. check-scripts.sql also reads 'script 130' in AssertReady and Approve, so
-        // re-running 103, 108 or 124 (or 128 on a database it would apply to) shows 130 as missing again. Without it the API
-        // sends a run to review through production's procedure, as before.
+        // re-running 103 (which puts back older copies of both) shows 130 as missing again - with 124, 126 and 128, and 124
+        // and 128 then refuse to run over what 103 left: restore the backup update-prod.sh took rather than count on them.
+        // 108 and 124 refuse to run over 130 and apply nothing. Without 130 the API sends a run to review through
+        // production's procedure, as before.
         new(PayBasisPolish130, "payroll.usp_PayBasis_GetPeople"),
     ];
 }

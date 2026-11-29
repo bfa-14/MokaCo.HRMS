@@ -153,6 +153,6 @@ public interface IPayrollRepository
     Task<PayslipFound?> FindPayslipAsync(int payrollRunId, int employeeId);
     Task<PayrollRunChanges> GetRunChangesAsync(int payrollRunId, int? viewerUserId);
     /// <summary>Script 130: the run's people, their pay basis and the readiness counts of their month.</summary>
-    Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId);
+    Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId, int? viewerUserId);
     Task<PayslipChanges> GetPayslipChangesAsync(int payslipId, int? viewerUserId);
 }
