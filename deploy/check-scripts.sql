@@ -18,6 +18,17 @@ SET NOCOUNT ON;
 DECLARE @S TABLE (No INT PRIMARY KEY, Script NVARCHAR(60), Applied BIT, Admin BIT DEFAULT 0, CheckedBy NVARCHAR(200));
 DECLARE @def NVARCHAR(MAX);
 
+/* 126: not only its marker - none of the checks it edited may hold its old text again (a later script that redefined
+   one from an older copy undoes it; running 126 again fixes it). What needs a person is printed as an OWNER CHECK below.
+   Dynamic SQL: the function does not exist before 126. */
+DECLARE @fa126 BIT = 0, @fa126Owner NVARCHAR(MAX) = NULL;
+IF OBJECT_ID('security.usp_Role_SavePermissions') IS NOT NULL AND OBJECT_ID('security.fn_FullAccess_Pending') IS NOT NULL
+    EXEC sp_executesql
+        N'SELECT @a = IIF(EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Fixable = 1), 0, 1),
+                 @o = (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), Name), N'', '') WITHIN GROUP (ORDER BY Name)
+                       FROM security.fn_FullAccess_Pending() WHERE Fixable = 0);',
+        N'@a BIT OUTPUT, @o NVARCHAR(MAX) OUTPUT', @a = @fa126 OUTPUT, @o = @fa126Owner OUTPUT;
+
 INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
  (51, N'51_email_notifications.sql',              IIF(OBJECT_ID('core.usp_Email_QueueClosedRequests') IS NOT NULL, 1, 0), N'core.usp_Email_QueueClosedRequests'),
  (70, N'70_ref_data_delete_rules.sql',            IIF(OBJECT_ID('hr.usp_Branch_Delete') IS NOT NULL, 1, 0), N'hr.usp_Branch_Delete'),
@@ -98,8 +109,16 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                       AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
                                                       AND CHARINDEX(N'script 125 (late arrival on a lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
                                                       AND EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND minor_id = 0 AND name = N'MokaCo125ViewGrants'
-                                                                    AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK')), 1, 0),
-       N'usp_RosterRebuild_GetDaysToCheck; its block in usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, its two in usp_Anomaly_Decide; the view grants made once'),
+                                                                    AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK'))
+                                                      AND CHARINDEX(N'PrevNightOutWorked', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_RosterRebuild_Plan')), N'')) > 0
+                                                      AND CHARINDEX(N'WHAT THE EXCUSE-ALL MUST NOT EXCUSE', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterRebuild_Finish')), N'')) > 0, 1, 0),
+       N'usp_RosterRebuild_GetDaysToCheck; its blocks in usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide (two); the view grants; the 29 Nov plan and finish'),
+ (126, N'126_owner_admin_full_access.sql',         @fa126,
+       N'security.usp_Role_SavePermissions, and no check it edited holds its old text (security.fn_FullAccess_Pending): a later script put one back, run 126 again'),
+ (127, N'127_sis_payroll_posting.sql',             IIF(OBJECT_ID('payroll.usp_SisLink_SignInRefused') IS NOT NULL
+                                                       AND CHARINDEX(N'RetryAfterUtc', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisPosting_GetForRun')), N'')) > 0
+                                                       AND CHARINDEX(N'DatabaseKey', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisLink_Save')), N'')) > 0, 1, 0),
+       N'payroll.usp_SisLink_SignInRefused (earlier copies of the script lack it); usp_SisPosting_GetForRun returns RetryAfterUtc, usp_SisLink_Save takes DatabaseKey'),
  (128, N'128_pay_basis_and_line_edits.sql',        IIF(OBJECT_ID('payroll.usp_LineEdit_GetForPayslip') IS NOT NULL
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Generate')), N'')) > 0
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.fn_PayslipInputs')), N'')) > 0
@@ -125,4 +144,7 @@ FROM @S ORDER BY No;
 DECLARE @Missing NVARCHAR(MAX) = (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), Script), N' ') WITHIN GROUP (ORDER BY No) FROM @S WHERE Applied = 0 AND Admin = 0);
 PRINT CONCAT(N'Database: ', DB_NAME(), N'. Booking tables of the base: ',
              IIF(OBJECT_ID('booking.BOOKING') IS NOT NULL AND COL_LENGTH('booking.BOOKING_BLOCK', 'EndMin') IS NOT NULL, N'present', N'MISSING (the booking scripts cannot apply)'));
+IF @fa126Owner IS NOT NULL
+    PRINT CONCAT(N'126 OWNER CHECK: these do not let the Owner and Admin through as script 126 expects - ', @fa126Owner,
+                 N'. Run EXEC security.usp_FullAccess_Align for the reasons and the lines to change (docs/MOKACO_HANDOFF.md, trap 38).');
 PRINT CONCAT(N'Missing, in apply order: ', ISNULL(@Missing, N'none'));

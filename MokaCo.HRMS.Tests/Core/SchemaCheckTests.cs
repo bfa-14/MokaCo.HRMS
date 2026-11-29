@@ -233,4 +233,29 @@ public class SchemaCheckTests
 
         Assert.Equal([absent], missing);
     }
+
+    /* deploy/check-scripts.sql fills one table variable in a single INSERT per block: a text longer than its column makes
+       SQL Server refuse the whole INSERT ("String or binary data would be truncated"), the table stays empty, and the
+       script then says "Missing, in apply order: none" - every script reading as applied (a CheckedBy of 236 characters
+       did that on 29 Nov). */
+    [Fact]
+    public void Every_text_of_check_scripts_fits_its_column()
+    {
+        var sql = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Docs())!, "deploy", "check-scripts.sql"));
+        var widths = Regex.Match(sql, @"DECLARE @S TABLE \(No INT PRIMARY KEY, Script NVARCHAR\((\d+)\).*CheckedBy NVARCHAR\((\d+)\)\)");
+        Assert.True(widths.Success, "check-scripts.sql: the @S table was not found.");
+        int scriptWidth = int.Parse(widths.Groups[1].Value), checkedWidth = int.Parse(widths.Groups[2].Value);
+
+        // a row: (NN, N'NN_name.sql', <the test>, [admin,] N'checked by')
+        var rows = Regex.Matches(sql, @"^\s*\((\d+), N'((?:[^']|'')*)',.*?N'((?:[^']|'')*)'\)[,;]\s*$", RegexOptions.Multiline | RegexOptions.Singleline);
+        Assert.True(rows.Count > 50, $"check-scripts.sql: only {rows.Count} rows were read.");
+        foreach (System.Text.RegularExpressions.Match row in rows)
+        {
+            var script = row.Groups[2].Value.Replace("''", "'");
+            var checkedBy = row.Groups[3].Value.Replace("''", "'");
+            Assert.True(script.Length <= scriptWidth, $"check-scripts.sql: script {row.Groups[1].Value}'s name is longer than {scriptWidth} characters.");
+            Assert.True(checkedBy.Length <= checkedWidth,
+                $"check-scripts.sql: script {row.Groups[1].Value}'s 'checked by' text is {checkedBy.Length} characters, longer than its column ({checkedWidth}).");
+        }
+    }
 }

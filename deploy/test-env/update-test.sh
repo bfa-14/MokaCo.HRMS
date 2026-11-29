@@ -50,7 +50,31 @@ check_scripts() {
   grep -q "^Database: $DB\." <<< "$out" || { echo "$out" | tail -n 5; die "the check did not run in $DB. Nothing was changed."; }
   MISSING=$(sed -n 's/^Missing, in apply order: //p' <<< "$out")
   [[ -n "$MISSING" ]] || { echo "$out"; die "could not read the list of missing scripts (above)"; }
+  grep -E 'OWNER CHECK' <<< "$out" | sed 's/^/    /' || true
   echo "    missing, in apply order: $MISSING"
+}
+
+# Applies the scripts named in $1 (docs/ file names, in order) to the TEST database; stops at the first that fails.
+apply_list() {
+  local f n=0 total
+  total=$(wc -w <<< "$1")
+  for f in $1; do
+    [[ -f "$SRC/docs/$f" ]] || die "docs/$f is not in $SRC: run fetch-code.sh test again. Stopped before applying it."
+  done
+  cd "$SRC"
+  for f in $1; do
+    n=$((n + 1))
+    log "[$n/$total] docs/$f -> $DB"
+    bash "$HERE/apply-sql-test.sh" "docs/$f" \
+      || die "docs/$f failed on $DB (the error is just above). Stopped there: the scripts after it were not applied and nothing was deployed. Send Claude a picture of these last lines."
+  done
+}
+
+# True when the two space-separated lists share a name.
+overlaps() {
+  local a b
+  for a in $1; do for b in $2; do [[ "$a" == "$b" ]] && return 0; done; done
+  return 1
 }
 
 main() {
@@ -128,20 +152,20 @@ main() {
   if [[ "$MISSING" == none ]]; then
     log "no script to apply"
   else
-    local f n=0 total
-    total=$(wc -w <<< "$MISSING")
-    for f in $MISSING; do
-      [[ -f "$SRC/docs/$f" ]] || die "docs/$f is not in $SRC: run fetch-code.sh test again. Stopped before applying it."
-    done
-    cd "$SRC"
-    for f in $MISSING; do
-      n=$((n + 1))
-      log "[$n/$total] docs/$f -> $DB"
-      bash "$HERE/apply-sql-test.sh" "docs/$f" \
-        || die "docs/$f failed on $DB (the error is just above). Stopped there: the scripts after it were not applied and nothing was deployed. Send Claude a picture of these last lines."
-    done
+    local applied
+    apply_list "$MISSING"
+    applied="$MISSING"
     log "checking again"
     check_scripts
+    # A script applied above can undo an EARLIER one it does not list (a repair of 124 or 125 puts back the checks 126
+    # edited, MOKACO_HANDOFF.md trap 38): such a script, missing now but not applied in this run, is applied once more.
+    # One that was just applied and still reads missing did not take: stop.
+    if [[ "$MISSING" != none ]] && ! overlaps "$MISSING" "$applied"; then
+      log "applied above, a later script undid: $MISSING - applying it once more"
+      apply_list "$MISSING"
+      log "checking again"
+      check_scripts
+    fi
     [[ "$MISSING" == none ]] || die "still missing after applying them: $MISSING. Nothing was deployed. Send Claude a picture of these last lines."
   fi
 

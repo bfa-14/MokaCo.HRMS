@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc.ModelBinding;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Model.Payroll;
 using MokaCo.HRMS.Services.Payroll;
+using MokaCo.HRMS.Services.Payroll.Sis;
 using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Api.Controllers;
@@ -33,11 +34,13 @@ public class PayrollController : ControllerBase
 {
     private readonly IPayrollService _payroll;
     private readonly ILiveNotifier _live;
+    private readonly ISisPostingQueue? _sis;
 
-    public PayrollController(IPayrollService payroll, ILiveNotifier live)
+    public PayrollController(IPayrollService payroll, ILiveNotifier live, ISisPostingQueue? sis = null)
     {
         _payroll = payroll;
         _live = live;
+        _sis = sis;
     }
 
     /// <summary>Every write here changes a run's figures, and the dashboard's payroll line with them.</summary>
@@ -167,6 +170,10 @@ public class PayrollController : ControllerBase
             var result = await _payroll.ApproveAsync(id, User.UserId(), request?.AllowEarlyLock ?? false, request?.ExpectedGeneratedAt);
             if (result is null) return NotFound();
 
+            // SCRIPT 127: the run is locked (that transaction has COMMITTED), so now - and only now - it is queued for
+            // the SIS expenses. A worker posts it; nothing about SIS can delay, fail or undo the approval.
+            QueueForSis(id);
+
             // Approval also stamps expenses, reduces advances and consumes adjustments, so the
             // workflow side of those requests is stale too.
             await _live.NotifyAsync("payroll", "workflow", "dashboard");
@@ -175,6 +182,19 @@ public class PayrollController : ControllerBase
         catch (WorkflowException ex)
         {
             return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>Hands the approved run to the SIS posting worker. Never throws: the approval already stands.</summary>
+    private void QueueForSis(int payrollRunId)
+    {
+        try
+        {
+            _sis?.Enqueue(payrollRunId, User.UserId());
+        }
+        catch (Exception)
+        {
+            // The run page offers "Post to SIS" for a run that was never sent.
         }
     }
 

@@ -1,5 +1,6 @@
 using System.Data;
 using Dapper;
+using Microsoft.Data.SqlClient;
 using MokaCo.HRMS.Model.Security;
 using MokaCo.HRMS.Repository.Common;
 
@@ -113,6 +114,24 @@ public class UserRepository : IUserRepository
             "security.usp_User_SetRoles",
             new { UserId = userId, RoleIds = string.Join(',', roleIds), AssignedBy = assignedBy },
             commandType: CommandType.StoredProcedure);
+    }
+
+    public async Task<string?> CheckOwnerRoleChangeAsync(int? userId, IEnumerable<int> roleIds, int actedBy)
+    {
+        using var db = _factory.Create();
+        try
+        {
+            await MissingScriptException.GuardAsync(Scripts.OwnerAdminFullAccess126, "security.usp_User_AssertOwnerRoleChange",
+                () => db.ExecuteAsync(
+                    "security.usp_User_AssertOwnerRoleChange",
+                    new { UserId = userId, RoleIds = string.Join(',', roleIds), ActedBy = actedBy },
+                    commandType: CommandType.StoredProcedure));
+            return null;
+        }
+        catch (SqlException ex) when (ex.Number == 50000)
+        {
+            return ex.Message;
+        }
     }
 
     public async Task<IEnumerable<UserListItem>> GetUnlinkedAsync()

@@ -544,6 +544,76 @@ public class RosterRebuildTests
     }
 
     [DbFact]
+    public async Task The_1sts_punch_from_last_months_night_is_set_aside_and_named_in_the_preview_inside_a_transaction_rolled_back()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var today = await db.QuerySingleAsync<DateTime>("SELECT CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE)", transaction: tx);
+        var month = new DateTime(today.Year, today.Month, 1).AddMonths(-1);
+        /* a night worker whose last night of the month before is saved as a morning there, and who works the night of the
+           1st too: 21:55 to 06:05 every night but the 4th */
+        var (branch, night) = await db.QuerySingleAsync<(int, int)>(
+            """
+            UPDATE core.SETTING SET SettingValue = '4' WHERE SettingKey = 'OvernightAttributionHours';
+            INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild Api First Night', 1);
+            DECLARE @B INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive) VALUES (N'QA3 API Morning', '06:00', '14:00', NULL, 0, 0, 1);
+            DECLARE @Mor INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive) VALUES (N'QA3 API Night', '22:00', '06:00', NULL, 1, 0, 1);
+            DECLARE @Nig INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.STAFFING_REQUIREMENT (BranchId, DayOfWeek, ShiftId, MinOnDuty, IsActive) VALUES (@B, NULL, @Mor, 1, 1), (@B, NULL, @Nig, 1, 1);
+            INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+            SELECT @B, (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT), (SELECT TOP 1 PositionId FROM hr.[POSITION]), N'QA3 Rebuild Api Night', '2020-01-01';
+            DECLARE @J INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@J, @Mor, DATEADD(DAY, -1, @Month), 0);
+            DECLARE @Dev INT = (SELECT TOP 1 DeviceId FROM attendance.DEVICE ORDER BY DeviceId);
+            IF @Dev IS NULL BEGIN INSERT INTO attendance.DEVICE (SerialNumber, BranchId) VALUES ('QA3-RB-API-N', @B); SET @Dev = SCOPE_IDENTITY(); END
+            INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+            SELECT @Dev, 'QA3APIN', @J, x.T, 0, 'Device', CONCAT('QA3-RB-API-N-', NEWID()), 0
+            FROM (VALUES (-1), (0), (1), (2), (4), (5), (6)) d(N)
+            CROSS APPLY (VALUES (DATEADD(MINUTE, 21 * 60 + 55, CAST(DATEADD(DAY, d.N, @Month) AS DATETIME2))),
+                                (DATEADD(MINUTE, 6 * 60 + 5, CAST(DATEADD(DAY, d.N + 1, @Month) AS DATETIME2)))) x(T);
+            SELECT @B, @Nig;
+            """, new { Month = month }, tx);
+
+        List<RosterRebuildDay> days;
+        using (var grid = await db.QueryMultipleAsync("attendance.usp_RosterRebuild_Preview",
+                   new { MonthDate = month, BranchId = branch, CallerUserId = (int?)null }, tx, commandType: System.Data.CommandType.StoredProcedure))
+        {
+            await grid.ReadSingleAsync<RosterRebuildSummary>();
+            await grid.ReadAsync<RosterRebuildBranch>();
+            await grid.ReadAsync<RosterRebuildEmployee>();
+            days = (await grid.ReadAsync<RosterRebuildDay>()).ToList();
+            await grid.ReadAsync<RosterRebuildShift>();
+        }
+
+        var first = Assert.Single(days, d => d.WorkDate == month);
+        Assert.Equal(("PrevNightOutWorked", true, night, 2), (first.Reason, first.NeedsConfirm, first.NewShiftId, first.PunchCount));
+        Assert.Equal(month.AddHours(6).AddMinutes(5), first.PrevNightOutPunch);      // the 06:05 set aside, not counted
+        Assert.Equal(month.AddHours(21).AddMinutes(55), first.FirstPunch);
+        Assert.All(days.Where(d => d.WorkDate != month), d => Assert.Null(d.PrevNightOutPunch));
+        Assert.DoesNotContain(days, d => d.Reason == "LongDay");                       // the nights after it were 16-hour days
+        Assert.Equal(night, Assert.Single(days, d => d.WorkDate == month.AddDays(1)).NewShiftId);
+
+        /* saved as proposed and worked out again: the 1st still holds the 06:05 (the day before is not a night), so it is
+           the one day to check, named as the 1st with a punch set aside */
+        var plan = await db.QuerySingleAsync<string>(
+            "SELECT TOP 1 PlanHash FROM attendance.fn_RosterRebuild_Plan(@month, @branch, NULL)", new { month, branch }, tx);
+        var committed = await db.QuerySingleAsync<RosterRebuildCommitted>("attendance.usp_RosterRebuild_Commit",
+            new { MonthDate = month, BranchId = branch, PlanHash = plan, ChoicesJson = (string?)null, ExcuseLateEarly = true, CallerUserId = (int?)null },
+            tx, commandType: System.Data.CommandType.StoredProcedure);
+        await db.ExecuteAsync("attendance.usp_RosterRebuild_Finish", new { committed.RebuildId, CallerUserId = (int?)null, Quiet = true },
+            tx, commandType: System.Data.CommandType.StoredProcedure, commandTimeout: 300);
+        var named = (await db.QueryAsync<RosterRebuildDayToCheck>("attendance.usp_RosterRebuild_GetDaysToCheck",
+            new { committed.RebuildId, CallerUserId = (int?)null }, tx, commandType: System.Data.CommandType.StoredProcedure)).ToList();
+
+        var check = Assert.Single(named);
+        Assert.Equal((month, 2, 3, true), (check.WorkDate, check.PlanPunches, check.SavedPunches, check.PrevNightOut));
+        await tx.RollbackAsync();
+    }
+
+    [DbFact]
     public async Task The_nightly_net_finishes_a_run_left_unfinished_inside_a_transaction_rolled_back()
     {
         await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
@@ -684,10 +754,11 @@ public class RosterRebuildTests
     {
         await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
         var module = await db.QuerySingleOrDefaultAsync<string>("SELECT Module FROM security.PERMISSION WHERE Code = 'ROSTER_REBUILD'");
+        // What the roles grant (script 126): the Owner and Admin hold every code with no ticked row.
         var holders = (await db.QueryAsync<string>(
             """
             SELECT r.Name FROM security.[ROLE] r
-            JOIN security.ROLE_PERMISSION rp ON rp.RoleId = r.RoleId
+            JOIN security.vw_RolePermissionEffective rp ON rp.RoleId = r.RoleId
             JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
             WHERE p.Code = 'ROSTER_REBUILD'
             """)).ToList();
@@ -708,10 +779,11 @@ public class RosterRebuildTests
             SELECT COUNT(*) FROM sys.extended_properties
             WHERE class = 1 AND minor_id = 0 AND name = N'MokaCo125ViewGrants' AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK')
             """);
+        // Held as the roles grant them (script 126: the Owner and Admin need no ticked row, so none is required here).
         var held = (await db.QueryAsync<(string Role, string Code)>(
             """
             SELECT r.Name, p.Code FROM security.[ROLE] r
-            JOIN security.ROLE_PERMISSION rp ON rp.RoleId = r.RoleId
+            JOIN security.vw_RolePermissionEffective rp ON rp.RoleId = r.RoleId
             JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
             WHERE r.Name IN (N'Owner', N'Admin') AND p.Code IN ('EMP_VIEW', 'ATTENDANCE_VIEW', 'REPORT_VIEW')
             """)).ToHashSet();

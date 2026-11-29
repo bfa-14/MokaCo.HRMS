@@ -79,10 +79,14 @@ SET @UAllowed = (SELECT UserId FROM security.[USER] WHERE Username = N'qa3.ex.al
 INSERT INTO security.[ROLE] (Name) VALUES (N'QA3 Exempt Setter'); SET @RAllowed = SCOPE_IDENTITY();
 INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId) SELECT @RAllowed, PermissionId FROM security.PERMISSION WHERE Code = 'EMP_EXEMPT_SET';
 INSERT INTO security.USER_ROLE (UserId, RoleId) VALUES (@UAllowed, @RAllowed);
-IF NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION rp JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
-               JOIN security.[ROLE] r ON r.RoleId = rp.RoleId WHERE p.Code = 'EMP_EXEMPT_SET' AND r.Name = N'Owner')
-   OR NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION rp JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
-                  JOIN security.[ROLE] r ON r.RoleId = rp.RoleId WHERE p.Code = 'EMP_EXEMPT_SET' AND r.Name = N'Admin')
+/* what the roles grant: since script 126 the Owner and Admin hold every code with no ticked row (its view), before it
+   124's ticked rows */
+DECLARE @exHolders INT, @exSql NVARCHAR(MAX) = CONCAT(N'SELECT @n = COUNT(DISTINCT r.Name) FROM ',
+    IIF(OBJECT_ID('security.vw_RolePermissionEffective') IS NOT NULL, N'security.vw_RolePermissionEffective', N'security.ROLE_PERMISSION'),
+    N' rp JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId JOIN security.[ROLE] r ON r.RoleId = rp.RoleId',
+    N' WHERE p.Code = ''EMP_EXEMPT_SET'' AND r.Name IN (N''Owner'', N''Admin'')');
+EXEC sp_executesql @exSql, N'@n INT OUTPUT', @n = @exHolders OUTPUT;
+IF @exHolders < 2
     BEGIN SET @fails += 1; RAISERROR('13: EMP_EXEMPT_SET is not granted to the roles Owner and Admin.', 16, 1); END
 IF NOT EXISTS (SELECT 1 FROM security.PERMISSION WHERE Code = 'EMP_EXEMPT_SET' AND Module = 'HR')
     BEGIN SET @fails += 1; RAISERROR('13: EMP_EXEMPT_SET is not on the HR card of the permission catalogue.', 16, 1); END

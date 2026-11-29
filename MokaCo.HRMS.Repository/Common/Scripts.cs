@@ -73,6 +73,22 @@ public static class Scripts
     public const string RosterRebuild125 = "docs/125_roster_rebuild_from_attendance.sql";
 
     /// <summary>
+    /// The Owner and Admin roles always hold every permission: the checks in the database read
+    /// security.vw_RolePermissionEffective, and what a role grants is saved by security.usp_Role_SavePermissions, which
+    /// refuses the two; only the Owner gives or takes the Owner role (security.usp_User_AssertOwnerRoleChange). Without
+    /// it the API still gives the two every permission (the token's full-access claim), saves a role's permissions with
+    /// the replace from before it, and lets whoever manages users give the Owner role, as before.
+    /// </summary>
+    public const string OwnerAdminFullAccess126 = "docs/126_owner_admin_full_access.sql";
+
+    /// <summary>
+    /// Each approved payroll run posted to the SIS expenses: the SIS link (settings, encrypted SIS user, branch map, the
+    /// testing site's database key, a refused password's block), the run's employment cost per branch, the posting log,
+    /// the permission SIS_LINK_ADMIN.
+    /// </summary>
+    public const string SisPayrollPosting127 = "docs/127_sis_payroll_posting.sql";
+
+    /// <summary>
     /// Full salary or attendance per payroll run and per person, and payslip lines edited by hand before the Owner approves:
     /// the pay basis tables, the line edits and their insert-only record, the permissions PAYROLL_BASIS_SET and
     /// PAYROLL_LINE_EDIT, Generate, Approve, readiness and the fingerprints redefined, the readers of the changes.
@@ -137,8 +153,17 @@ public static class Scripts
         // The last procedure the script creates, after it edits four procedures in place (usp_RosterMonth_Get,
         // usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide): a run that stopped half-way still reads
         // as missing. check-scripts.sql also reads the four edited procedures for the script's blocks (usp_Anomaly_Decide
-        // carries two), so a database with an earlier copy of 125 reads it as missing there.
+        // carries two) and the plan and the finish for their latest rules (the 1st's punch set aside as last month's night's
+        // out, the excuses taken back), so a database with an earlier copy of 125 reads it as missing there.
         new(RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck"),
+        // The last procedure the script creates, after it has aligned the live permission checks: a run that stopped
+        // half-way still reads as missing. check-scripts.sql also asks security.fn_FullAccess_Pending() whether a later
+        // script put an old check back (a function: the API's login may not see it, so it is not the marker).
+        new(OwnerAdminFullAccess126, "security.usp_Role_SavePermissions"),
+        // The last procedure the script creates, and one no earlier copy of the script had (those ended with
+        // usp_SisPosting_GetForRun, and their Finish had no @RetryAfterSeconds): a run that stopped half-way, or a
+        // database with an earlier copy, reads as missing - /health says "behind" and applying 127 again fixes it.
+        new(SisPayrollPosting127, "payroll.usp_SisLink_SignInRefused"),
         // The last procedure the script creates. check-scripts.sql also reads 'script 128' in Generate, fn_PayslipInputs,
         // Approve, AssertReady and 127's usp_SisPosting_Costs, and its lock-order block in 124's hr.usp_Employee_SetExempt, so
         // re-running 103, 108, 117 or 124 shows 128 as missing again (127 refuses to run again over 128's cost reader).

@@ -2393,11 +2393,21 @@ BEGIN
 END;
 GO
 
+/* script 126 (numbered after this one) edits the live text of hr.usp_Employee_SetExempt and payroll.usp_PayrollRun_Create,
+   which this script has just installed again from its own copy: on a database that already has 126 (this script applied
+   again, a repair), its edits are made again here, so the Owner and Admin keep passing them and check-scripts does not
+   show 126 missing (MOKACO_HANDOFF.md §11 trap 38). Before 126 there is nothing to do. */
+IF OBJECT_ID('security.usp_FullAccess_Align') IS NOT NULL EXEC security.usp_FullAccess_Align;
+GO
+
 /* ==================================== 13. OWNER CHECK ==================================== */
-DECLARE @roles NVARCHAR(400) = (SELECT STRING_AGG(r.Name, N', ') WITHIN GROUP (ORDER BY r.Name)
-                                FROM security.[ROLE] r
-                                WHERE EXISTS (SELECT 1 FROM security.ROLE_PERMISSION rp JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
-                                              WHERE rp.RoleId = r.RoleId AND p.Code = 'EMP_EXEMPT_SET'));
+/* who holds it as the roles grant it: since script 126 the Owner and Admin hold every code with no ticked row (its view
+   security.vw_RolePermissionEffective); before it, the ticked rows */
+DECLARE @roles NVARCHAR(400), @rolesSql NVARCHAR(MAX) = CONCAT(
+    N'SELECT @r = STRING_AGG(r.Name, N'', '') WITHIN GROUP (ORDER BY r.Name) FROM security.[ROLE] r WHERE EXISTS (SELECT 1 FROM ',
+    IIF(OBJECT_ID('security.vw_RolePermissionEffective') IS NOT NULL, N'security.vw_RolePermissionEffective', N'security.ROLE_PERMISSION'),
+    N' rp JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId WHERE rp.RoleId = r.RoleId AND p.Code = ''EMP_EXEMPT_SET'')');
+EXEC sp_executesql @rolesSql, N'@r NVARCHAR(400) OUTPUT', @r = @roles OUTPUT;
 DECLARE @people NVARCHAR(MAX) = (SELECT STRING_AGG(e.FullName, N', ') WITHIN GROUP (ORDER BY e.FullName) FROM hr.EMPLOYEE e WHERE e.IsExempt = 1);
 PRINT CONCAT('OWNER CHECK (124): "No salary, attendance or roster" can be changed by: ', ISNULL(@roles, N'(no role)'),
              '. Set on: ', ISNULL(@people, N'nobody yet'), '. Turn it on from the employee''s page (HR > Employees > the person).');
