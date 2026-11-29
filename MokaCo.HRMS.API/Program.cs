@@ -459,6 +459,8 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 //     login, and nginx's per-request check carries no token;
 //   - the Development-only OpenAPI/Scalar endpoints.
 builder.Services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
+// A signed-in caller refused by [HasPermission] reads which permission is missing ({ error }), not an empty 403.
+builder.Services.AddSingleton<IAuthorizationMiddlewareResultHandler, PermissionDeniedResultHandler>();
 builder.Services.AddAuthorization(options =>
 {
     options.FallbackPolicy = new AuthorizationPolicyBuilder()

@@ -22,7 +22,8 @@ public interface IPayrollRepository
     /// <summary>The run page in one round trip: header, frozen rates, totals, history.</summary>
     Task<PayrollRunDetail> GetRunAsync(int payrollRunId);
 
-    Task<IEnumerable<PayslipListItem>> GetRunPayslipsAsync(int payrollRunId);
+    /// <summary>The run's payslips, with each person's pay basis and edits merged in (script 128; defaults without it).</summary>
+    Task<IEnumerable<PayslipListItem>> GetRunPayslipsAsync(int payrollRunId, int? viewerUserId = null);
 
     /// <summary>
     /// Rebuilds every payslip in the run from the data as it stands. Destructive and repeatable while
@@ -44,7 +45,9 @@ public interface IPayrollRepository
     /// and consumes adjustments — and refuses outright on a run that is already closed, which is what
     /// makes it safe to press twice.
     /// </summary>
-    Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false);
+    /// <remarks>Script 128: <paramref name="expectedGeneratedAt"/> (sent as DATETIME2, only where the script is applied) is the
+    /// generation the Owner's list of changes showed; the procedure refuses a run regenerated since.</remarks>
+    Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false, DateTime? expectedGeneratedAt = null);
 
     /// <summary>payroll.usp_PayrollRun_GetStaleness: what changed since the run was generated (QA3 PAY-5).</summary>
     Task<PayrollRunStaleness?> GetStalenessAsync(int payrollRunId);
@@ -133,4 +136,21 @@ public interface IPayrollRepository
     // --- reference ---
     /// <summary>The component catalogue the adjustment form picks from, IsStanding included.</summary>
     Task<IEnumerable<PayrollComponentType>> GetComponentTypesAsync();
+
+    // --- script 128: the pay basis and payslip lines edited by hand ---
+    /// <summary>
+    /// A primary run created on FULL SALARY (payroll.usp_PayBasis_CreateRun). Throws <see cref="PayBasisNotSetException"/>
+    /// when the run was created but its basis could not be written (it then exists, paid by attendance).
+    /// </summary>
+    Task<PayrollRunCreated?> CreateRunWithBasisAsync(string periodYearMonth, int createdByUserId, string? notes, string? reason);
+    Task<PayrollChangeSaved?> SetRunBasisAsync(int payrollRunId, string payBasis, string? reason, int actedByUserId);
+    /// <param name="basis">Attendance, Full, or null = back to the run's.</param>
+    Task<PayrollChangeSaved?> SetEmployeeBasisAsync(int payrollRunId, int employeeId, string? basis, string? reason, int actedByUserId);
+    Task<PayrollChangeSaved?> SaveLineEditAsync(int payrollRunId, int employeeId, PayslipLineEditRequest request, int actedByUserId);
+    Task<PayrollChangeSaved?> AddLineAsync(int payrollRunId, int employeeId, PayslipLineAddRequest request, int actedByUserId);
+    Task<PayrollChangeSaved?> RevertEditAsync(int lineEditId, string? reason, int actedByUserId);
+    /// <summary>A person's payslip in a run as it is now (every generation renumbers them); null when none.</summary>
+    Task<PayslipFound?> FindPayslipAsync(int payrollRunId, int employeeId);
+    Task<PayrollRunChanges> GetRunChangesAsync(int payrollRunId, int? viewerUserId);
+    Task<PayslipChanges> GetPayslipChangesAsync(int payslipId, int? viewerUserId);
 }

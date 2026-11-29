@@ -97,7 +97,7 @@ public class PayrollController : ControllerBase
     /// <summary>Every payslip in the run, for the grid and its export.</summary>
     [HttpGet("runs/{id:int}/payslips")]
     [HasPermission("PAYROLL_VIEW")]
-    public async Task<IActionResult> GetRunPayslips(int id) => Ok(await _payroll.GetRunPayslipsAsync(id));
+    public async Task<IActionResult> GetRunPayslips(int id) => Ok(await _payroll.GetRunPayslipsAsync(id, User.UserId()));
 
     /// <summary>
     /// Rebuilds the run's payslips from the data as it stands. Repeatable while the run is open —
@@ -167,7 +167,7 @@ public class PayrollController : ControllerBase
     {
         try
         {
-            var result = await _payroll.ApproveAsync(id, User.UserId(), request?.AllowEarlyLock ?? false);
+            var result = await _payroll.ApproveAsync(id, User.UserId(), request?.AllowEarlyLock ?? false, request?.ExpectedGeneratedAt);
             if (result is null) return NotFound();
 
             // SCRIPT 127: the run is locked (that transaction has COMMITTED), so now - and only now - it is queued for
@@ -479,4 +479,94 @@ public class PayrollController : ControllerBase
 
     // "Was this request ever paid?" (GET /api/payroll/lines/lookup) lives on PayslipsController: the
     // person who raised the request may ask it about their own payslip (QA3 WEB-15).
+    // ──────────────── script 128: the pay basis and payslip lines edited by hand ────────────────
+    //
+    // A change is saved by its procedure (every refusal is the procedure's sentence), then the run is regenerated
+    // straight after when the caller may prepare payroll (PAYROLL_RUN - the Owner and the Admin always). The answer is a
+    // 200 once the change is SAVED, even when the regenerate refused: it then carries Generate's sentence. Every
+    // generation renumbers the payslips, so the answer names the person's payslip as it is now.
+
+    /// <summary>The run paid by attendance or on full salary (a primary, Draft or Review), with a reason.</summary>
+    [HttpPut("runs/{id:int}/basis")]
+    [HasPermission("PAYROLL_BASIS_SET")]
+    public Task<IActionResult> SetRunBasis(int id, [FromBody] PayrollBasisRequest request)
+        => ChangeAsync(async () => await _payroll.SetRunBasisAsync(id, request, User.UserId(), User.HasPermission("PAYROLL_RUN")));
+
+    /// <summary>One person paid the other way in the run; a null basis puts them back on the run's.</summary>
+    [HttpPut("runs/{id:int}/employees/{employeeId:int}/basis")]
+    [HasPermission("PAYROLL_BASIS_SET")]
+    public Task<IActionResult> SetEmployeeBasis(int id, int employeeId, [FromBody] PayrollEmployeeBasisRequest request)
+        => ChangeAsync(async () => await _payroll.SetEmployeeBasisAsync(id, employeeId, request, User.UserId(), User.HasPermission("PAYROLL_RUN")));
+
+    /// <summary>
+    /// A payslip line edited by hand, named by its stable key and the figure the editor saw (never by its id). 0 removes
+    /// the line (a salary, adjustment or settlement line stays at 0.00). No upper limit: the figure is paid as edited.
+    /// </summary>
+    [HttpPut("runs/{id:int}/employees/{employeeId:int}/lines")]
+    [HasPermission("PAYROLL_LINE_EDIT")]
+    public Task<IActionResult> EditLine(int id, int employeeId, [FromBody] PayslipLineEditRequest request)
+        => ChangeAsync(async () => await _payroll.EditLineAsync(id, employeeId, request, User.UserId(), User.HasPermission("PAYROLL_RUN")));
+
+    /// <summary>A line added by hand to one person's payslip in the run.</summary>
+    [HttpPost("runs/{id:int}/employees/{employeeId:int}/lines")]
+    [HasPermission("PAYROLL_LINE_EDIT")]
+    public Task<IActionResult> AddLine(int id, int employeeId, [FromBody] PayslipLineAddRequest request)
+        => ChangeAsync(async () => await _payroll.AddLineAsync(id, employeeId, request, User.UserId(), User.HasPermission("PAYROLL_RUN")));
+
+    /// <summary>An edit taken back: the computed figure again (an added line goes).</summary>
+    [HttpPost("line-edits/{lineEditId:int}/revert")]
+    [HasPermission("PAYROLL_LINE_EDIT")]
+    public Task<IActionResult> RevertEdit(int lineEditId, [FromBody] PayslipEditRevertRequest request)
+        => ChangeAsync(() => _payroll.RevertEditAsync(lineEditId, request, User.UserId(), User.HasPermission("PAYROLL_RUN")));
+
+    /// <summary>
+    /// Everything changed by hand in a run - the run page's card and the Owner's Approve dialog. Its GeneratedAt is the
+    /// generation the list describes: the dialog keeps it and sends it back with the approval.
+    /// </summary>
+    [HttpGet("runs/{id:int}/changes")]
+    [HasPermission("PAYROLL_VIEW")]
+    public async Task<IActionResult> GetRunChanges(int id)
+    {
+        var changes = await _payroll.GetRunChangesAsync(id, User.UserId());
+        return changes.Available && changes.Run is null ? NotFound() : Ok(changes);
+    }
+
+    /// <summary>
+    /// One payslip's changes: its pay basis with the reason, the edits and their record, the line keys. Here, on the
+    /// payroll controller, and NOT on PayslipsController: the employee reading their own payslip never reaches it.
+    /// </summary>
+    [HttpGet("payslips/{id:int}/changes")]
+    [HasPermission("PAYROLL_VIEW")]
+    public async Task<IActionResult> GetPayslipChanges(int id)
+    {
+        var changes = await _payroll.GetPayslipChangesAsync(id, User.UserId());
+        return changes.Available && changes.Basis is null ? NotFound() : Ok(changes);
+    }
+
+    /// <summary>
+    /// A person's payslip in a run as it is now. Every generation gives every payslip a new id, so a payslip page that
+    /// finds its id gone (somebody else saved a change) follows the person to the new one.
+    /// </summary>
+    [HttpGet("runs/{runId:int}/employees/{employeeId:int}/payslip")]
+    [HasPermission("PAYROLL_VIEW")]
+    public async Task<IActionResult> FindPayslip(int runId, int employeeId)
+    {
+        var found = await _payroll.FindPayslipAsync(runId, employeeId);
+        return found is null ? NotFound() : Ok(found);
+    }
+
+    private async Task<IActionResult> ChangeAsync(Func<Task<PayrollChangeResult?>> change)
+    {
+        try
+        {
+            var result = await change();
+            if (result is null) return NotFound();
+            await NotifyPayrollAsync();
+            return Ok(result);
+        }
+        catch (WorkflowException ex)
+        {
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
+    }
 }

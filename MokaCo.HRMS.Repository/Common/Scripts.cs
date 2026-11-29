@@ -89,6 +89,16 @@ public static class Scripts
     public const string SisPayrollPosting127 = "docs/127_sis_payroll_posting.sql";
 
     /// <summary>
+    /// Full salary or attendance per payroll run and per person, and payslip lines edited by hand before the Owner approves:
+    /// the pay basis tables, the line edits and their insert-only record, the permissions PAYROLL_BASIS_SET and
+    /// PAYROLL_LINE_EDIT, Generate, Approve, readiness and the fingerprints redefined, the readers of the changes.
+    /// </summary>
+    public const string PayBasisLineEdits128 = "docs/128_pay_basis_and_line_edits.sql";
+
+    /// <summary>Script 128's marker, also asked on the connection before Approve is sent @ExpectedGeneratedAt.</summary>
+    public const string PayBasisLineEdits128Marker = "payroll.usp_LineEdit_GetForPayslip";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -154,5 +164,10 @@ public static class Scripts
         // usp_SisPosting_GetForRun, and their Finish had no @RetryAfterSeconds): a run that stopped half-way, or a
         // database with an earlier copy, reads as missing - /health says "behind" and applying 127 again fixes it.
         new(SisPayrollPosting127, "payroll.usp_SisLink_SignInRefused"),
+        // The last procedure the script creates. check-scripts.sql also reads 'script 128' in Generate, fn_PayslipInputs,
+        // Approve, AssertReady and 127's usp_SisPosting_Costs, and its lock-order block in 124's hr.usp_Employee_SetExempt, so
+        // re-running 103, 108 or 117 shows 128 as missing again. 124 and 127 refuse to run again over 128 (124's guard does
+        // not know Approve's @ExpectedGeneratedAt; 127 does not own 128's cost reader) and apply nothing.
+        new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
     ];
 }

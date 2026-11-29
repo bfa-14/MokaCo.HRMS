@@ -118,7 +118,17 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
  (127, N'127_sis_payroll_posting.sql',             IIF(OBJECT_ID('payroll.usp_SisLink_SignInRefused') IS NOT NULL
                                                        AND CHARINDEX(N'RetryAfterUtc', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisPosting_GetForRun')), N'')) > 0
                                                        AND CHARINDEX(N'DatabaseKey', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisLink_Save')), N'')) > 0, 1, 0),
-       N'payroll.usp_SisLink_SignInRefused (earlier copies of the script lack it); usp_SisPosting_GetForRun returns RetryAfterUtc, usp_SisLink_Save takes DatabaseKey');
+       N'payroll.usp_SisLink_SignInRefused (earlier copies of the script lack it); usp_SisPosting_GetForRun returns RetryAfterUtc, usp_SisLink_Save takes DatabaseKey'),
+ (128, N'128_pay_basis_and_line_edits.sql',        IIF(OBJECT_ID('payroll.usp_LineEdit_GetForPayslip') IS NOT NULL
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Generate')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.fn_PayslipInputs')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_AssertReady')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisPosting_Costs')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128 (lock order)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt')), N'')) > 0
+                                                       AND OBJECT_ID('payroll.usp_LineEdit_LockRun') IS NOT NULL
+                                                       AND COL_LENGTH('payroll.PAYSLIP_LINE_EDIT', 'SourceLimitAtApproval') IS NOT NULL, 1, 0),
+       N'usp_LineEdit_GetForPayslip; script 128 in Generate, fn_PayslipInputs, Approve, AssertReady, usp_SisPosting_Costs and SetExempt');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),
