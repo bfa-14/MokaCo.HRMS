@@ -60,6 +60,12 @@ public static class Scripts
     public const string RosterLeaders123 = "docs/123_roster_leaders.sql";
 
     /// <summary>
+    /// "No salary, attendance or roster" (hr.EMPLOYEE.IsExempt): the setting, its permission EMP_EXEMPT_SET, the change log,
+    /// and the writers and readers that leave such a person out (no roster, no attendance day, no payslip).
+    /// </summary>
+    public const string OwnerExemption124 = "docs/124_owner_exemption.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -107,5 +113,8 @@ public static class Scripts
         // The last procedure the script creates: a run that stopped half-way, or an earlier copy of the script (before
         // the picker's candidates), still reads as missing.
         new(RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates"),
+        // The last procedure the script creates. deploy/check-scripts.sql also reads the day rule, the roster guard and
+        // readiness, so re-running 108 or 117 shows 124 as missing again.
+        new(OwnerExemption124, "hr.usp_Employee_SetExempt"),
     ];
 }

@@ -341,7 +341,7 @@ public class RosterLeadersTests
         var expected = (await db.QueryAsync<int>(
             """
             SELECT EmployeeId FROM hr.EMPLOYEE
-            WHERE BranchId = @b AND IsDeleted = 0
+            WHERE BranchId = @b AND IsDeleted = 0 AND IsExempt = 0      -- script 124: never somebody exempt
               AND (TerminationDate IS NULL OR TerminationDate >= CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE))
             """, new { b = branch })).Order().ToList();
 

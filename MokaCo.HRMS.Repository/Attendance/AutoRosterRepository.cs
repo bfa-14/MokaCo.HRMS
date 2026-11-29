@@ -3,6 +3,7 @@ using System.Text.Json;
 using Dapper;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Repository.Common;
+using MokaCo.HRMS.Repository.HR;
 
 namespace MokaCo.HRMS.Repository.Attendance;
 
@@ -251,7 +252,9 @@ public class AutoRosterRepository : IAutoRosterRepository
                 "attendance.usp_AutoRoster_GetLeaderCandidates",
                 new { BranchId = branchId, CallerUserId = callerUserId },
                 commandType: CommandType.StoredProcedure);
-            return (IReadOnlyList<RosterLeaderCandidateDto>)rows.AsList();
+            // Script 124: somebody set to "No salary, attendance or roster" is never offered (the procedure is script 123's
+            // marker, so script 124 does not redefine it: trap 19).
+            return (IReadOnlyList<RosterLeaderCandidateDto>)ExemptEmployees.Without(rows, await ExemptEmployees.ReadAsync(db), r => r.EmployeeId);
         });
 
     public Task SaveLeadersAsync(int branchId, IEnumerable<int> employeeIds, int? callerUserId)
