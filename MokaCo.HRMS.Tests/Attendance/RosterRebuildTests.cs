@@ -696,4 +696,30 @@ public class RosterRebuildTests
         Assert.Equal("Attendance", module);
         Assert.All(roles, r => Assert.Contains(r, holders));
     }
+
+    [DbFact]
+    public async Task Owner_and_admin_got_the_view_permissions_of_the_two_pages_once_and_it_is_recorded()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        // Granted once per database, with the days-to-check table, and recorded on it: a database that ran an earlier copy
+        // of 124 and 125 (granted only when each permission was first created) gets them too, and a later run never again.
+        var recorded = await db.QuerySingleAsync<int>(
+            """
+            SELECT COUNT(*) FROM sys.extended_properties
+            WHERE class = 1 AND minor_id = 0 AND name = N'MokaCo125ViewGrants' AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK')
+            """);
+        var held = (await db.QueryAsync<(string Role, string Code)>(
+            """
+            SELECT r.Name, p.Code FROM security.[ROLE] r
+            JOIN security.ROLE_PERMISSION rp ON rp.RoleId = r.RoleId
+            JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
+            WHERE r.Name IN (N'Owner', N'Admin') AND p.Code IN ('EMP_VIEW', 'ATTENDANCE_VIEW', 'REPORT_VIEW')
+            """)).ToHashSet();
+        var roles = (await db.QueryAsync<string>("SELECT Name FROM security.[ROLE] WHERE Name IN (N'Owner', N'Admin')")).ToList();
+
+        Assert.Equal(1, recorded);
+        foreach (var role in roles)
+            foreach (var code in new[] { "EMP_VIEW", "ATTENDANCE_VIEW", "REPORT_VIEW" })
+                Assert.Contains((role, code), held);
+    }
 }

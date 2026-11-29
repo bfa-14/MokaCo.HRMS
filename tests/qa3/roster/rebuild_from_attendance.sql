@@ -43,11 +43,21 @@
    Phase 11, after the commit (PunchDirectionMode Alternate, production's): the night whose IN punch is missing keeps its
    one punch as the IN with a missing punch; the excuse-all excuses a real late arrival but not that night's "lateness"
    (the missing IN); HR enters the missing IN BEFORE the punch and the day becomes the night as worked (that was refused:
-   "the corrected time leaves the out time at or before the in time"). The day after the rebuilt days (the 1st of this
-   month), built before the rebuild from the last night's out punch, is a day to check until the finish works it out
-   again; then the punch counts once and nothing is left to check.
+   "the corrected time leaves the out time at or before the in time"); HR corrects the night's LATE ARRIVAL instead, with
+   the same time, and gets the same night (it replaced the punch: no time out, nothing worked, both anomalies closed).
+   The day after the rebuilt days (the 1st of this month), built before the rebuild from the last night's out punch, is
+   a day to check until the finish works it out again; then the punch counts once, nothing is left to check, and the
+   1st has NO record left - neither for J, whose month is a draft with a rest day on the 1st, nor for K, in a branch whose
+   month is approved without a row for him on the 1st (the day rule alone rewrote the record as 'Absent').
    Phase 12 (script 124): a shift only somebody set to "No salary, attendance or roster" was rostered on or worked, in
    the months the sources look back on (rows a paid month keeps), is not one of the branch's shifts.
+   Phase 13: the 1st's one punch early in the morning, of a night worker whose night of the month before's last day is not
+   saved as a night (that month not rebuilt): a day to confirm with a rest day suggested (PrevNightOut), not a morning
+   he never worked; a morning worker's lone punch on the 1st stays a one-punch day on the morning; once saved, nothing
+   is to check, and a second plan keeps the choice.
+   Phase 14: "Correct time" on a late arrival of a day with one punch and a missing punch: an evening whose one punch is
+   its end (nearer the shift's end than its start) becomes the evening as worked, as its missing punch's Correct would
+   make it; a morning whose one punch is a late IN keeps the time entered as its IN (the punch was the IN).
    Runs on a dev database: each phase in a transaction that is rolled back; seeded rows start with 'QA3 '. Uses the
    PREVIOUS month (every day of it is in the past). Prints 'ok rebuild_from_attendance', or raises the first wrong
    result. Needs 124 and 125.
@@ -1357,12 +1367,37 @@ BEGIN TRY
     END
     INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
     SELECT @Dev, 'QA3RB11', @J, T, 0, 'Device', CONCAT('QA3-RB11-', NEWID()), 0 FROM @p;
+    /* this month is a draft, with J resting on the 1st (a draft is not read by the day rule) */
+    INSERT INTO attendance.ROSTER_MONTH (BranchId, MonthDate, [Status]) VALUES (@B, @Next, 'Draft');
+    INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@J, NULL, @Next, 1);
+
+    /* K, in a branch of its own whose month is APPROVED with no row for him on the 1st: the morning drafted every day of
+       the month before, and only the night of its last day worked (23:05 to 07:15 on the 1st) */
+    INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild Lone Punch K', 1);
+    DECLARE @B2 INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.STAFFING_REQUIREMENT (BranchId, DayOfWeek, ShiftId, MinOnDuty, IsActive)
+    VALUES (@B2, NULL, @Mor, 1, 1), (@B2, NULL, @Eve, 1, 1), (@B2, NULL, @Nig, 1, 1);
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B2, @Dep, @Pos, N'QA3 LonePunch K', '2020-01-01');
+    DECLARE @K INT = SCOPE_IDENTITY();
+    SET @d = @PM;
+    WHILE @d <= @PMEnd
+    BEGIN
+        INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@K, @Mor, @d, 0);
+        SET @d = DATEADD(DAY, 1, @d);
+    END
+    INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+    SELECT @Dev, 'QA3RB11K', @K, x.T, 0, 'Device', CONCAT('QA3-RB11K-', NEWID()), 0
+    FROM (VALUES (DATEADD(MINUTE, 23 * 60 + 5, CAST(@PMEnd AS DATETIME2))), (DATEADD(MINUTE, 7 * 60 + 15, CAST(@Next AS DATETIME2)))) x(T);
 
     /* before the rebuild, the hourly processing built the 1st's day from the last night's out punch (the draft says the
-       last day is a morning, so 07:15 counted as the 1st's lone IN) */
+       last day is a morning, so 07:15 counted as the 1st's lone IN) - K's while his month was still a draft */
     EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @J, @WorkDate = @Next;
+    INSERT INTO attendance.ROSTER_MONTH (BranchId, MonthDate, [Status]) VALUES (@B2, @Next, 'Draft');
+    EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @K, @WorkDate = @Next;
+    UPDATE attendance.ROSTER_MONTH SET [Status] = 'Approved', ApprovedAt = SYSUTCDATETIME() WHERE BranchId = @B2 AND MonthDate = @Next;
     DECLARE @LastOut DATETIME2 = DATEADD(MINUTE, 7 * 60 + 15, CAST(@Next AS DATETIME2));
     IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @J AND WorkDate = @Next AND FirstInUtc = @LastOut)
+       OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @K AND WorkDate = @Next AND FirstInUtc = @LastOut)
         RAISERROR('FAIL rebuild_from_attendance (lone punch): setup - the 1st should hold the last night''s 07:15 before the rebuild.', 16, 1);
 
     SELECT * INTO #plan FROM attendance.fn_RosterRebuild_Plan(@PM, @B, @Owner);
@@ -1384,6 +1419,15 @@ BEGIN TRY
     IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @J AND WorkDate = @Next AND (FirstInUtc = @LastOut OR LastOutUtc = @LastOut))
        OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @J AND WorkDate = @Next AND Decision IS NULL)
         RAISERROR('FAIL rebuild_from_attendance (lone punch): the 1st still holds the last night''s out punch (and its missing punch) after the finish.', 16, 1);
+    /* ... and nothing is left for that day (no punch, a draft month's rest day): no record, as a day worked out from
+       nothing has none - not an 'Absent' one */
+    IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @J AND WorkDate = @Next)
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (lone punch): the 1st should have no record left after the finish, got ', [Status],
+                             ' (', ISNULL(CONVERT(CHAR(16), FirstInUtc, 120), 'no in'), ').')
+        FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @J AND WorkDate = @Next;
+        RAISERROR(@msg, 16, 1);
+    END
     IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @J AND WorkDate = @PMEnd
                    AND FirstInUtc = DATEADD(MINUTE, 23 * 60 + 5, CAST(@PMEnd AS DATETIME2)) AND LastOutUtc = @LastOut)
         RAISERROR('FAIL rebuild_from_attendance (lone punch): the last day should be the night from 23:05 to 07:15.', 16, 1);
@@ -1394,6 +1438,24 @@ BEGIN TRY
                               FROM attendance.ROSTER_REBUILD_CHECK WHERE RebuildId = @rid));
         RAISERROR(@msg, 16, 1);
     END
+
+    /* K's branch rebuilt too: his month on the 1st is approved and has no row for him - the record goes as well */
+    DECLARE @h2 VARCHAR(64), @rid2 INT;
+    SELECT TOP 1 @h2 = PlanHash FROM attendance.fn_RosterRebuild_Plan(@PM, @B2, @Owner);
+    DELETE FROM @c;
+    INSERT INTO @c EXEC attendance.usp_RosterRebuild_Commit @MonthDate = @PM, @BranchId = @B2, @PlanHash = @h2, @ExcuseLateEarly = 1, @CallerUserId = @Owner;
+    SELECT @rid2 = RebuildId FROM @c;
+    EXEC attendance.usp_RosterRebuild_Finish @RebuildId = @rid2, @CallerUserId = @Owner, @Quiet = 1;
+    IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @K AND WorkDate = @Next)
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (lone punch): the 1st of an approved month without a row for K should have no record left, got ', [Status], '.')
+        FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @K AND WorkDate = @Next;
+        RAISERROR(@msg, 16, 1);
+    END
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @K AND WorkDate = @PMEnd
+                   AND FirstInUtc = DATEADD(MINUTE, 23 * 60 + 5, CAST(@PMEnd AS DATETIME2)) AND LastOutUtc = @LastOut)
+       OR NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid2 AND DaysToCheck = 0)
+        RAISERROR('FAIL rebuild_from_attendance (lone punch): K''s last day should be the night from 23:05 to 07:15, nothing to check.', 16, 1);
 
     /* the excuse-all: a real late arrival (the 5th) is excused; the night whose IN is missing is not - its "lateness"
        (the next morning's out punch read as the IN) is the missing IN, left with its missing punch for HR */
@@ -1411,6 +1473,29 @@ BEGIN TRY
         RAISERROR('FAIL rebuild_from_attendance (lone punch): the night whose IN is missing should not have its "lateness" excused.', 16, 1);
     IF (SELECT LateEarlyLeft FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid) < 1
         RAISERROR('FAIL rebuild_from_attendance (lone punch): the lateness left for HR should be counted.', 16, 1);
+
+    /* HR clicks "Correct time" on the night's LATE ARRIVAL instead, with the real IN: the same as the missing punch's
+       Correct - the time is the IN, the punch the OUT, the missing punch corrected, nothing left to decide, the night
+       worked (it replaced the punch with the time: no time out, 0 minutes worked, both anomalies closed). Rolled back to
+       try the missing punch's own Correct next. */
+    DECLARE @Late BIGINT = (SELECT AnomalyId FROM attendance.ATTENDANCE_ANOMALY WHERE AttendanceId = @Att12 AND [Type] = 'LateArrival' AND Decision IS NULL);
+    SAVE TRAN rb11_late;
+    EXEC attendance.usp_Anomaly_Decide @AnomalyId = @Late, @Decision = 'Correct',
+         @CorrectedTimeUtc = @In12, @Note = NULL, @DecidedByUserId = @Owner;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE AttendanceId = @Att12 AND IsManual = 1 AND FirstInUtc = @In12
+                   AND LastOutUtc = DATEADD(MINUTE, 7 * 60 + 15, CAST(@d13 AS DATETIME2)) AND LateMinutes = 0
+                   AND WorkedMinutes >= 480 AND DayFraction = 1.00)
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (lone punch): a late arrival corrected to the missing IN should make the punch the OUT, got ',
+                             CONVERT(CHAR(16), FirstInUtc, 120), ' - ', ISNULL(CONVERT(CHAR(16), LastOutUtc, 120), 'no out'),
+                             ', worked ', WorkedMinutes, ', day ', DayFraction)
+        FROM attendance.ATTENDANCE_RECORD WHERE AttendanceId = @Att12;
+        RAISERROR(@msg, 16, 1);
+    END
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE AnomalyId = @Miss AND Decision = 'Corrected')
+       OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE AttendanceId = @Att12 AND Decision IS NULL)
+        RAISERROR('FAIL rebuild_from_attendance (lone punch): correcting the late arrival should correct the missing punch and leave nothing to decide.', 16, 1);
+    ROLLBACK TRAN rb11_late;
 
     /* HR enters the missing IN, 23:05 on the 12th - BEFORE the lone punch: the entered time is the IN and the punch the
        OUT (it was refused: "the corrected time leaves the out time at or before the in time") */
@@ -1493,6 +1578,176 @@ BEGIN TRY
     END
     IF NOT EXISTS (SELECT 1 FROM attendance.fn_RosterRebuild_BranchShifts(@B, @PM) WHERE ShiftId = @Mor)
         RAISERROR('FAIL rebuild_from_attendance (owner''s shift): the worker''s morning should still be the branch''s.', 16, 1);
+
+    IF @@TRANCOUNT > 0 ROLLBACK;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    DECLARE @failure NVARCHAR(4000) = ERROR_MESSAGE();
+    RAISERROR(@failure, 16, 1);
+END CATCH;
+GO
+/* ---- Phase 13: the 1st's one punch early in the morning, of a night worker whose last night of the month before is not saved as a night ---- */
+SET NOCOUNT ON;
+SET XACT_ABORT OFF;
+SET QUOTED_IDENTIFIER ON;
+BEGIN TRAN;
+BEGIN TRY
+    DECLARE @msg NVARCHAR(2000), @h VARCHAR(64), @rid INT, @d DATE;
+    DECLARE @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
+    DECLARE @PM DATE = DATEADD(MONTH, -1, DATEFROMPARTS(YEAR(@Today), MONTH(@Today), 1));
+    DECLARE @PPEnd DATE = DATEADD(DAY, -1, @PM);                -- the last day of the month before: not rebuilt
+    DECLARE @Dep INT = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+    DECLARE @Pos INT = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+    UPDATE core.SETTING SET SettingValue = '4' WHERE SettingKey = 'OvernightAttributionHours';
+    INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'qa3.rb.owner13', N'x', 1);
+    DECLARE @Owner INT = SCOPE_IDENTITY();
+    INSERT INTO security.USER_ROLE (UserId, RoleId) SELECT @Owner, RoleId FROM security.[ROLE] WHERE Name = N'Owner';
+    INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild First Day', 1);
+    DECLARE @B INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB13 Morning', '07:30', '15:30', NULL, 0, 0, 1);
+    DECLARE @Mor INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB13 Night', '21:50', '05:50', NULL, 1, 0, 1);
+    DECLARE @Nig INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.STAFFING_REQUIREMENT (BranchId, DayOfWeek, ShiftId, MinOnDuty, IsActive)
+    VALUES (@B, NULL, @Mor, 1, 1), (@B, NULL, @Nig, 1, 1);
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+    VALUES (@B, @Dep, @Pos, N'QA3 FirstDay N', '2020-01-01'), (@B, @Dep, @Pos, N'QA3 FirstDay M', '2020-01-01');
+    DECLARE @N INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 FirstDay N' AND BranchId = @B),
+            @M INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 FirstDay M' AND BranchId = @B);
+    DECLARE @Dev INT = (SELECT TOP 1 DeviceId FROM attendance.DEVICE ORDER BY DeviceId);
+    IF @Dev IS NULL BEGIN INSERT INTO attendance.DEVICE (SerialNumber, BranchId) VALUES ('QA3-RB-0013', @B); SET @Dev = SCOPE_IDENTITY(); END
+
+    /* the month before was not rebuilt: its draft has N on the morning on its last day, although he worked its night
+       (21:45 to 05:55 on the 1st). He rests the night of the 1st and works nights from the 2nd to the 10th; M works
+       mornings and has one punch on the 1st, 07:25 (a morning IN, the out forgotten) */
+    INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@N, @Mor, @PPEnd, 0), (@M, @Mor, @PPEnd, 0);
+    DECLARE @p TABLE (E INT NOT NULL, T DATETIME2 NOT NULL);
+    INSERT INTO @p VALUES (@N, DATEADD(MINUTE, 21 * 60 + 45, CAST(@PPEnd AS DATETIME2))), (@N, DATEADD(MINUTE, 5 * 60 + 55, CAST(@PM AS DATETIME2))),
+                          (@M, DATEADD(MINUTE, 7 * 60 + 25, CAST(@PM AS DATETIME2)));
+    SET @d = DATEADD(DAY, 1, @PM);
+    WHILE @d <= DATEADD(DAY, 9, @PM)
+    BEGIN
+        INSERT INTO @p VALUES (@N, DATEADD(MINUTE, 21 * 60 + 45, CAST(@d AS DATETIME2))), (@N, DATEADD(MINUTE, 5 * 60 + 55, CAST(DATEADD(DAY, 1, @d) AS DATETIME2))),
+                              (@M, DATEADD(MINUTE, 7 * 60 + 25, CAST(@d AS DATETIME2))), (@M, DATEADD(MINUTE, 15 * 60 + 35, CAST(@d AS DATETIME2)));
+        SET @d = DATEADD(DAY, 1, @d);
+    END
+    INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+    SELECT @Dev, 'QA3RB13', E, T, 0, 'Device', CONCAT('QA3-RB13-', NEWID()), 0 FROM @p;
+
+    SELECT * INTO #plan FROM attendance.fn_RosterRebuild_Plan(@PM, @B, @Owner);
+    /* N's 1st: the out of the night before, which this month cannot change - a rest day suggested, to confirm (it was a
+       morning he never worked); M's lone morning punch stays a one-punch day on the morning */
+    IF NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @N AND WorkDate = @PM AND Reason = 'PrevNightOut' AND NeedsConfirm = 1
+                   AND NewIsRestDay = 1 AND NewShiftId IS NULL AND PunchCount = 1 AND SuggestedShiftId = @Mor)
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (the 1st): the night worker''s lone early punch on the 1st should be PrevNightOut with a rest day, got ',
+                             Reason, ' rest ', NewIsRestDay, ' shift ', NewShiftId, ' punches ', PunchCount)
+        FROM #plan WHERE EmployeeId = @N AND WorkDate = @PM;
+        RAISERROR(@msg, 16, 1);
+    END
+    IF NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @M AND WorkDate = @PM AND Reason = 'OnePunch' AND NeedsConfirm = 1 AND NewShiftId = @Mor)
+        RAISERROR('FAIL rebuild_from_attendance (the 1st): a morning worker''s lone punch on the 1st should stay a one-punch day on the morning.', 16, 1);
+    IF NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @N AND WorkDate = DATEADD(DAY, 1, @PM) AND NewShiftId = @Nig AND PunchCount = 2)
+       OR EXISTS (SELECT 1 FROM #plan WHERE Reason = 'PrevNightOut' AND NOT (EmployeeId = @N AND WorkDate = @PM))
+        RAISERROR('FAIL rebuild_from_attendance (the 1st): setup - N works the night of the 2nd, and only his 1st is PrevNightOut.', 16, 1);
+
+    SELECT TOP 1 @h = PlanHash FROM #plan;
+    DECLARE @c TABLE (RebuildId INT, MonthDate DATE, FromDate DATE, ToDate DATE, DaysChanged INT, DaysChosen INT, BranchesApproved INT, Branches INT, ExcuseLateEarly BIT);
+    INSERT INTO @c EXEC attendance.usp_RosterRebuild_Commit @MonthDate = @PM, @BranchId = @B, @PlanHash = @h, @ExcuseLateEarly = 1, @CallerUserId = @Owner;
+    SELECT @rid = RebuildId FROM @c;
+    IF NOT EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @N AND WorkDate = @PM AND IsRestDay = 1)
+       OR NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY WHERE RebuildId = @rid AND EmployeeId = @N AND WorkDate = @PM
+                      AND Reason = 'PrevNightOut' AND AfterIsRestDay = 1 AND ChosenByUser = 0)
+        RAISERROR('FAIL rebuild_from_attendance (the 1st): the 1st should be saved as a rest day and logged as PrevNightOut.', 16, 1);
+    EXEC attendance.usp_RosterRebuild_Finish @RebuildId = @rid, @CallerUserId = @Owner, @Quiet = 1;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid AND FinishedAtUtc IS NOT NULL AND DaysToCheck = 0)
+        RAISERROR('FAIL rebuild_from_attendance (the 1st): nothing should be left to check after the finish.', 16, 1);
+
+    /* a second plan keeps the choice: the same punch, the rest day saved */
+    SELECT * INTO #plan2 FROM attendance.fn_RosterRebuild_Plan(@PM, @B, @Owner);
+    IF NOT EXISTS (SELECT 1 FROM #plan2 WHERE EmployeeId = @N AND WorkDate = @PM AND Reason = 'PrevNightOut' AND PrevChoice = 1
+                   AND NewIsRestDay = 1 AND Changed = 0)
+        RAISERROR('FAIL rebuild_from_attendance (the 1st): a second plan should keep the 1st as a rest day.', 16, 1);
+
+    IF @@TRANCOUNT > 0 ROLLBACK;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    DECLARE @failure NVARCHAR(4000) = ERROR_MESSAGE();
+    RAISERROR(@failure, 16, 1);
+END CATCH;
+GO
+
+/* ---- Phase 14: "Correct time" on the late arrival of a day with one punch and a missing punch ---- */
+SET NOCOUNT ON;
+SET XACT_ABORT OFF;
+SET QUOTED_IDENTIFIER ON;
+BEGIN TRAN;
+BEGIN TRY
+    DECLARE @msg NVARCHAR(2000);
+    DECLARE @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
+    DECLARE @PM DATE = DATEADD(MONTH, -1, DATEFROMPARTS(YEAR(@Today), MONTH(@Today), 1));
+    DECLARE @Dep INT = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+    DECLARE @Pos INT = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+    IF NOT EXISTS (SELECT 1 FROM core.SETTING WHERE SettingKey = 'PunchDirectionMode')
+        INSERT INTO core.SETTING (SettingKey, SettingValue, DataType) VALUES ('PunchDirectionMode', 'Alternate', 'string');
+    UPDATE core.SETTING SET SettingValue = 'Alternate' WHERE SettingKey = 'PunchDirectionMode';     -- production's (handoff §6)
+    INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Late Arrival Lone Punch', 1);
+    DECLARE @B INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 LA14 Morning', '08:00', '16:00', NULL, 0, 0, 1);
+    DECLARE @Mor INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 LA14 Evening', '15:00', '23:00', NULL, 0, 0, 1);
+    DECLARE @Eve INT = SCOPE_IDENTITY();
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 LateLone E', '2020-01-01');
+    DECLARE @E INT = SCOPE_IDENTITY();
+    DECLARE @Dev INT = (SELECT TOP 1 DeviceId FROM attendance.DEVICE ORDER BY DeviceId);
+    IF @Dev IS NULL BEGIN INSERT INTO attendance.DEVICE (SerialNumber, BranchId) VALUES ('QA3-LA-0014', @B); SET @Dev = SCOPE_IDENTITY(); END
+    INSERT INTO attendance.ROSTER_MONTH (BranchId, MonthDate, [Status], ApprovedAt) VALUES (@B, @PM, 'Approved', SYSUTCDATETIME());
+    DECLARE @d3 DATE = DATEADD(DAY, 2, @PM), @d5 DATE = DATEADD(DAY, 4, @PM);
+    INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@E, @Mor, @d3, 0), (@E, @Eve, @d5, 0);
+    /* the 3rd: one punch, 08:40 - a late IN, the out forgotten; the 5th: one punch, 22:55 - the evening's END (read as
+       its IN, "late" by 7h55m), the in forgotten */
+    INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+    SELECT @Dev, 'QA3LA14', @E, x.T, 0, 'Device', CONCAT('QA3-LA14-', NEWID()), 0
+    FROM (VALUES (DATEADD(MINUTE, 8 * 60 + 40, CAST(@d3 AS DATETIME2))), (DATEADD(MINUTE, 22 * 60 + 55, CAST(@d5 AS DATETIME2)))) x(T);
+    EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @E, @WorkDate = @d3;
+    EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @E, @WorkDate = @d5;
+    DECLARE @L3 BIGINT = (SELECT AnomalyId FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = @d3 AND [Type] = 'LateArrival' AND Decision IS NULL),
+            @M3 BIGINT = (SELECT AnomalyId FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = @d3 AND [Type] = 'MissingPunch' AND Decision IS NULL),
+            @L5 BIGINT = (SELECT AnomalyId FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = @d5 AND [Type] = 'LateArrival' AND Decision IS NULL),
+            @M5 BIGINT = (SELECT AnomalyId FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = @d5 AND [Type] = 'MissingPunch' AND Decision IS NULL);
+    IF @L3 IS NULL OR @M3 IS NULL OR @L5 IS NULL OR @M5 IS NULL
+        RAISERROR('FAIL late arrival on a lone punch: setup - both days should have a late arrival and a missing punch.', 16, 1);
+
+    /* the evening's late arrival corrected to 15:00: its one punch is the evening's end, so the time is the IN, the punch
+       the OUT - the evening as worked, the missing punch corrected, nothing left to decide */
+    DECLARE @t5 DATETIME2 = DATEADD(MINUTE, 15 * 60, CAST(@d5 AS DATETIME2));
+    EXEC attendance.usp_Anomaly_Decide @AnomalyId = @L5, @Decision = 'Correct', @CorrectedTimeUtc = @t5, @Note = NULL, @DecidedByUserId = NULL;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = @d5 AND IsManual = 1 AND FirstInUtc = @t5
+                   AND LastOutUtc = DATEADD(MINUTE, 22 * 60 + 55, CAST(@d5 AS DATETIME2)) AND WorkedMinutes = 475 AND DayFraction = 1.00)
+    BEGIN
+        SELECT @msg = CONCAT('FAIL late arrival on a lone punch: the evening should be 15:00-22:55, 475 minutes, got ',
+                             CONVERT(CHAR(16), FirstInUtc, 120), ' - ', ISNULL(CONVERT(CHAR(16), LastOutUtc, 120), 'no out'), ', worked ', WorkedMinutes)
+        FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = @d5;
+        RAISERROR(@msg, 16, 1);
+    END
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE AnomalyId = @M5 AND Decision = 'Corrected')
+       OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = @d5 AND Decision IS NULL)
+        RAISERROR('FAIL late arrival on a lone punch: the evening''s missing punch should be the one corrected, nothing left to decide.', 16, 1);
+
+    /* the morning's late arrival corrected to 08:00: its one punch is a late IN (nearer the shift's start), so the time
+       replaces the IN as before - not the missing punch's Correct */
+    DECLARE @t3 DATETIME2 = DATEADD(MINUTE, 8 * 60, CAST(@d3 AS DATETIME2));
+    EXEC attendance.usp_Anomaly_Decide @AnomalyId = @L3, @Decision = 'Correct', @CorrectedTimeUtc = @t3, @Note = NULL, @DecidedByUserId = NULL;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = @d3 AND FirstInUtc = @t3)
+       OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE AnomalyId = @L3 AND Decision = 'Corrected')
+       OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE AnomalyId = @M3 AND Decision = 'Corrected')
+        RAISERROR('FAIL late arrival on a lone punch: a late IN corrected should stay the late arrival''s own Correct (the time is the IN).', 16, 1);
 
     IF @@TRANCOUNT > 0 ROLLBACK;
 END TRY

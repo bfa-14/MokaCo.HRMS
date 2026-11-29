@@ -122,8 +122,9 @@ public class RosterRebuildDay
     /// <summary>
     /// Paid, Manual, Pinned, Dismissed, Decided, Holiday, NoShift (left alone); Leave, HalfDayLeave; Worked, OtherShift,
     /// WorkedRestDay, WorkedNoRow, WorkedHoliday (2 or more punches); to confirm: OnePunch, NightNoIn (one punch early the
-    /// next morning: a night whose IN punch is missing) and LongDay (punches longer than any of the branch's shifts by
-    /// more than 4 hours); NoPunches, Rest.
+    /// next morning: a night whose IN punch is missing), PrevNightOut (the 1st's one punch early in the morning, of a night
+    /// worker: the out of the month before's last night; a rest day suggested) and LongDay (punches longer than any of the
+    /// branch's shifts by more than 4 hours); NoPunches, Rest.
     /// </summary>
     public string Reason { get; set; } = string.Empty;
     public bool Changed { get; set; }
