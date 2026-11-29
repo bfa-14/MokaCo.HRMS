@@ -67,6 +67,12 @@ public static class Scripts
     public const string OwnerExemption124 = "docs/124_owner_exemption.sql";
 
     /// <summary>
+    /// Rebuild a past month's roster from attendance (the owner's action, permission ROSTER_REBUILD): the plan, its
+    /// preview, the commit that writes it, logs it and approves the month, and the finish that derives the days again.
+    /// </summary>
+    public const string RosterRebuild125 = "docs/125_roster_rebuild_from_attendance.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -118,5 +124,8 @@ public static class Scripts
         // (the day rule, the roster guard, readiness, payroll Create and Approve...), its roster trigger and the
         // supplemental clean-up, so re-running 103, 108 or 117 - or a later script built on their bodies - shows 124 as missing again.
         new(OwnerExemption124, "hr.usp_Employee_SetExempt"),
+        // The last procedure the script creates, after it edits three procedures in place: a run that stopped half-way
+        // still reads as missing. check-scripts.sql also reads the three edited procedures for the script's block.
+        new(RosterRebuild125, "attendance.usp_RosterRebuild_FinishPending"),
     ];
 }
