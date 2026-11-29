@@ -24,6 +24,16 @@ public static class SisLinkDefaults
     /// <summary>How long one call to SIS may take. A posting makes at most seven.</summary>
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(45);
 
+    /// <summary>How long the sign-out at the end of a piece of work may take (it is a courtesy: a failure is ignored).</summary>
+    public static readonly TimeSpan SignOutTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The handler of the "sis" HTTP client: it follows NO redirect. A redirect would send the request again - the sign-in
+    /// with the SIS user's password included - to whatever address it names; it is reported as "check the SIS address"
+    /// instead. The server's proxy settings (HTTPS_PROXY) still apply, as for every other client.
+    /// </summary>
+    public static HttpMessageHandler CreateHandler() => new SocketsHttpHandler { AllowAutoRedirect = false };
+
     public const string Category = "Salaries";
     public const string PaymentBank = "Bank";
     public const string PaymentCash = "Cash";
@@ -60,14 +70,19 @@ public static class SisAddress
 
     /// <summary>
     /// THE TEST-SYSTEM GUARD, like the mail guard: a system that is not production (the test side runs on a COPY of the
-    /// live data) never signs in to the live SIS, so a test approval can never land in the real expenses.
+    /// live data) never signs in to the live SIS, so a test approval can never land in the real expenses. The host is
+    /// compared without case and without a final dot ("sis.mokanco.com.lb." is the same server), and an IP address other
+    /// than this computer's own is refused too: it could be the live SIS under another name.
     /// </summary>
     public static string? Guard(bool production, string url)
     {
-        if (production) return null;
-        return Uri.TryCreate(url, UriKind.Absolute, out var uri) && string.Equals(uri.Host, SisLinkDefaults.LiveHost, StringComparison.OrdinalIgnoreCase)
-            ? $"This is a test system: it never sends anything to the live SIS ({SisLinkDefaults.LiveHost}). Use the test SIS ({SisLinkDefaults.TestUrl}) or leave the address blank."
-            : null;
+        if (production || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var host = uri.IdnHost.TrimEnd('.');
+        if (string.Equals(host, SisLinkDefaults.LiveHost, StringComparison.OrdinalIgnoreCase))
+            return $"This is a test system: it never sends anything to the live SIS ({SisLinkDefaults.LiveHost}). Use the test SIS ({SisLinkDefaults.TestUrl}) or leave the address blank.";
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 && !uri.IsLoopback)
+            return $"This is a test system: give the test SIS by its name ({SisLinkDefaults.TestUrl}), not by an IP address, which could be the live SIS.";
+        return null;
     }
 }
 
@@ -213,6 +228,12 @@ public interface ISisClient
     Task<SisImportResult> ImportAsync(IReadOnlyList<SisImportRow> rows, bool dryRun, CancellationToken cancellationToken = default);
     /// <summary>The POSTED expenses whose reference starts with <paramref name="referencePrefix"/>.</summary>
     Task<IReadOnlyList<SisExpenseRow>> FindPostedAsync(string referencePrefix, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Ends the SIS sessions this client opened (SIS keeps a 7-day session for every sign-in). Called when the piece of
+    /// work is over, whatever happened; never throws, and does nothing before a sign-in.
+    /// </summary>
+    Task SignOutAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>Makes a client for one SIS address (a fresh one per piece of work: the address can change between two).</summary>
@@ -237,6 +258,7 @@ public sealed class SisClient : ISisClient
     private readonly Uri _base;
     private string? _token;
     private (int CompanyId, string Email, string Password)? _signIn;
+    private readonly List<string> _sessions = [];   // the refresh token of every sign-in: what SignOutAsync ends
 
     public SisClient(HttpClient http, string baseUrl)
     {
@@ -270,7 +292,34 @@ public sealed class SisClient : ISisClient
         if (string.IsNullOrWhiteSpace(answer.AccessToken))
             throw NotSis();
         _token = answer.AccessToken;
+        if (!string.IsNullOrWhiteSpace(answer.RefreshToken)) _sessions.Add(answer.RefreshToken);
         Session = answer.Session ?? new SisSession();
+    }
+
+    public async Task SignOutAsync(CancellationToken cancellationToken = default)
+    {
+        var sessions = _sessions.ToList();
+        _sessions.Clear();
+        _token = null;
+        _signIn = null;
+        foreach (var refreshToken in sessions)
+        {
+            try
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                limit.CancelAfter(SisLinkDefaults.SignOutTimeout);
+                using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_base, "api/auth/logout"))
+                {
+                    Content = JsonContent.Create(new { refreshToken }, options: Json),
+                };
+                request.Headers.Accept.ParseAdd("application/json");
+                using var response = await _http.SendAsync(request, limit.Token);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+            {
+                // A courtesy: SIS ends an unused session by itself after 7 days.
+            }
+        }
     }
 
     private async Task<int> ResolveCompanyAsync(string companyRef, CancellationToken cancellationToken)
@@ -397,6 +446,14 @@ public sealed class SisClient : ISisClient
         var more = fields.Where(f => !string.Equals(f, said, StringComparison.Ordinal)).Take(4).ToList();
         var sentence = said is null ? null : string.Join(" ", new[] { said }.Concat(more));
 
+        if (status is >= 300 and < 400)
+        {
+            // Never followed (CreateHandler): a redirect would send the request, password included, wherever it points.
+            var to = response.Headers.Location is { IsAbsoluteUri: true } location ? location.Host : null;
+            return new SisException(
+                $"SIS at {Host} sends the request on to {(to is null ? "another address" : to)}; nothing was sent there. Check the SIS address on the SIS link page: enter the address SIS opens on.",
+                "NotSis", status);
+        }
         if (status == 404 && (detail ?? string.Empty).Contains(SisLinkDefaults.ModuleOffWords, StringComparison.OrdinalIgnoreCase))
             return new SisException($"The Expenses module is off in SIS for this company (SIS says: \"{detail}\"). It must be switched on in SIS first.", "ModuleOff", status);
         return status switch
@@ -443,6 +500,7 @@ public sealed class SisClient : ISisClient
     private sealed class LoginAnswer
     {
         public string? AccessToken { get; set; }
+        public string? RefreshToken { get; set; }
         public SisSession? Session { get; set; }
     }
 

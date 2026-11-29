@@ -98,16 +98,49 @@ public class SisLinkDbTests
         var started = await repo.StartAsync(run, SisTriggers.Approve, null, "https://test.sis.mokanco.com.lb", "MOKA");
         Assert.Equal((run, 1), (started.PayrollRunId, started.Attempt));
         await repo.FinishAsync(started.SisPostingId, "Posted", "Posted to SIS: EXP-2099-00001 (10.00 USD).", new DateTime(2099, 5, 31), 10m, "EXP-2099-00001",
-            """[{"rowNo":1,"sisBranchId":3,"sisBranchName":"Hamra","hrmsBranches":"A, B","employeeCount":2,"amount":10.00,"reference":"HRMS-RUN-1-3","description":"Payroll May 2099 - Hamra","sent":true,"expenseNumber":"EXP-2099-00001","sisExpenseId":41}]""");
+            """[{"rowNo":1,"sisBranchId":3,"sisBranchName":"Hamra","hrmsBranches":"A, B","employeeCount":2,"amount":10.00,"reference":"HRMS-RUN-1-209905-3","description":"Payroll May 2099 - Hamra","sent":true,"expenseNumber":"EXP-2099-00001","sisExpenseId":41}]""");
 
         var attempt = Assert.Single(await repo.GetForRunAsync(run));
         Assert.Equal(("Posted", "Approve", "EXP-2099-00001", 10m, new DateTime(2099, 5, 31)), (attempt.Status, attempt.Trigger, attempt.ExpenseNumbers, attempt.TotalUsd, attempt.ExpenseDate));
         var row = Assert.Single(attempt.Rows);
-        Assert.Equal((3, "Hamra", "A, B", 2, 10m, "HRMS-RUN-1-3", true, "EXP-2099-00001", 41),
+        Assert.Equal((3, "Hamra", "A, B", 2, 10m, "HRMS-RUN-1-209905-3", true, "EXP-2099-00001", 41),
             (row.SisBranchId, row.SisBranchName, row.HrmsBranches, row.EmployeeCount, row.Amount, row.Reference, row.Sent, row.ExpenseNumber, row.SisExpenseId));
 
         // a run posted once refuses another attempt, in a sentence
         var again = await Assert.ThrowsAsync<WorkflowException>(() => WorkflowSqlErrors.MapAsync(() => repo.StartAsync(run, SisTriggers.Manual, null, null, null)));
         Assert.Equal("This run is already posted to SIS (EXP-2099-00001). A run is posted once.", again.Message);
+    }
+
+    [DbFact]
+    public async Task A_lost_answer_waits_before_the_next_attempt_and_the_log_goes_with_its_run()
+    {
+        using var scope = Scope();
+        var repo = new SisLinkRepository(new Factory(DbFactAttribute.ConnectionString));
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        var run = await db.QuerySingleAsync<int>(
+            """
+            INSERT INTO payroll.PAYROLL_RUN (PeriodYearMonth, PeriodStart, PeriodEnd, [Status], PrimaryCurrency, CreatedByUserId, CreatedAt, RunType, ApprovedAt, LockedAt)
+            VALUES ('2099-04', '2099-04-01', '2099-04-30', 'Approved', 'USD', (SELECT TOP 1 UserId FROM security.[USER] ORDER BY UserId), SYSUTCDATETIME(), 'Primary',
+                    SYSUTCDATETIME(), SYSUTCDATETIME());
+            SELECT CAST(SCOPE_IDENTITY() AS INT);
+            """);
+
+        var started = await repo.StartAsync(run, SisTriggers.Approve, null, null, null);
+        await repo.FinishAsync(started.SisPostingId, "Failed", "SIS did not answer in time.", null, null, null, null, retryAfterSeconds: 180);
+
+        var attempt = Assert.Single(await repo.GetForRunAsync(run));
+        Assert.InRange(attempt.RetryAfterUtc!.Value, DateTime.UtcNow.AddSeconds(160), DateTime.UtcNow.AddSeconds(200));
+        var wait = await Assert.ThrowsAsync<WorkflowException>(() => WorkflowSqlErrors.MapAsync(() => repo.StartAsync(run, SisTriggers.Manual, null, null, null)));
+        Assert.Equal("SIS may still be saving the last attempt. Retry in 3 min: it looks in SIS first, so nothing is posted twice.", wait.Message);
+
+        // deleting the run (as a reset does, its own rows first) takes its posting log with it
+        var left = await db.QuerySingleAsync<int>(
+            """
+            DELETE FROM payroll.PAYROLL_RUN_RATE WHERE PayrollRunId = @run;
+            DELETE FROM payroll.PAYROLL_RUN_EVENT WHERE PayrollRunId = @run;
+            DELETE FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @run;
+            SELECT COUNT(*) FROM payroll.SIS_POSTING WHERE PayrollRunId = @run;
+            """, new { run });
+        Assert.Equal(0, left);
     }
 }

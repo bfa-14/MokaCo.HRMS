@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using MokaCo.HRMS.Model.Payroll;
 using MokaCo.HRMS.Repository.Payroll;
@@ -111,6 +112,7 @@ public sealed record SisBranchesResult(IReadOnlyList<SisBranch> Branches, string
 /// SETTINGS > SIS LINK (permission SIS_LINK_ADMIN): the switch, where SIS is, which company, the SIS user (typed once,
 /// stored encrypted, never shown again), the category, payment type and date rule, the branch map - and "Test
 /// connection", which signs in, reads SIS's lists and has SIS check a sample expense of 1.00 USD without saving it.
+/// Every piece of work that signs in to SIS signs out at its end (each sign-in is a 7-day session in SIS).
 /// </summary>
 public interface ISisLinkService
 {
@@ -192,9 +194,9 @@ public sealed class SisLinkService(
     {
         var state = await reader.ReadAsync();
         if (state.Problem is not null) throw new WorkflowException(409, state.Problem);
+        var client = clients.Create(state.EffectiveUrl);
         try
         {
-            var client = clients.Create(state.EffectiveUrl);
             await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
             var lookups = await client.GetLookupsAsync(cancellationToken);
             return new SisBranchesResult(lookups.Branches.OrderBy(b => b.Name, StringComparer.OrdinalIgnoreCase).ToList(), client.Session?.Company?.Name);
@@ -203,11 +205,18 @@ public sealed class SisLinkService(
         {
             throw new WorkflowException(502, ex.Message);
         }
+        finally
+        {
+            await client.SignOutAsync(CancellationToken.None);
+        }
     }
 
     /// <summary>
     /// Sign in, the module and the permissions, SIS's lists (branches, the category, USD), the working day, and a dry run
-    /// of a 1.00 USD sample expense - nothing is saved in SIS. Works with the link off, so it can be set up first.
+    /// of a 1.00 USD sample expense - no expense is saved in SIS. With the date rule "last day of the month", a second
+    /// sample dated the last day of the month before SIS's working day shows whether SIS takes an earlier day from this
+    /// user (back-dating); SIS checks closed days only when it really saves, never in a dry run. Works with the link off,
+    /// so it can be set up first.
     /// </summary>
     public async Task<SisTestResult> TestAsync(CancellationToken cancellationToken = default)
     {
@@ -226,6 +235,22 @@ public sealed class SisLinkService(
         var client = clients.Create(state.EffectiveUrl);
         try
         {
+            branches = await TestWithAsync(client, state, steps, cancellationToken);
+        }
+        finally
+        {
+            await client.SignOutAsync(CancellationToken.None);
+        }
+        return Done();
+    }
+
+    /// <summary>The steps of <see cref="TestAsync"/> once the link reads well; returns SIS's branches (empty when it never got there).</summary>
+    private static async Task<IReadOnlyList<SisBranch>> TestWithAsync(ISisClient client, SisLinkState state, List<SisTestStep> steps,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<SisBranch> branches = [];
+        try
+        {
             await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
             var company = client.Session?.Company;
             steps.Add(new SisTestStep("signIn", "ok", company?.Name is { Length: > 0 } name
@@ -235,7 +260,7 @@ public sealed class SisLinkService(
         catch (SisException ex)
         {
             steps.Add(new SisTestStep("signIn", "fail", ex.Message));
-            return Done();
+            return branches;
         }
 
         /* what the session says the user may do (a hint only: SIS's own answers below decide) */
@@ -243,7 +268,7 @@ public sealed class SisLinkService(
         if (session is { Modules.Count: > 0 } && !session.Modules.Contains("Expenses", StringComparer.OrdinalIgnoreCase))
         {
             steps.Add(new SisTestStep("module", "fail", "The Expenses module is off in SIS for this company. It must be switched on in SIS first."));
-            return Done();
+            return branches;
         }
         if (session is { Permissions.Count: > 0 })
         {
@@ -251,7 +276,7 @@ public sealed class SisLinkService(
             if (missing.Count > 0)
             {
                 steps.Add(new SisTestStep("permissions", "fail", $"The SIS user lacks {string.Join(" and ", missing)}. Give it these permissions in SIS."));
-                return Done();
+                return branches;
             }
         }
 
@@ -264,7 +289,7 @@ public sealed class SisLinkService(
         catch (SisException ex)
         {
             steps.Add(new SisTestStep("lists", "fail", ex.Message));
-            return Done();
+            return branches;
         }
 
         var category = lookups.Categories.FirstOrDefault(c => string.Equals(c.Name?.Trim(), state.Link.CategoryName.Trim(), StringComparison.OrdinalIgnoreCase));
@@ -294,35 +319,59 @@ public sealed class SisLinkService(
             steps.Add(new SisTestStep("branches", "ok", "Every SIS branch in the map is open to the SIS user."));
 
         var day = await TryAsync(() => client.GetWorkingDayAsync(cancellationToken));
-        if (day is not null && !day.CanBackDate && string.Equals(state.Link.DateRule, SisLinkDefaults.DatePeriodEnd, StringComparison.OrdinalIgnoreCase))
-            steps.Add(new SisTestStep("backDate", "warn",
-                "The SIS user cannot enter earlier days (Controls.BackDate). A payroll run is usually approved after its month ends, and its expenses are dated the month's last day: give the SIS user back-dating, or choose \"the day it is sent\"."));
+        var periodEnd = string.Equals(state.Link.DateRule, SisLinkDefaults.DatePeriodEnd, StringComparison.OrdinalIgnoreCase);
+        var backDateChecked = false;
 
-        /* the sample: what SIS itself says about one expense of 1.00 USD, saved nowhere */
+        /* the sample: what SIS itself says about one expense of 1.00 USD, saved nowhere; with the period-end rule, a second
+           one dated the last day of the previous month (what a run approved after its month ends is dated) */
         if (category is { IsActive: true } && usd is { IsActive: true })
         {
             var sampleBranch = wanted.Select(w => branches.FirstOrDefault(b => b.Id == w.Item1)).FirstOrDefault(b => b is not null)
                                ?? branches.FirstOrDefault(b => b.Id == lookups.DefaultBranchId) ?? branches.FirstOrDefault();
             if (sampleBranch is not null)
             {
-                var sample = new SisImportRow
+                SisImportRow Sample(int rowNumber, string? date, string description) => new()
                 {
-                    RowNumber = 1,
+                    RowNumber = rowNumber,
+                    Date = date,
                     Branch = !string.IsNullOrWhiteSpace(sampleBranch.Code) ? sampleBranch.Code : sampleBranch.Name,
                     Category = state.Link.CategoryName.Trim(),
                     Amount = "1.00",
                     Currency = SisLinkDefaults.Currency,
                     Payment = SisPostingPlanner.PaymentOf(state.Link.PaymentType),
-                    Description = "HRMS connection test (not saved)",
+                    Description = description,
                     Reference = SampleReference,
                 };
+                var today = day?.Day ?? DateOnly.FromDateTime(DateTime.UtcNow);
+                var monthEnd = new DateOnly(today.Year, today.Month, 1).AddDays(-1);
+                var shown = monthEnd.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var samples = new List<SisImportRow> { Sample(1, null, "HRMS connection test (not saved)") };
+                if (periodEnd) samples.Add(Sample(2, shown, "HRMS connection test, an earlier day (not saved)"));
                 try
                 {
-                    var answer = await client.ImportAsync([sample], dryRun: true, cancellationToken);
-                    var errors = answer.Rows.SelectMany(r => r.Errors ?? []).Where(e => !string.IsNullOrWhiteSpace(e.Message)).Select(e => e.Message!.Trim()).ToList();
-                    steps.Add(errors.Count == 0 && answer.Failed == 0
-                        ? new SisTestStep("sample", "ok", $"SIS accepts a sample expense of 1.00 USD for {sampleBranch.Name} (checked only, nothing saved).")
-                        : new SisTestStep("sample", "fail", $"SIS refuses a sample expense for {sampleBranch.Name}: {string.Join(" ", errors.Distinct().Take(5))}"));
+                    var answer = await client.ImportAsync(samples, dryRun: true, cancellationToken);
+                    List<SisImportError> ErrorsOf(int row) => answer.Rows.Where(r => r.RowNumber == row).SelectMany(r => r.Errors ?? [])
+                        .Where(e => !string.IsNullOrWhiteSpace(e.Message)).ToList();
+                    var errors = ErrorsOf(1).Select(e => e.Message!.Trim()).Distinct().ToList();
+                    var earlier = ErrorsOf(2);
+                    var failedRows = answer.Failed - (earlier.Count > 0 ? 1 : 0);
+                    steps.Add(errors.Count == 0 && failedRows <= 0
+                        ? new SisTestStep("sample", "ok", $"SIS accepts a sample expense of 1.00 USD for {sampleBranch.Name} (checked only, not saved).")
+                        : new SisTestStep("sample", "fail", $"SIS refuses a sample expense for {sampleBranch.Name}: {string.Join(" ", errors.Take(5))}"));
+
+                    var dateErrors = earlier.Where(e => string.Equals(e.Field, "date", StringComparison.OrdinalIgnoreCase)).Select(e => e.Message!.Trim()).Distinct().ToList();
+                    if (periodEnd && dateErrors.Count > 0)
+                    {
+                        backDateChecked = true;
+                        steps.Add(new SisTestStep("backDate", "warn",
+                            $"SIS refuses an expense dated {shown} from this user: {string.Join(" ", dateErrors.Take(3))} A payroll run is usually approved after its month ends, and its expenses are dated the month's last day: give the SIS user back-dating (Controls.BackDate), or choose \"the day it is sent\"."));
+                    }
+                    else if (periodEnd && errors.Count == 0)
+                    {
+                        backDateChecked = true;
+                        steps.Add(new SisTestStep("backDate", "ok",
+                            $"SIS takes an expense dated {shown} from this user. A day closed in SIS is checked only when a run is really sent."));
+                    }
                 }
                 catch (SisException ex)
                 {
@@ -331,7 +380,11 @@ public sealed class SisLinkService(
             }
         }
 
-        return Done();
+        if (!backDateChecked && periodEnd && day is { CanBackDate: false })
+            steps.Add(new SisTestStep("backDate", "warn",
+                "The SIS user cannot enter earlier days (Controls.BackDate). A payroll run is usually approved after its month ends, and its expenses are dated the month's last day: give the SIS user back-dating, or choose \"the day it is sent\"."));
+
+        return branches;
     }
 
     private static async Task<T?> TryAsync<T>(Func<Task<T?>> call) where T : class

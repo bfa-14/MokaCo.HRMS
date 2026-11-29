@@ -52,7 +52,7 @@ public class SisClientTests
     private static readonly SisImportRow Row = new()
     {
         RowNumber = 1, Date = "2026-11-30", Branch = "HAM", Category = "Salaries", Amount = "1234.50", Currency = "USD", Payment = "Bank",
-        Description = "Payroll November 2026 - Hamra", Reference = "HRMS-RUN-12-3",
+        Description = "Payroll November 2026 - Hamra", Reference = "HRMS-RUN-12-202611-3",
     };
 
     [Fact]
@@ -106,7 +106,7 @@ public class SisClientTests
         using var body = JsonDocument.Parse(handler.Sent[1].Body);
         Assert.True(body.RootElement.GetProperty("dryRun").GetBoolean());
         var row = body.RootElement.GetProperty("rows")[0];
-        Assert.Equal(("1234.50", "Bank", "USD", "HAM", "2026-11-30", "HRMS-RUN-12-3"),
+        Assert.Equal(("1234.50", "Bank", "USD", "HAM", "2026-11-30", "HRMS-RUN-12-202611-3"),
             (row.GetProperty("amount").GetString(), row.GetProperty("payment").GetString(), row.GetProperty("currency").GetString(),
              row.GetProperty("branch").GetString(), row.GetProperty("date").GetString(), row.GetProperty("reference").GetString()));
         Assert.Equal(1, row.GetProperty("rowNumber").GetInt32());
@@ -213,20 +213,69 @@ public class SisClientTests
     {
         var page = """
             {"items":[
-            {"id":41,"number":"EXP-2026-00012","status":"Posted","branchId":3,"branchName":"Hamra","amount":4444.84,"amountBase":4444.84,"currencyCode":"USD","reference":"HRMS-RUN-12-3"},
-            {"id":42,"number":null,"status":"Draft","branchName":"Hamra","amount":1,"reference":"HRMS-RUN-12-3"},
-            {"id":43,"number":"EXP-2026-00013","status":"Posted","branchName":"Hamra","amount":5,"reference":"see HRMS-RUN-12-3 too"}],
+            {"id":41,"number":"EXP-2026-00012","status":"Posted","branchId":3,"branchName":"Hamra","amount":4444.84,"amountBase":4444.84,"currencyCode":"USD","reference":"HRMS-RUN-12-202611-3"},
+            {"id":42,"number":null,"status":"Draft","branchName":"Hamra","amount":1,"reference":"HRMS-RUN-12-202611-3"},
+            {"id":43,"number":"EXP-2026-00013","status":"Posted","branchName":"Hamra","amount":5,"reference":"see HRMS-RUN-12-202611-3 too"}],
             "totalCount":3,"page":1,"pageSize":100,"postedTotal":4449.84}
             """;
         var handler = new Recorded(Ok(Login()), Ok(page));
         var client = Client(handler);
         await client.SignInAsync("2", "a@b.c", Password);
 
-        var found = await client.FindPostedAsync("HRMS-RUN-12-");
+        var found = await client.FindPostedAsync("HRMS-RUN-12-202611-");
 
         var one = Assert.Single(found);
         Assert.Equal(("EXP-2026-00012", 4444.84m, "Hamra"), (one.Number, one.Amount, one.BranchName));
-        Assert.Equal(Base + "/api/expenses?search=HRMS-RUN-12-&status=posted&pageSize=100", handler.Sent[1].Url);
+        Assert.Equal(Base + "/api/expenses?search=HRMS-RUN-12-202611-&status=posted&pageSize=100", handler.Sent[1].Url);
+    }
+
+    [Fact]
+    public async Task A_redirect_is_never_followed_and_says_to_check_the_address()
+    {
+        // the "sis" client's handler follows no redirect: a 307/308 would send the sign-in, password included, elsewhere
+        var handler = Assert.IsType<SocketsHttpHandler>(SisLinkDefaults.CreateHandler());
+        Assert.False(handler.AllowAutoRedirect);
+        Assert.True(handler.UseProxy);                                        // the server's proxy settings still apply
+
+        var moved = new Recorded((HttpStatusCode.PermanentRedirect, ""));
+        var refusal = await Assert.ThrowsAsync<SisException>(() => Client(moved).SignInAsync("2", "a@b.c", Password));
+        Assert.Equal("NotSis", refusal.Kind);
+        Assert.Equal("SIS at test.sis.example sends the request on to another address; nothing was sent there. Check the SIS address on the SIS link page: enter the address SIS opens on.",
+            refusal.Message);
+        Assert.Single(moved.Sent);
+    }
+
+    [Fact]
+    public async Task Signing_out_ends_every_session_the_client_opened_and_never_fails()
+    {
+        var handler = new Recorded(Ok(Login("token-1").Replace("\"refreshToken\":\"r\"", "\"refreshToken\":\"refresh-1\"")),
+            (HttpStatusCode.Unauthorized, "{}"),
+            Ok(Login("token-2").Replace("\"refreshToken\":\"r\"", "\"refreshToken\":\"refresh-2\"")),
+            Ok("""{"branches":[],"categories":[],"currencies":[]}"""),
+            (HttpStatusCode.NoContent, ""));        // the first sign-out; the second finds no answer left (a refused connection)
+        var client = Client(handler);
+        await client.SignInAsync("2", "a@b.c", Password);
+        await client.GetLookupsAsync();             // a 401: a second sign-in, a second session
+
+        await client.SignOutAsync();
+
+        var outs = handler.Sent.Where(s => s.Url == Base + "/api/auth/logout").ToList();
+        Assert.Equal(2, outs.Count);
+        Assert.Equal("refresh-1", JsonDocument.Parse(outs[0].Body).RootElement.GetProperty("refreshToken").GetString());
+        Assert.Equal("refresh-2", JsonDocument.Parse(outs[1].Body).RootElement.GetProperty("refreshToken").GetString());
+        Assert.All(outs, o => Assert.Null(o.Auth));
+        Assert.DoesNotContain(outs, o => o.Body.Contains(Password));
+
+        // after it, the client holds nothing: no token for a call, and a second sign-out sends nothing
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetLookupsAsync());
+        var before = handler.Sent.Count;
+        await client.SignOutAsync();
+        Assert.Equal(before, handler.Sent.Count);
+
+        // before a sign-in there is nothing to end
+        var idle = new Recorded();
+        await Client(idle).SignOutAsync();
+        Assert.Empty(idle.Sent);
     }
 
     [Fact]

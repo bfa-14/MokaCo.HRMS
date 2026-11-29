@@ -1,3 +1,5 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Services.Payroll.Sis;
@@ -14,6 +16,10 @@ namespace MokaCo.HRMS.Api.Controllers;
 /// An approved run is posted on its own right after the approval (PayrollController.Approve queues it); this is for a
 /// run approved while the link was off, and for a retry after SIS refused or could not be reached. A run is posted once:
 /// the database refuses a second posting, and the post looks in SIS for the run's expenses before it sends anything.
+///
+/// A POST RUNS TO ITS END EVEN IF THE BROWSER GOES AWAY (CancellationToken.None, like SisPostingWorker): stopped half-way,
+/// SIS could save expenses HRMS never hears about, and the attempt would read "being sent" for 15 minutes. Each call to
+/// SIS has its own 45-second limit, so the work is bounded anyway; the card asks again while the run is being sent.
 /// </summary>
 [ApiController]
 [Route("api/payroll/runs/{id:int}/sis")]
@@ -27,20 +33,24 @@ public class PayrollSisController(ISisPostingService posting, ILiveNotifier live
         return view is null ? NotFound() : Ok(view);
     }
 
+    /// <summary>Either code may post: the SIS admin (the link is theirs) or whoever may approve payroll.</summary>
+    public static bool MayPost(ClaimsPrincipal user)
+        => user.HasPermission(SisLinkController.Permission) || user.HasPermission("PAYROLL_APPROVE");
+
     /// <summary>
-    /// Either code may post: the SIS admin (the link is theirs) or whoever may approve payroll. Checked here rather than
-    /// with an attribute, because an attribute can only demand one code.
+    /// Checked here rather than with an attribute, because an attribute can only demand one code: [Authorize] lets any
+    /// signed-in user reach the check, and the check answers 403 to everyone but the two.
     /// </summary>
     [HttpPost("post")]
-    [HasPermission("PAYROLL_VIEW")]
-    public async Task<IActionResult> Post(int id, CancellationToken cancellationToken)
+    [Authorize]
+    public async Task<IActionResult> Post(int id)
     {
-        if (!User.HasPermission(SisLinkController.Permission) && !User.HasPermission("PAYROLL_APPROVE"))
+        if (!MayPost(User))
             return StatusCode(403, new { error = "Posting payroll to SIS needs the SIS link permission or the payroll approval permission." });
 
         try
         {
-            var outcome = await posting.PostAsync(id, User.UserId(), SisTriggers.Manual, cancellationToken);
+            var outcome = await posting.PostAsync(id, User.UserId(), SisTriggers.Manual, CancellationToken.None);
             await live.NotifyAsync("payroll");
             return Ok(new { status = outcome.Status, message = outcome.Message, expenseNumbers = outcome.ExpenseNumbers, run = await posting.GetRunAsync(id) });
         }

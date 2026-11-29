@@ -4,6 +4,7 @@ using MokaCo.HRMS.Model.Payroll;
 namespace MokaCo.HRMS.Services.Payroll.Sis;
 
 /// <summary>One expense row of a posting: one per SIS branch.</summary>
+/// <param name="SisBranchId">Null: HRMS branches with no SIS branch whose total is 0 or less (shown, never sent).</param>
 /// <param name="Sent">False: its total is 0 or less, and SIS takes only amounts above 0 - it is shown, not sent.</param>
 public sealed record SisPlanRow(
     int RowNo,
@@ -40,9 +41,12 @@ public sealed record SisPlanSettings(
 ///
 ///   one row per SIS BRANCH: the employment cost (payroll.usp_SisPosting_Costs: earnings without tips and refunds, minus
 ///   deductions without the employee's NSSF, tax and advance repayments, plus the employer's cost) of every HRMS branch
-///   mapped to it; a branch with no SIS branch goes to the default SIS branch, and with none that is a problem to fix.
+///   mapped to it; a branch with no SIS branch goes to the default SIS branch, and with none that is a problem to fix -
+///   unless its total is 0 or less, which would never be sent anyway: then it is a row shown as not sent.
 ///   A row of 0 or less is shown and not sent (SIS refuses amounts of 0 or less).
-///   reference  HRMS-RUN-{run}-{SIS branch id}: how the run is found in SIS again before a retry
+///   reference  HRMS-RUN-{run}-{yyyyMM}-{SIS branch id}: how the run is found in SIS again before a retry. The month is in it
+///              because run ids can come round again (a test reset, a renumbering, a test copy of the live data posting to
+///              a test SIS that kept earlier runs): a run id alone could find another run's expenses.
 ///   date       the period's last day (Primary) or the day it was approved (Supplemental), never after SIS's working day;
 ///              or, when the link says so, the day it is sent (SIS's working day)
 ///
@@ -55,11 +59,19 @@ public static class SisPostingPlanner
     public const int MaxReference = 100;
     public const int MaxDescription = 300;
 
-    /// <summary>"HRMS-RUN-12-": every expense of run 12, whatever SIS branch it went to.</summary>
-    public static string ReferencePrefix(int payrollRunId) => string.Create(CultureInfo.InvariantCulture, $"{ReferenceStart}{payrollRunId}-");
+    /// <summary>"HRMS-RUN-12-202611-": every expense of run 12 (November 2026), whatever SIS branch it went to.</summary>
+    public static string ReferencePrefix(SisRunHeader run)
+        => string.Create(CultureInfo.InvariantCulture, $"{ReferenceStart}{run.PayrollRunId}-{MonthKey(run)}-");
 
-    public static string Reference(int payrollRunId, int sisBranchId)
-        => string.Create(CultureInfo.InvariantCulture, $"{ReferencePrefix(payrollRunId)}{sisBranchId}");
+    /// <summary>"HRMS-RUN-12-202611-3": run 12 of November 2026, SIS branch 3. At most 37 characters (SIS takes 100).</summary>
+    public static string Reference(SisRunHeader run, int sisBranchId)
+        => string.Create(CultureInfo.InvariantCulture, $"{ReferencePrefix(run)}{sisBranchId}");
+
+    /// <summary>yyyyMM of the run's month (its PeriodYearMonth, or its period end when that cannot be read).</summary>
+    private static string MonthKey(SisRunHeader run)
+        => DateTime.TryParseExact(run.PeriodYearMonth + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var first)
+            ? first.ToString("yyyyMM", CultureInfo.InvariantCulture)
+            : run.PeriodEnd.ToString("yyyyMM", CultureInfo.InvariantCulture);
 
     /// <summary>"Payroll November 2026 - Hamra", "Payroll November 2026 (supplemental) - Hamra"; at most 300 characters.</summary>
     public static string Description(SisRunHeader run, string sisBranchName)
@@ -99,6 +111,7 @@ public static class SisPostingPlanner
 
         /* 1. every HRMS branch to its SIS branch (or the default one) */
         var groups = new Dictionary<int, Group>();
+        var unsent = new List<SisBranchCost>();      // no SIS branch, but 0 or less: shown, never sent, nothing to fix
         foreach (var cost in costs)
         {
             int? target = null;
@@ -111,7 +124,9 @@ public static class SisPostingPlanner
             var hrmsName = cost.BranchName ?? (cost.BranchId is null ? "No branch" : $"Branch {cost.BranchId}");
             if (target is null)
             {
-                if (cost.TotalUsd != 0)
+                if (cost.TotalUsd <= 0)
+                    unsent.Add(cost);
+                else
                     problems.Add(cost.BranchId is null
                         ? $"{Count(cost.EmployeeCount, "employee has", "employees have")} no branch. Choose a default SIS branch on the SIS link page."
                         : $"{hrmsName} has no SIS branch. Choose one on the SIS link page (or a default SIS branch).");
@@ -163,8 +178,16 @@ public static class SisPostingPlanner
             var amount = decimal.Round(group.Amount, 2, MidpointRounding.AwayFromZero);
             var sent = amount > 0;
             rows.Add(new SisPlanRow(++no, sisBranchId, name, code, group.Hrms, group.Employees, amount,
-                Reference(run.PayrollRunId, sisBranchId), Description(run, name), sent,
+                Reference(run, sisBranchId), Description(run, name), sent,
                 sent ? null : "Not sent: the total is 0 or less, and SIS takes only amounts above 0."));
+        }
+
+        foreach (var cost in unsent)
+        {
+            var hrmsName = cost.BranchName ?? (cost.BranchId is null ? "No branch" : $"Branch {cost.BranchId}");
+            rows.Add(new SisPlanRow(++no, null, string.Empty, null, [hrmsName], cost.EmployeeCount,
+                decimal.Round(cost.TotalUsd, 2, MidpointRounding.AwayFromZero), string.Empty, string.Empty, false,
+                "Not sent: no SIS branch, and the total is 0 or less."));
         }
 
         if (problems.Count == 0 && rows.Count > 0 && !rows.Any(r => r.Sent))

@@ -60,9 +60,9 @@ public class SisPostingPlannerTests
         var hamra = plan.Rows[0];
         Assert.Equal(("Hamra", "HAM", 4444.85m, 3, true), (hamra.SisBranchName, hamra.SisBranchCode, hamra.Amount, hamra.EmployeeCount, hamra.Sent));
         Assert.Equal(["Hamra HQ", "Hamra Kiosk"], hamra.HrmsBranches);
-        Assert.Equal("HRMS-RUN-12-3", hamra.Reference);
+        Assert.Equal("HRMS-RUN-12-202611-3", hamra.Reference);
         Assert.Equal("Payroll November 2026 - Hamra", hamra.Description);
-        Assert.Equal(("Verdun", 1837.50m, "HRMS-RUN-12-4"), (plan.Rows[1].SisBranchName, plan.Rows[1].Amount, plan.Rows[1].Reference));
+        Assert.Equal(("Verdun", 1837.50m, "HRMS-RUN-12-202611-4"), (plan.Rows[1].SisBranchName, plan.Rows[1].Amount, plan.Rows[1].Reference));
         Assert.Equal(6282.35m, plan.TotalUsd);
         Assert.Equal(costs.Sum(c => c.TotalUsd), plan.TotalUsd);       // SIS's total is the HRMS total, cent for cent
     }
@@ -87,6 +87,18 @@ public class SisPostingPlannerTests
         // a branch that costs nothing needs no SIS branch
         var nothing = SisPostingPlanner.Build(Run(), [Cost(1, "Hamra", 100m), Cost(2, "Jbeil", 0m)], Settings(null, null, (1, 3, "Hamra")), Lookups(), null);
         Assert.Empty(nothing.Problems);
+
+        // nor one whose total is BELOW 0 (a supplemental run's claw-back): it would never be sent anyway. It used to block
+        // the whole posting with "Jbeil has no SIS branch"; it is now a row shown as not sent.
+        var clawBack = SisPostingPlanner.Build(Run("Supplemental"), [Cost(1, "Hamra", 100m), Cost(2, "Jbeil", -20m, 2)], Settings(null, null, (1, 3, "Hamra")), Lookups(), null);
+        Assert.Empty(clawBack.Problems);
+        Assert.True(clawBack.Ready);
+        var jbeil = Assert.Single(clawBack.Rows, r => r.SisBranchId is null);
+        Assert.Equal((false, -20m, 2, "", ""), (jbeil.Sent, jbeil.Amount, jbeil.EmployeeCount, jbeil.Reference, jbeil.SisBranchName));
+        Assert.Equal(["Jbeil"], jbeil.HrmsBranches);
+        Assert.Equal("Not sent: no SIS branch, and the total is 0 or less.", jbeil.Note);
+        Assert.Equal(100m, clawBack.TotalUsd);
+        Assert.Equal("HRMS-RUN-12-202611-3", Assert.Single(SisPostingPlanner.ImportRows(clawBack, Settings())).Reference);
     }
 
     [Fact]
@@ -160,10 +172,16 @@ public class SisPostingPlannerTests
     [Fact]
     public void References_find_the_run_again_and_descriptions_name_the_month_and_the_branch_within_SIS_limits()
     {
-        Assert.Equal("HRMS-RUN-7-", SisPostingPlanner.ReferencePrefix(7));
-        Assert.Equal("HRMS-RUN-7-31", SisPostingPlanner.Reference(7, 31));
-        Assert.False(SisPostingPlanner.Reference(123, 4).StartsWith(SisPostingPlanner.ReferencePrefix(12)));   // run 12 never finds run 123's
-        Assert.True(SisPostingPlanner.Reference(int.MaxValue, int.MaxValue).Length <= SisPostingPlanner.MaxReference);
+        SisRunHeader R(int id, string period = "2026-11") { var r = Run(period: period); r.PayrollRunId = id; return r; }
+        Assert.Equal("HRMS-RUN-7-202611-", SisPostingPlanner.ReferencePrefix(R(7)));
+        Assert.Equal("HRMS-RUN-7-202611-31", SisPostingPlanner.Reference(R(7), 31));
+        Assert.False(SisPostingPlanner.Reference(R(123), 4).StartsWith(SisPostingPlanner.ReferencePrefix(R(12))));   // run 12 never finds run 123's
+        // a run id that comes round again in another month never finds the earlier run's expenses
+        Assert.False(SisPostingPlanner.Reference(R(7, "2026-10"), 31).StartsWith(SisPostingPlanner.ReferencePrefix(R(7))));
+        Assert.True(SisPostingPlanner.Reference(R(int.MaxValue, "9998-12"), int.MaxValue).Length <= SisPostingPlanner.MaxReference);
+        // an unreadable month falls back to the period's end
+        var odd = R(7); odd.PeriodYearMonth = "?";
+        Assert.Equal("HRMS-RUN-7-202611-", SisPostingPlanner.ReferencePrefix(odd));
 
         Assert.Equal("Payroll March 2027 (supplemental) - Verdun", SisPostingPlanner.Description(Run("Supplemental", "2027-03"), "Verdun"));
         Assert.Equal(SisPostingPlanner.MaxDescription, SisPostingPlanner.Description(Run(), new string('x', 400)).Length);
@@ -174,7 +192,7 @@ public class SisPostingPlannerTests
     {
         var plan = SisPostingPlanner.Build(Run(), [Cost(1, "Hamra", 1234.5m)], Settings(null, null, (1, 3, "Hamra")), Lookups(), new DateOnly(2026, 11, 30));
         var row = Assert.Single(SisPostingPlanner.ImportRows(plan, Settings()));
-        Assert.Equal((1, "2026-11-30", "HAM", "Salaries", "1234.50", "USD", "Bank", "HRMS-RUN-12-3"),
+        Assert.Equal((1, "2026-11-30", "HAM", "Salaries", "1234.50", "USD", "Bank", "HRMS-RUN-12-202611-3"),
             (row.RowNumber, row.Date, row.Branch, row.Category, row.Amount, row.Currency, row.Payment, row.Reference));
         Assert.Equal("Payroll November 2026 - Hamra", row.Description);
 
@@ -224,6 +242,14 @@ public class SisPostingPlannerTests
         Assert.Null(SisAddress.Guard(production: true, "https://sis.mokanco.com.lb"));
         Assert.Contains("test system", SisAddress.Guard(production: false, "https://SIS.mokanco.com.lb"));
         Assert.Null(SisAddress.Guard(production: false, "https://test.sis.mokanco.com.lb"));
+        // the live host with a final dot or a port is the same server; so may be any IP address but this computer's own
+        Assert.Contains("test system", SisAddress.Guard(production: false, "https://sis.mokanco.com.lb./"));
+        Assert.Contains("test system", SisAddress.Guard(production: false, "https://SIS.MOKANCO.COM.LB.:443"));
+        Assert.Contains("not by an IP address", SisAddress.Guard(production: false, "https://203.0.113.10"));
+        Assert.Contains("not by an IP address", SisAddress.Guard(production: false, "https://[2001:db8::1]"));
+        Assert.Null(SisAddress.Guard(production: false, "http://127.0.0.1:5000"));     // a developer's own SIS
+        Assert.Null(SisAddress.Guard(production: true, "https://sis.mokanco.com.lb."));
+        Assert.Null(SisAddress.Guard(production: true, "https://203.0.113.10"));
         Assert.Equal(SisLinkDefaults.LiveUrl, new SisServerFacts(true).DefaultUrl);
         Assert.Equal(SisLinkDefaults.TestUrl, new SisServerFacts(false).DefaultUrl);
     }

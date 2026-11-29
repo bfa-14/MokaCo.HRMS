@@ -287,8 +287,10 @@ builder.Services.AddScoped<IPayrollService, PayrollService>();
 // QUEUES the run (a singleton: the approval and the worker must share it); SisPostingWorker posts it in the background.
 // The HTTP client follows the server's proxy settings (HTTPS_PROXY) like every other; its headers carry the SIS token,
 // so they are redacted from the logs.
+// It follows no redirect (SisLinkDefaults.CreateHandler): a redirect would re-send the sign-in, password included.
 builder.Services.AddHttpClient(SisLinkDefaults.HttpClientName,
         client => client.Timeout = SisLinkDefaults.Timeout)
+    .ConfigurePrimaryHttpMessageHandler(SisLinkDefaults.CreateHandler)
     .RedactLoggedHeaders(_ => true);
 builder.Services.AddSingleton(new SisServerFacts(builder.Environment.IsProduction()));
 builder.Services.AddSingleton<ISisPostingQueue, SisPostingQueue>();

@@ -3,8 +3,11 @@
       minus deductions without the employee's NSSF, income tax and advance repayments, plus the employer's cost; LBP lines at
       the run's frozen rate, to the cent; the branch is the one on the period's last day; a missing rate is named.
    2. the posting log (usp_SisPosting_Start / _Finish / _GetForRun): attempts numbered, rows kept, a stale Pending closed.
-   3. its refusals: not approved, already posted, being sent, finished twice, a second Posted row (the unique index).
+   3. its refusals: not approved, already posted, being sent, finished twice, a second Posted row (the unique index), and
+      a new attempt within the wait after a lost answer (RetryAfterUtc), allowed again once the wait is over.
    4. the link (usp_SisLink_Get / _Save / _SaveCredentials / _DeleteCredentials / _SaveBranchMap) and the permission.
+   5. what other features delete: a payroll run takes its posting log with it (a reset is never stopped by it), and a
+      mapped branch nobody uses can still be deleted (the map has no foreign key; its leftover row is never read).
    Runs on a dev database with docs/127 applied. Every phase is its own transaction, rolled back; a refusal (raised with
    XACT_ABORT ON inside the procedure, trap 21) is always the last statement of its transaction.
    sqlcmd -I -b -i tests/qa3/payroll/10_sis_posting.sql   ->  prints 'ok 10_sis_posting' */
@@ -23,7 +26,7 @@ DECLARE @br TABLE (BranchId INT, BranchName NVARCHAR(100), EmployeeCount INT, Ea
                    WithheldUsd DECIMAL(18,2), AdvancesUsd DECIMAL(18,2));
 DECLARE @attempts TABLE (SisPostingId INT, PayrollRunId INT, Attempt INT, [Status] VARCHAR(10), [Trigger] VARCHAR(10), BaseUrl NVARCHAR(200),
                     CompanyRef NVARCHAR(100), ExpenseDate DATE, TotalUsd DECIMAL(18,2), ExpenseNumbers NVARCHAR(1000), [Message] NVARCHAR(2000),
-                    UserId INT, UserName NVARCHAR(200), StartedAtUtc DATETIME2, FinishedAtUtc DATETIME2);
+                    UserId INT, UserName NVARCHAR(200), StartedAtUtc DATETIME2, FinishedAtUtc DATETIME2, RetryAfterUtc DATETIME2);
 DECLARE @postRows TABLE (SisPostingId INT, RowNo INT, SisBranchId INT, SisBranchName NVARCHAR(200), HrmsBranches NVARCHAR(1000), EmployeeCount INT,
                      Amount DECIMAL(18,2), Reference VARCHAR(100), [Description] NVARCHAR(300), Sent BIT, Note NVARCHAR(400),
                      ExpenseNumber NVARCHAR(40), SisExpenseId INT);
@@ -31,8 +34,8 @@ DECLARE @link TABLE ([Enabled] BIT, BaseUrl NVARCHAR(200), CompanyRef NVARCHAR(1
                      DateRule VARCHAR(10), DefaultSisBranchId INT, DefaultSisBranchName NVARCHAR(200), CredentialsCipher VARBINARY(4000),
                      CredentialsAtUtc DATETIME2, CredentialsBy NVARCHAR(200), ModifiedAtUtc DATETIME2, ModifiedBy NVARCHAR(200));
 DECLARE @map TABLE (BranchId INT, BranchName NVARCHAR(100), BranchIsActive BIT, SisBranchId INT, SisBranchName NVARCHAR(200));
-DECLARE @Rows NVARCHAR(MAX) = N'[{"rowNo":1,"sisBranchId":3,"sisBranchName":"Hamra","hrmsBranches":"QA3 SIS A","employeeCount":2,"amount":4444.84,"reference":"HRMS-RUN-1-3","description":"Payroll August 2099 - Hamra","sent":true},
-                                 {"rowNo":2,"sisBranchId":4,"sisBranchName":"Verdun","hrmsBranches":"QA3 SIS B","employeeCount":2,"amount":0,"reference":"HRMS-RUN-1-4","description":"Payroll August 2099 - Verdun","sent":false,"note":"Not sent: 0 or less."}]';
+DECLARE @Rows NVARCHAR(MAX) = N'[{"rowNo":1,"sisBranchId":3,"sisBranchName":"Hamra","hrmsBranches":"QA3 SIS A","employeeCount":2,"amount":4444.84,"reference":"HRMS-RUN-1-209908-3","description":"Payroll August 2099 - Hamra","sent":true},
+                                 {"rowNo":2,"sisBranchId":4,"sisBranchName":"Verdun","hrmsBranches":"QA3 SIS B","employeeCount":2,"amount":0,"reference":"HRMS-RUN-1-209908-4","description":"Payroll August 2099 - Verdun","sent":false,"note":"Not sent: 0 or less."}]';
 
 /* ============================================================== 1. the cost of a generated run, per branch */
 BEGIN TRAN;
@@ -137,7 +140,7 @@ EXEC payroll.usp_SisPosting_Finish @SisPostingId = @Id, @Status = 'Failed', @Mes
 IF NOT EXISTS (SELECT 1 FROM payroll.SIS_POSTING WHERE SisPostingId = @Id AND [Status] = 'Failed' AND FinishedAtUtc IS NOT NULL AND TotalUsd = 4444.84
                                                    AND ExpenseDate = '2099-07-31' AND [Message] LIKE N'SIS refused%')
    OR (SELECT COUNT(*) FROM payroll.SIS_POSTING_ROW WHERE SisPostingId = @Id) <> 2
-   OR NOT EXISTS (SELECT 1 FROM payroll.SIS_POSTING_ROW WHERE SisPostingId = @Id AND RowNo = 2 AND Sent = 0 AND Amount = 0 AND Reference = 'HRMS-RUN-1-4')
+   OR NOT EXISTS (SELECT 1 FROM payroll.SIS_POSTING_ROW WHERE SisPostingId = @Id AND RowNo = 2 AND Sent = 0 AND Amount = 0 AND Reference = 'HRMS-RUN-1-209908-4')
     BEGIN SET @fails += 1; RAISERROR('10.2: a failed attempt does not keep its message and rows.', 16, 1); END
 
 /* attempt 2 (a retry) is left Pending - the server stopped half-way; attempt 3 closes it as Failed first */
@@ -239,6 +242,35 @@ IF @err IS NULL OR @err NOT LIKE N'2601 %UX_SIS_POSTING_Posted%'
     BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(nothing)'); RAISERROR('10.3: two Posted attempts of one run are not refused: %s', 16, 1, @err); END
 IF XACT_STATE() <> 0 ROLLBACK TRAN;
 
+-- a new attempt while SIS may still be saving the last one (its answer to the real import was lost); a Posted or
+-- Skipped attempt never waits, and once the wait is over the next attempt starts
+BEGIN TRAN;
+DELETE FROM @c;
+INSERT INTO @c EXEC payroll.usp_PayrollRun_Create @PeriodYearMonth = '2099-07', @CreatedByUserId = @Hr, @Notes = N'QA3 payroll 10 r6', @AsOfDate = '2099-08-02';
+SET @Run = (SELECT PayrollRunId FROM @c);
+UPDATE payroll.PAYROLL_RUN SET [Status] = 'Approved', ApprovedAt = SYSUTCDATETIME() WHERE PayrollRunId = @Run;
+EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Approve', @SisPostingId = @Id OUTPUT, @Quiet = 1;
+EXEC payroll.usp_SisPosting_Finish @SisPostingId = @Id, @Status = 'Failed', @Message = N'SIS did not answer in time.', @RetryAfterSeconds = 180;
+IF NOT EXISTS (SELECT 1 FROM payroll.SIS_POSTING WHERE SisPostingId = @Id AND RetryAfterUtc > DATEADD(SECOND, 170, SYSUTCDATETIME())
+                                                   AND RetryAfterUtc <= DATEADD(SECOND, 181, SYSUTCDATETIME()))
+    BEGIN SET @fails += 1; RAISERROR('10.3: a lost answer does not set the wait.', 16, 1); END
+/* the wait over: the next attempt starts */
+UPDATE payroll.SIS_POSTING SET RetryAfterUtc = DATEADD(SECOND, -1, SYSUTCDATETIME()) WHERE SisPostingId = @Id;
+EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Manual', @SisPostingId = @Id2 OUTPUT, @Attempt = @Att2 OUTPUT, @Quiet = 1;
+IF @Att2 <> 2 BEGIN SET @fails += 1; RAISERROR('10.3: the attempt after the wait does not start.', 16, 1); END
+/* a Skipped attempt given a wait keeps none */
+EXEC payroll.usp_SisPosting_Finish @SisPostingId = @Id2, @Status = 'Skipped', @Message = N'x', @RetryAfterSeconds = 180;
+IF EXISTS (SELECT 1 FROM payroll.SIS_POSTING WHERE SisPostingId = @Id2 AND RetryAfterUtc IS NOT NULL)
+    BEGIN SET @fails += 1; RAISERROR('10.3: only a Failed attempt waits.', 16, 1); END
+/* lost again: the next attempt is refused, in minutes */
+EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Manual', @SisPostingId = @Id3 OUTPUT, @Quiet = 1;
+EXEC payroll.usp_SisPosting_Finish @SisPostingId = @Id3, @Status = 'Failed', @Message = N'SIS did not answer in time.', @RetryAfterSeconds = 150;
+SET @err = NULL;
+BEGIN TRY EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Manual', @Quiet = 1; END TRY BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+IF @err IS NULL OR @err NOT LIKE N'SIS may still be saving the last attempt. Retry in 3 min: it looks in SIS first%'
+    BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(nothing)'); RAISERROR('10.3: a new attempt within the wait is not refused: %s', 16, 1, @err); END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
 /* ============================================================== 4. the link and the permission */
 BEGIN TRAN;
 UPDATE payroll.SIS_LINK SET [Enabled] = 0, CredentialsCipher = NULL, CompanyRef = NULL, CategoryName = N'Salaries', PaymentType = 'Bank', DateRule = 'PeriodEnd',
@@ -298,6 +330,38 @@ BEGIN TRAN; SET @err = NULL;
 BEGIN TRY EXEC payroll.usp_SisLink_SaveBranchMap @MapJson = N'[{"branchId":-5,"sisBranchId":3}]'; END TRY BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
 IF @err IS NULL OR @err NOT LIKE N'These HRMS branches do not exist: -5.%'
     BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(nothing)'); RAISERROR('10.4: an unknown branch is not refused: %s', 16, 1, @err); END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
+/* ============================================================== 5. what other features delete */
+BEGIN TRAN;
+DELETE FROM @c;
+INSERT INTO @c EXEC payroll.usp_PayrollRun_Create @PeriodYearMonth = '2099-05', @CreatedByUserId = @Hr, @Notes = N'QA3 payroll 10 del', @AsOfDate = '2099-06-02';
+SET @Run = (SELECT PayrollRunId FROM @c);
+UPDATE payroll.PAYROLL_RUN SET [Status] = 'Approved', ApprovedAt = SYSUTCDATETIME() WHERE PayrollRunId = @Run;
+EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Approve', @SisPostingId = @Id OUTPUT, @Quiet = 1;
+EXEC payroll.usp_SisPosting_Finish @SisPostingId = @Id, @Status = 'Posted', @ExpenseNumbers = N'EXP-2099-00009', @RowsJson = @Rows;
+/* a payroll run deleted the way a reset does it, its own rows first: the posting log goes with it */
+DELETE FROM payroll.PAYSLIP_LINE WHERE PayslipId IN (SELECT PayslipId FROM payroll.PAYSLIP WHERE PayrollRunId = @Run);
+DELETE FROM payroll.PAYSLIP WHERE PayrollRunId = @Run;
+IF OBJECT_ID('payroll.PAYROLL_RUN_RATE') IS NOT NULL DELETE FROM payroll.PAYROLL_RUN_RATE WHERE PayrollRunId = @Run;
+IF OBJECT_ID('payroll.PAYROLL_RUN_EVENT') IS NOT NULL DELETE FROM payroll.PAYROLL_RUN_EVENT WHERE PayrollRunId = @Run;
+SET @err = NULL;
+BEGIN TRY DELETE FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @Run; END TRY BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+IF @err IS NOT NULL OR EXISTS (SELECT 1 FROM payroll.SIS_POSTING WHERE PayrollRunId = @Run) OR EXISTS (SELECT 1 FROM payroll.SIS_POSTING_ROW WHERE SisPostingId = @Id)
+    BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(the log stayed)'); RAISERROR('10.5: deleting a posted payroll run is stopped by its log: %s', 16, 1, @err); END
+/* a mapped branch nobody uses is deleted; its leftover map row is never listed, and the next save of the map drops it */
+INSERT INTO hr.BRANCH (Name) VALUES (N'QA3 SIS Unused'); SET @A = SCOPE_IDENTITY();
+SET @x = N'[{"branchId":' + CAST(@A AS NVARCHAR(10)) + N',"sisBranchId":3,"sisBranchName":"Hamra"}]';
+EXEC payroll.usp_SisLink_SaveBranchMap @MapJson = @x, @UserId = @Hr;
+SET @err = NULL;
+BEGIN TRY EXEC hr.usp_Branch_Delete @BranchId = @A; END TRY BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+IF @err IS NOT NULL OR EXISTS (SELECT 1 FROM hr.BRANCH WHERE BranchId = @A)
+    BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(still there)'); RAISERROR('10.5: a mapped branch nobody uses cannot be deleted: %s', 16, 1, @err); END
+DELETE FROM @map;
+INSERT INTO @map EXEC payroll.usp_SisLink_Get @Part = 'branches';
+IF EXISTS (SELECT 1 FROM @map WHERE BranchId = @A) BEGIN SET @fails += 1; RAISERROR('10.5: a deleted branch is still listed in the map.', 16, 1); END
+EXEC payroll.usp_SisLink_SaveBranchMap @MapJson = N'[]', @UserId = @Hr;
+IF EXISTS (SELECT 1 FROM payroll.SIS_BRANCH_MAP WHERE BranchId = @A) BEGIN SET @fails += 1; RAISERROR('10.5: the next save keeps a deleted branch''s row.', 16, 1); END
 IF XACT_STATE() <> 0 ROLLBACK TRAN;
 
 IF @@TRANCOUNT > 0 ROLLBACK TRAN;

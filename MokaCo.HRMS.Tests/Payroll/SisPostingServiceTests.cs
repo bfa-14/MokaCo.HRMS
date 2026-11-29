@@ -1,4 +1,6 @@
+using System.Reflection;
 using System.Text.Json;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using MokaCo.HRMS.Model.Payroll;
@@ -13,7 +15,9 @@ namespace MokaCo.HRMS.Tests.Payroll;
 /// POSTING AN APPROVED RUN TO SIS (script 127), with the repository mocked and SIS faked: the run is posted once - its
 /// references found in SIS mark it Posted with nothing sent again; a dry run comes before the real import and a refusal
 /// stops it; a lost answer says Retry looks in SIS first; the link off at approval is a Skipped attempt and a refusal for
-/// "Post to SIS"; a branch with no SIS branch sends nothing; every attempt that starts is finished. The SIS user's
+/// "Post to SIS"; a branch with no SIS branch sends nothing; every attempt that starts is finished, also when it is
+/// stopped from outside; what SIS holds under the run's reference counts only when it adds up to the run; a lost answer
+/// waits before the next attempt; a race on the claim is a 409 in words; every sign-in is signed out. The SIS user's
 /// password is encrypted with the gateways' protector and never appears in a message.
 /// </summary>
 public class SisPostingServiceTests
@@ -30,6 +34,8 @@ public class SisPostingServiceTests
         public SisException? SignInFails { get; set; }
         public Func<bool, SisImportResult>? Answer { get; set; }
         public SisException? RealImportFails { get; set; }
+        /// <summary>Runs just before the real import answers (a test stops the posting there).</summary>
+        public Action? BeforeRealImport { get; set; }
         public SisWorkingDay? Day { get; set; } = new() { Date = "2026-12-02", CanBackDate = true };
         public SisLookups Lookups { get; set; } = new()
         {
@@ -55,6 +61,7 @@ public class SisPostingServiceTests
         {
             Calls.Add(dryRun ? "dry" : "import");
             Imports.Add((dryRun, rows));
+            if (!dryRun) BeforeRealImport?.Invoke();
             if (!dryRun && RealImportFails is not null) throw RealImportFails;
             return Task.FromResult(Answer?.Invoke(dryRun) ?? new SisImportResult
             {
@@ -64,10 +71,18 @@ public class SisPostingServiceTests
             });
         }
 
+        /// <summary>Like SIS's search and the real client: the posted expenses whose reference starts with the prefix.</summary>
         public Task<IReadOnlyList<SisExpenseRow>> FindPostedAsync(string referencePrefix, CancellationToken cancellationToken = default)
         {
             Calls.Add($"find {referencePrefix}");
-            return Task.FromResult<IReadOnlyList<SisExpenseRow>>(Existing);
+            return Task.FromResult<IReadOnlyList<SisExpenseRow>>(
+                Existing.Where(e => (e.Reference ?? string.Empty).StartsWith(referencePrefix, StringComparison.OrdinalIgnoreCase)).ToList());
+        }
+
+        public Task SignOutAsync(CancellationToken cancellationToken = default)
+        {
+            Calls.Add("signOut");
+            return Task.CompletedTask;
         }
     }
 
@@ -77,7 +92,7 @@ public class SisPostingServiceTests
         public ISisClient Create(string baseUrl) { Urls.Add(baseUrl); return sis; }
     }
 
-    private sealed record Finished(int Id, string Status, string? Message, DateTime? Date, decimal? Total, string? Numbers, string? RowsJson);
+    private sealed record Finished(int Id, string Status, string? Message, DateTime? Date, decimal? Total, string? Numbers, string? RowsJson, int? RetryAfter);
 
     private sealed class World
     {
@@ -100,6 +115,7 @@ public class SisPostingServiceTests
         ];
         public List<SisPostingAttempt> Attempts { get; } = [];
         public string? StartRefusal { get; set; }
+        public Exception? StartFails { get; set; }
 
         public World(bool enabled = true, bool production = false)
         {
@@ -120,14 +136,15 @@ public class SisPostingServiceTests
             Repo.Setup(r => r.StartAsync(12, It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<string?>(), It.IsAny<string?>()))
                 .Returns((int run, string trigger, int? user, string? url, string? company) =>
                 {
+                    if (StartFails is not null) throw StartFails;
                     if (StartRefusal is not null) throw SqlRefusal(StartRefusal);
                     Starts.Add($"{trigger} {url} {company}");
                     return Task.FromResult(new SisPostingStarted { SisPostingId = 100 + Starts.Count, PayrollRunId = run, Attempt = Starts.Count });
                 });
-            Repo.Setup(r => r.FinishAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTime?>(), It.IsAny<decimal?>(), It.IsAny<string?>(), It.IsAny<string?>()))
-                .Returns((int id, string status, string? message, DateTime? date, decimal? total, string? numbers, string? rows) =>
+            Repo.Setup(r => r.FinishAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTime?>(), It.IsAny<decimal?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int?>()))
+                .Returns((int id, string status, string? message, DateTime? date, decimal? total, string? numbers, string? rows, int? retryAfter) =>
                 {
-                    Finishes.Add(new Finished(id, status, message, date, total, numbers, rows));
+                    Finishes.Add(new Finished(id, status, message, date, total, numbers, rows, retryAfter));
                     return Task.CompletedTask;
                 });
         }
@@ -139,7 +156,30 @@ public class SisPostingServiceTests
     }
 
     /// <summary>A procedure's RAISERROR, as SqlClient would carry it (the service maps it with WorkflowSqlErrors).</summary>
-    private static Exception SqlRefusal(string message) => new WorkflowException(400, message);
+    private static Exception SqlRefusal(string message) => SqlError(50000, message);
+
+    /// <summary>A SqlException as the server sends it (the type has no public constructor).</summary>
+    private static SqlException SqlError(int number, string message)
+    {
+        const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance;
+        var errorCtor = typeof(SqlError).GetConstructor(Hidden, null,
+            [typeof(int), typeof(byte), typeof(byte), typeof(string), typeof(string), typeof(string), typeof(int), typeof(Exception)], null)
+            ?? throw new InvalidOperationException("Microsoft.Data.SqlClient changed: no SqlError(int, byte, byte, string, string, string, int, Exception).");
+        var error = (SqlError)errorCtor.Invoke([number, (byte)1, (byte)16, "test", message, "", 0, null]);
+        var errors = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), nonPublic: true)!;
+        typeof(SqlErrorCollection).GetMethod("Add", Hidden)!.Invoke(errors, [error]);
+        var create = typeof(SqlException).GetMethod("CreateException", BindingFlags.NonPublic | BindingFlags.Static, null,
+            [typeof(SqlErrorCollection), typeof(string)], null)
+            ?? throw new InvalidOperationException("Microsoft.Data.SqlClient changed: no SqlException.CreateException(SqlErrorCollection, string).");
+        return (SqlException)create.Invoke(null, [errors, "16.00.4000"])!;
+    }
+
+    /// <summary>The run's two expenses, as SIS holds them once posted (references of run 12, November 2026).</summary>
+    private static void PostedInSis(World world)
+    {
+        world.Sis.Existing.Add(new SisExpenseRow { Id = 41, Number = "EXP-2026-00012", Status = "Posted", BranchId = 3, BranchName = "Hamra", Amount = 4444.84m, CurrencyCode = "USD", Reference = "HRMS-RUN-12-202611-3" });
+        world.Sis.Existing.Add(new SisExpenseRow { Id = 42, Number = "EXP-2026-00013", Status = "Posted", BranchId = 4, BranchName = "Verdun", Amount = 1837.50m, CurrencyCode = "USD", Reference = "HRMS-RUN-12-202611-4" });
+    }
 
     [Fact]
     public async Task An_approved_run_is_checked_then_posted_in_one_import_and_the_attempt_closed_Posted_with_the_numbers()
@@ -151,7 +191,7 @@ public class SisPostingServiceTests
         Assert.Equal("Posted", outcome.Status);
         Assert.Equal("EXP-2026-00012, EXP-2026-00013", outcome.ExpenseNumbers);
         Assert.Equal("Posted to SIS: EXP-2026-00012, EXP-2026-00013 (6,282.34 USD, dated 2026-11-30).", outcome.Message);
-        Assert.Equal(["signIn MOKA hrms@example.com", "find HRMS-RUN-12-", "lookups", "day", "dry", "import"], world.Sis.Calls);
+        Assert.Equal(["signIn MOKA hrms@example.com", "find HRMS-RUN-12-202611-", "lookups", "day", "dry", "import", "signOut"], world.Sis.Calls);
         Assert.Equal(["https://test.sis.mokanco.com.lb"], world.Clients.Urls);              // a test system's default: the test SIS
         Assert.Equal(["Approve https://test.sis.mokanco.com.lb MOKA"], world.Starts);
         Assert.All(world.Sis.Imports, i => Assert.Equal(2, i.Rows.Count));                // all the rows in one import, twice
@@ -162,16 +202,16 @@ public class SisPostingServiceTests
         using var rows = JsonDocument.Parse(done.RowsJson!);
         Assert.Equal("EXP-2026-00012", rows.RootElement[0].GetProperty("expenseNumber").GetString());
         Assert.Equal(40, rows.RootElement[0].GetProperty("sisExpenseId").GetInt32());
-        Assert.Equal("HRMS-RUN-12-3", rows.RootElement[0].GetProperty("reference").GetString());
+        Assert.Equal("HRMS-RUN-12-202611-3", rows.RootElement[0].GetProperty("reference").GetString());
         Assert.DoesNotContain(Password, done.RowsJson);
+        Assert.Null(done.RetryAfter);
     }
 
     [Fact]
     public async Task A_run_already_in_SIS_is_marked_Posted_and_nothing_is_sent_again()
     {
         var world = new World();
-        world.Sis.Existing.Add(new SisExpenseRow { Id = 41, Number = "EXP-2026-00012", Status = "Posted", BranchId = 3, BranchName = "Hamra", Amount = 4444.84m, Reference = "HRMS-RUN-12-3" });
-        world.Sis.Existing.Add(new SisExpenseRow { Id = 42, Number = "EXP-2026-00013", Status = "Posted", BranchId = 4, BranchName = "Verdun", Amount = 1837.50m, Reference = "HRMS-RUN-12-4" });
+        PostedInSis(world);
 
         var outcome = await world.Service().PostAsync(12, 7, SisTriggers.Manual);
 
@@ -186,6 +226,97 @@ public class SisPostingServiceTests
         Assert.Equal(("Hamra", 2, "EXP-2026-00012"), (rows.RootElement[0].GetProperty("hrmsBranches").GetString(),
             rows.RootElement[0].GetProperty("employeeCount").GetInt32(), rows.RootElement[0].GetProperty("expenseNumber").GetString()));
         Assert.Equal("Verdun", rows.RootElement[1].GetProperty("hrmsBranches").GetString());
+        Assert.Equal("signOut", world.Sis.Calls[^1]);
+    }
+
+    [Fact]
+    public async Task Expenses_under_the_run_s_reference_that_do_not_add_up_to_the_run_are_never_taken_for_it()
+    {
+        // run ids come round again (a test reset, a renumbering, a test copy of the live data): SIS holds another run's
+        // expense under a reference this run would use. The old guard marked the run Posted with that expense's number.
+        var world = new World();
+        world.Sis.Existing.Add(new SisExpenseRow { Id = 9, Number = "EXP-2026-00003", Status = "Posted", Amount = 100m, CurrencyCode = "USD", Reference = "HRMS-RUN-12-202611-3" });
+
+        var outcome = await world.Service().PostAsync(12, 7, SisTriggers.Manual);
+
+        Assert.Equal("Failed", outcome.Status);
+        Assert.Equal("SIS already has expenses with this run's reference (EXP-2026-00003: 100.00 USD) that do not match this run (6,282.34 USD). "
+                     + "Nothing was sent. Check them in SIS: they may belong to an earlier run with the same number.", outcome.Message);
+        Assert.DoesNotContain("dry", world.Sis.Calls);
+        Assert.DoesNotContain("import", world.Sis.Calls);
+        Assert.Equal("Failed", Assert.Single(world.Finishes).Status);
+
+        // amounts in another currency never count as this run's either
+        var other = new World();
+        PostedInSis(other);
+        other.Sis.Existing[1].CurrencyCode = "LBP";
+        Assert.Equal("Failed", (await other.Service().PostAsync(12, 7, SisTriggers.Manual)).Status);
+
+        // a run of the same number in ANOTHER month is not found at all: the month is part of the reference
+        var older = new World();
+        older.Sis.Existing.Add(new SisExpenseRow { Id = 5, Number = "EXP-2025-00001", Status = "Posted", Amount = 6282.34m, Reference = "HRMS-RUN-12-202510-3" });
+        var posted = await older.Service().PostAsync(12, 7, SisTriggers.Manual);
+        Assert.Equal("Posted", posted.Status);
+        Assert.Contains("import", older.Sis.Calls);
+    }
+
+    [Fact]
+    public async Task A_post_stopped_from_outside_is_finished_Failed_with_the_wait_of_a_lost_answer_never_left_Pending()
+    {
+        // The controller and the worker pass CancellationToken.None; a caller that cancels all the same must not leave the
+        // attempt Pending (it read "being sent" for 15 minutes, and refused every retry).
+        var world = new World();
+        using var stop = new CancellationTokenSource();
+        world.Sis.BeforeRealImport = () => { stop.Cancel(); stop.Token.ThrowIfCancellationRequested(); };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual, stop.Token));
+
+        var done = Assert.Single(world.Finishes);
+        Assert.Equal("Failed", done.Status);
+        Assert.StartsWith("The posting was stopped before SIS answered. SIS may have saved the expenses anyway", done.Message);
+        Assert.Equal(180, done.RetryAfter);
+        Assert.Equal("signOut", world.Sis.Calls[^1]);
+    }
+
+    [Fact]
+    public async Task A_race_on_the_claim_is_a_409_in_words_and_quietly_ends_the_approval_one()
+    {
+        // the filtered unique index caught a second Pending attempt (two clicks at the same instant)
+        var world = new World { StartFails = SqlError(2601, "Cannot insert duplicate key row in object 'payroll.SIS_POSTING' with unique index 'UX_SIS_POSTING_Pending'.") };
+        var click = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
+        Assert.Equal((409, "This run is being sent to SIS right now. Wait a moment and look again."), (click.StatusCode, click.Message));
+        Assert.Equal("Skipped", (await world.Service().PostAsync(12, 7, SisTriggers.Approve)).Status);
+        Assert.Empty(world.Finishes);
+
+        // ... or a second Posted one: the sentence names the posted numbers
+        world.Attempts.Add(new SisPostingAttempt { Attempt = 1, Status = "Posted", ExpenseNumbers = "EXP-2026-00012", StartedAtUtc = DateTime.UtcNow });
+        world.StartFails = SqlError(2627, "Violation of UNIQUE KEY constraint.");
+        var posted = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
+        Assert.Equal((409, "This run is already posted to SIS (EXP-2026-00012). A run is posted once."), (posted.StatusCode, posted.Message));
+
+        // a deadlock victim is told the same as a second click, not the workflow's "decided a moment ago"
+        world.StartFails = SqlError(1205, "Transaction was deadlocked on lock resources with another process and has been chosen as the deadlock victim.");
+        var deadlock = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
+        Assert.Equal((409, "This run is being sent to SIS right now. Wait a moment and look again."), (deadlock.StatusCode, deadlock.Message));
+
+        // the procedure's own refusals are 409 too: what exists refuses the post, not the request
+        world.StartFails = null;
+        foreach (var refusal in new[]
+                 {
+                     "This run is already posted to SIS (EXP-2026-00012). A run is posted once.",
+                     "This run is being sent to SIS right now. Wait a moment and look again.",
+                     "SIS may still be saving the last attempt. Retry in 3 min: it looks in SIS first, so nothing is posted twice.",
+                 })
+        {
+            world.StartRefusal = refusal;
+            var refused = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
+            Assert.Equal((409, refusal), (refused.StatusCode, refused.Message));
+        }
+
+        // anything else from the database is not ours to word
+        world.StartRefusal = null;
+        world.StartFails = SqlError(547, "The INSERT statement conflicted with the FOREIGN KEY constraint.");
+        await Assert.ThrowsAsync<SqlException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
     }
 
     [Fact]
@@ -194,7 +325,7 @@ public class SisPostingServiceTests
         var world = new World { StartRefusal = "This run is already posted to SIS (EXP-2026-00012). A run is posted once." };
 
         var click = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
-        Assert.Equal("This run is already posted to SIS (EXP-2026-00012). A run is posted once.", click.Message);
+        Assert.Equal((409, "This run is already posted to SIS (EXP-2026-00012). A run is posted once."), (click.StatusCode, click.Message));
 
         var afterApproval = await world.Service().PostAsync(12, 7, SisTriggers.Approve);
         Assert.Equal("Skipped", afterApproval.Status);
@@ -223,7 +354,7 @@ public class SisPostingServiceTests
     }
 
     [Fact]
-    public async Task A_lost_answer_on_the_real_import_is_Failed_and_says_Retry_looks_in_SIS_first()
+    public async Task A_lost_answer_on_the_real_import_is_Failed_waits_before_the_next_attempt_and_says_Retry_looks_in_SIS_first()
     {
         var world = new World { };
         world.Sis.RealImportFails = new SisException("SIS (test.sis.mokanco.com.lb) did not answer in time. Try again later.", "Timeout");
@@ -232,9 +363,17 @@ public class SisPostingServiceTests
 
         Assert.Equal("Failed", outcome.Status);
         Assert.EndsWith("SIS may have saved the expenses anyway: Retry looks in SIS first, so nothing is posted twice.", outcome.Message);
+        // SIS may still be inside its import: no new attempt for three minutes (usp_SisPosting_Start refuses until then)
+        Assert.Equal(180, Assert.Single(world.Finishes).RetryAfter);
+
+        // a refusal in SIS's words, by contrast, may be retried at once
+        var refused = new World();
+        refused.Sis.RealImportFails = new SisException("SIS refused the expenses: Monday 30 Nov 2026 is closed for Hamra.", "Refused", 400);
+        await refused.Service().PostAsync(12, 7, SisTriggers.Approve);
+        Assert.Null(Assert.Single(refused.Finishes).RetryAfter);
 
         // the retry finds them and posts nothing new
-        world.Sis.Existing.Add(new SisExpenseRow { Id = 41, Number = "EXP-2026-00012", Status = "Posted", Amount = 4444.84m, Reference = "HRMS-RUN-12-3" });
+        PostedInSis(world);
         world.Sis.Calls.Clear();
         var retry = await world.Service().PostAsync(12, 7, SisTriggers.Manual);
         Assert.Equal("Posted", retry.Status);
@@ -285,6 +424,7 @@ public class SisPostingServiceTests
         Assert.StartsWith("SIS refused the sign-in", outcome.Message);
         Assert.Single(refused.Finishes);
         Assert.DoesNotContain(Password, outcome.Message);
+        Assert.Equal("signOut", refused.Sis.Calls[^1]);        // a failed sign-in is signed out too (it does nothing then)
     }
 
     [Fact]
@@ -338,6 +478,43 @@ public class SisPostingServiceTests
         var review = await off.Service().GetRunAsync(12);
         Assert.Equal(SisPostingStates.NotApproved, review!.State);
         Assert.NotNull(review.Preview);
+    }
+
+    [Fact]
+    public async Task The_run_page_gets_a_code_for_each_fixed_sentence_and_no_Retry_while_SIS_may_still_be_saving()
+    {
+        var world = new World();
+        var notSent = await world.Service().GetRunAsync(12);
+        Assert.Equal((SisMessageCodes.NotSent, "https://test.sis.mokanco.com.lb"), (notSent!.MessageCode, notSent.SisAddress));
+
+        // a lost answer a minute ago: failed, SIS's sentence as it is, no Retry until the wait is over
+        var until = DateTime.UtcNow.AddMinutes(2);
+        world.Attempts.Add(new SisPostingAttempt { Attempt = 1, Status = "Failed", Message = "SIS did not answer in time.", StartedAtUtc = DateTime.UtcNow.AddMinutes(-1), RetryAfterUtc = until });
+        var waiting = await world.Service().GetRunAsync(12);
+        Assert.Equal((SisPostingStates.Failed, (string?)null, "SIS did not answer in time.", false, (DateTime?)until),
+            (waiting!.State, waiting.MessageCode, waiting.Message, waiting.CanPost, waiting.RetryAfterUtc));
+        world.Attempts[0].RetryAfterUtc = DateTime.UtcNow.AddSeconds(-1);
+        var over = await world.Service().GetRunAsync(12);
+        Assert.Equal((true, (DateTime?)null), (over!.CanPost, over.RetryAfterUtc));
+
+        // the link was off at the approval; an attempt that stopped half-way
+        world.Attempts[0] = new SisPostingAttempt { Attempt = 1, Status = "Skipped", Message = SisPostingService.LinkOffAtApprovalMessage, StartedAtUtc = DateTime.UtcNow };
+        Assert.Equal(SisMessageCodes.LinkOffAtApproval, (await world.Service().GetRunAsync(12))!.MessageCode);
+        world.Attempts[0] = new SisPostingAttempt { Attempt = 1, Status = "Pending", StartedAtUtc = DateTime.UtcNow.AddMinutes(-20) };
+        var stopped = await world.Service().GetRunAsync(12);
+        Assert.Equal((SisPostingStates.Failed, SisMessageCodes.StoppedHalfWay, true), (stopped!.State, stopped.MessageCode, stopped.CanPost));
+
+        // posted, or found in SIS
+        world.Attempts[0] = new SisPostingAttempt { Attempt = 1, Status = "Posted", ExpenseNumbers = "EXP-2026-00012", Message = "Posted to SIS: EXP-2026-00012 (6,282.34 USD).", StartedAtUtc = DateTime.UtcNow };
+        Assert.Equal(SisMessageCodes.Posted, (await world.Service().GetRunAsync(12))!.MessageCode);
+        world.Attempts[0].Message = "Already in SIS: EXP-2026-00012 (found by the run's reference; nothing new was sent).";
+        Assert.Equal(SisMessageCodes.AlreadyInSis, (await world.Service().GetRunAsync(12))!.MessageCode);
+
+        // SIS's own refusal: no code, the sentence as SIS said it
+        world.Attempts[0] = new SisPostingAttempt { Attempt = 1, Status = "Failed", Message = "SIS refused the expenses: Hamra: closed.", StartedAtUtc = DateTime.UtcNow };
+        Assert.Null((await world.Service().GetRunAsync(12))!.MessageCode);
+
+        Assert.Equal(SisMessageCodes.LinkOff, (await new World(enabled: false).Service().GetRunAsync(12))!.MessageCode);
     }
 
     [Fact]

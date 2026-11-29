@@ -98,6 +98,8 @@ public sealed class SisPostingAttempt
     public string? UserName { get; set; }
     public DateTime StartedAtUtc { get; set; }
     public DateTime? FinishedAtUtc { get; set; }
+    /// <summary>SIS's answer to the real import was lost: SIS may still be saving it, so no new attempt starts before this.</summary>
+    public DateTime? RetryAfterUtc { get; set; }
     public List<SisPostingRowRecord> Rows { get; set; } = [];
 }
 

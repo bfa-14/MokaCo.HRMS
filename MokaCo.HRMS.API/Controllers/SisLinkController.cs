@@ -15,7 +15,7 @@ namespace MokaCo.HRMS.Api.Controllers;
 ///   DELETE /api/sis-link/credentials    remove the SIS user (the link turns off)
 ///   PUT    /api/sis-link/branches       { items: [{ branchId, sisBranchId, sisBranchName }] }: the branch map
 ///   GET    /api/sis-link/sis-branches   SIS's branches, as the SIS user sees them (for the map)
-///   POST   /api/sis-link/test           sign in, read SIS's lists, have SIS check a 1.00 USD sample (nothing saved)
+///   POST   /api/sis-link/test           sign in, read SIS's lists, have SIS check a 1.00 USD sample (no expense saved), sign out
 ///
 /// THE SIS PASSWORD NEVER LEAVES THIS API: it is encrypted before it is stored, and nothing answers it back, not even in
 /// part. A refusal the admin could have avoided is 400 { error }, in a sentence written for them.

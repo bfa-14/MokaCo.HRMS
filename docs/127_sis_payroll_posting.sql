@@ -26,7 +26,11 @@
         payroll.SIS_POSTING_ROW   the expense rows of an attempt: SIS branch, amount, reference, the expense number
       A run is posted ONCE: a run with a Posted attempt refuses another (and a unique index says the same), and only
       one attempt of a run can be Pending at a time. The API also looks in SIS for the run's references before it
-      sends anything (SIS has no "send once" key of its own).
+      sends anything (SIS has no "send once" key of its own). When the answer to the real import was lost, SIS may
+      still be saving it: the attempt carries RetryAfterUtc, and no new attempt starts before then.
+      The log goes with its run (ON DELETE CASCADE): a reset that deletes payroll runs is never stopped by it.
+      The branch map has NO foreign key to hr.BRANCH: an unused branch that is mapped can still be deleted (the map's
+      readers start from hr.BRANCH, and the next save of the map drops the leftover row).
 
    ONE PERMISSION, granted once - on the run that creates it - to the roles Owner and Admin:
      SIS_LINK_ADMIN   the SIS link's settings, and posting a run to SIS (the payroll run page also lets PAYROLL_APPROVE retry)
@@ -112,8 +116,7 @@ IF OBJECT_ID('payroll.SIS_BRANCH_MAP') IS NULL
 BEGIN
     CREATE TABLE payroll.SIS_BRANCH_MAP
     (
-        BranchId         INT           NOT NULL CONSTRAINT PK_SIS_BRANCH_MAP PRIMARY KEY
-                                       CONSTRAINT FK_SIS_BRANCH_MAP_Branch REFERENCES hr.BRANCH (BranchId),
+        BranchId         INT           NOT NULL CONSTRAINT PK_SIS_BRANCH_MAP PRIMARY KEY,   -- hr.BRANCH, without a foreign key (see the header)
         SisBranchId      INT           NOT NULL,
         SisBranchName    NVARCHAR(200) NULL,         -- its name in SIS when it was chosen (for the page)
         ModifiedByUserId INT           NULL,
@@ -124,12 +127,21 @@ BEGIN
 END
 GO
 
+/* An earlier copy of this script gave the map a foreign key, which made deleting a mapped branch refuse with "it is used
+   by 1 sis branch map". */
+IF OBJECT_ID('payroll.FK_SIS_BRANCH_MAP_Branch', 'F') IS NOT NULL
+BEGIN
+    ALTER TABLE payroll.SIS_BRANCH_MAP DROP CONSTRAINT FK_SIS_BRANCH_MAP_Branch;
+    PRINT 'payroll.SIS_BRANCH_MAP: its foreign key to hr.BRANCH removed';
+END
+GO
+
 IF OBJECT_ID('payroll.SIS_POSTING') IS NULL
 BEGIN
     CREATE TABLE payroll.SIS_POSTING
     (
         SisPostingId   INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_SIS_POSTING PRIMARY KEY,
-        PayrollRunId   INT            NOT NULL CONSTRAINT FK_SIS_POSTING_Run REFERENCES payroll.PAYROLL_RUN (PayrollRunId),
+        PayrollRunId   INT            NOT NULL CONSTRAINT FK_SIS_POSTING_Run REFERENCES payroll.PAYROLL_RUN (PayrollRunId) ON DELETE CASCADE,
         Attempt        INT            NOT NULL,
         [Status]       VARCHAR(10)    NOT NULL CONSTRAINT DF_SIS_POSTING_Status DEFAULT 'Pending',
         [Trigger]      VARCHAR(10)    NOT NULL,      -- Approve (right after the run was approved) | Manual (Post / Retry)
@@ -142,6 +154,7 @@ BEGIN
         UserId         INT            NULL,
         StartedAtUtc   DATETIME2      NOT NULL CONSTRAINT DF_SIS_POSTING_Started DEFAULT SYSUTCDATETIME(),
         FinishedAtUtc  DATETIME2      NULL,
+        RetryAfterUtc  DATETIME2      NULL,          -- the real import's answer was lost: no new attempt before this
         CONSTRAINT UQ_SIS_POSTING_Attempt UNIQUE (PayrollRunId, Attempt),
         CONSTRAINT CK_SIS_POSTING_Status CHECK ([Status] IN ('Pending', 'Posted', 'Failed', 'Skipped')),
         CONSTRAINT CK_SIS_POSTING_Trigger CHECK ([Trigger] IN ('Approve', 'Manual'))
@@ -157,14 +170,14 @@ IF OBJECT_ID('payroll.SIS_POSTING_ROW') IS NULL
 BEGIN
     CREATE TABLE payroll.SIS_POSTING_ROW
     (
-        SisPostingId  INT            NOT NULL CONSTRAINT FK_SIS_POSTING_ROW_Posting REFERENCES payroll.SIS_POSTING (SisPostingId),
+        SisPostingId  INT            NOT NULL CONSTRAINT FK_SIS_POSTING_ROW_Posting REFERENCES payroll.SIS_POSTING (SisPostingId) ON DELETE CASCADE,
         RowNo         INT            NOT NULL,
         SisBranchId   INT            NULL,
         SisBranchName NVARCHAR(200)  NULL,
         HrmsBranches  NVARCHAR(1000) NULL,           -- the HRMS branches it adds up
         EmployeeCount INT            NULL,
         Amount        DECIMAL(18,2)  NOT NULL,       -- USD
-        Reference     VARCHAR(100)   NULL,           -- HRMS-RUN-<run>-<SIS branch>: how the run is found in SIS again
+        Reference     VARCHAR(100)   NULL,           -- HRMS-RUN-<run>-<yyyyMM>-<SIS branch>: how the run is found in SIS again
         [Description] NVARCHAR(300)  NULL,
         Sent          BIT            NOT NULL CONSTRAINT DF_SIS_POSTING_ROW_Sent DEFAULT 1,   -- 0: not sent (0 or less)
         Note          NVARCHAR(400)  NULL,
@@ -173,6 +186,34 @@ BEGIN
         CONSTRAINT PK_SIS_POSTING_ROW PRIMARY KEY (SisPostingId, RowNo)
     );
     PRINT 'payroll.SIS_POSTING_ROW created';
+END
+GO
+
+/* What an earlier copy of this script lacked: the wait after a lost answer, and the log going with its run. */
+IF COL_LENGTH('payroll.SIS_POSTING', 'RetryAfterUtc') IS NULL
+BEGIN
+    ALTER TABLE payroll.SIS_POSTING ADD RetryAfterUtc DATETIME2 NULL;
+    PRINT 'payroll.SIS_POSTING.RetryAfterUtc added';
+END
+GO
+
+IF EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_SIS_POSTING_Run' AND parent_object_id = OBJECT_ID('payroll.SIS_POSTING')
+                                            AND delete_referential_action_desc <> 'CASCADE')
+BEGIN
+    ALTER TABLE payroll.SIS_POSTING DROP CONSTRAINT FK_SIS_POSTING_Run;
+    ALTER TABLE payroll.SIS_POSTING ADD CONSTRAINT FK_SIS_POSTING_Run FOREIGN KEY (PayrollRunId)
+        REFERENCES payroll.PAYROLL_RUN (PayrollRunId) ON DELETE CASCADE;
+    PRINT 'payroll.SIS_POSTING: deleting a payroll run deletes its posting log';
+END
+GO
+
+IF EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_SIS_POSTING_ROW_Posting' AND parent_object_id = OBJECT_ID('payroll.SIS_POSTING_ROW')
+                                            AND delete_referential_action_desc <> 'CASCADE')
+BEGIN
+    ALTER TABLE payroll.SIS_POSTING_ROW DROP CONSTRAINT FK_SIS_POSTING_ROW_Posting;
+    ALTER TABLE payroll.SIS_POSTING_ROW ADD CONSTRAINT FK_SIS_POSTING_ROW_Posting FOREIGN KEY (SisPostingId)
+        REFERENCES payroll.SIS_POSTING (SisPostingId) ON DELETE CASCADE;
+    PRINT 'payroll.SIS_POSTING_ROW: deleting an attempt deletes its rows';
 END
 GO
 
@@ -391,9 +432,11 @@ END;
 GO
 
 /* ---------------------------------------------------------------- 5. the posting log */
-/* Claims a run for one attempt: refused for a run that is not approved, that is already posted, or that another attempt
-   is sending right now. An attempt left Pending for longer than @StaleMinutes (the API stopped half-way) is closed as
-   Failed first - the next attempt looks in SIS before it sends anything. Returns the new attempt (Pending). */
+/* Claims a run for one attempt: refused for a run that is not approved, that is already posted, that another attempt
+   is sending right now, or whose last attempt lost SIS's answer to the real import less than a few minutes ago (SIS may
+   still be saving it, and a search would not see it yet). An attempt left Pending for longer than @StaleMinutes (the
+   API stopped half-way) is closed as Failed first - the next attempt looks in SIS before it sends anything. Returns the
+   new attempt (Pending). */
 CREATE OR ALTER PROCEDURE payroll.usp_SisPosting_Start
     @PayrollRunId INT,
     @Trigger      VARCHAR(10),
@@ -406,7 +449,7 @@ CREATE OR ALTER PROCEDURE payroll.usp_SisPosting_Start
     @Quiet        BIT           = 0     -- 1: no result set (a SQL caller reads the OUTPUT parameters)
 AS BEGIN /* script 127 */
     SET NOCOUNT ON; SET XACT_ABORT ON;
-    DECLARE @Status VARCHAR(12), @Numbers NVARCHAR(1000), @Id INT;
+    DECLARE @Status VARCHAR(12), @Numbers NVARCHAR(1000), @Id INT, @Wait INT;
     SELECT @SisPostingId = NULL, @Attempt = NULL;
 
     IF @Trigger NOT IN ('Approve', 'Manual')
@@ -442,6 +485,17 @@ AS BEGIN /* script 127 */
         RETURN;
     END
 
+    SELECT @Wait = MAX(CEILING(DATEDIFF(SECOND, SYSUTCDATETIME(), RetryAfterUtc) / 60.0))
+    FROM payroll.SIS_POSTING
+    WHERE PayrollRunId = @PayrollRunId AND RetryAfterUtc > SYSUTCDATETIME();
+    IF @Wait IS NOT NULL
+    BEGIN
+        IF @Outer = 0 ROLLBACK; ELSE ROLLBACK TRAN SisPostingStart;
+        IF @Wait < 1 SET @Wait = 1;
+        RAISERROR('SIS may still be saving the last attempt. Retry in %d min: it looks in SIS first, so nothing is posted twice.', 16, 1, @Wait);
+        RETURN;
+    END
+
     UPDATE payroll.SIS_POSTING
     SET [Status] = 'Failed', FinishedAtUtc = SYSUTCDATETIME(),
         [Message] = N'This attempt stopped before SIS answered. The next attempt looks in SIS first, so nothing is posted twice.'
@@ -461,7 +515,7 @@ GO
 
 /* Closes a Pending attempt as Posted, Failed or Skipped, with the rows it sent (or would have sent):
    @RowsJson = [{ "rowNo": 1, "sisBranchId": 3, "sisBranchName": "Hamra", "hrmsBranches": "Hamra", "employeeCount": 12,
-                  "amount": 1234.50, "reference": "HRMS-RUN-7-3", "description": "...", "sent": true, "note": null,
+                  "amount": 1234.50, "reference": "HRMS-RUN-7-202611-3", "description": "...", "sent": true, "note": null,
                   "expenseNumber": "EXP-2026-00012", "sisExpenseId": 41 }, ...] */
 CREATE OR ALTER PROCEDURE payroll.usp_SisPosting_Finish
     @SisPostingId   INT,
@@ -470,7 +524,8 @@ CREATE OR ALTER PROCEDURE payroll.usp_SisPosting_Finish
     @ExpenseDate    DATE           = NULL,
     @TotalUsd       DECIMAL(18,2)  = NULL,
     @ExpenseNumbers NVARCHAR(1000) = NULL,
-    @RowsJson       NVARCHAR(MAX)  = NULL
+    @RowsJson       NVARCHAR(MAX)  = NULL,
+    @RetryAfterSeconds INT         = NULL      -- the real import's answer was lost: no new attempt for this long
 AS BEGIN /* script 127 */
     SET NOCOUNT ON; SET XACT_ABORT ON;
     IF @Status NOT IN ('Posted', 'Failed', 'Skipped')
@@ -489,7 +544,9 @@ AS BEGIN /* script 127 */
 
     UPDATE payroll.SIS_POSTING
     SET [Status] = @Status, [Message] = LEFT(@Message, 2000), ExpenseDate = @ExpenseDate, TotalUsd = @TotalUsd,
-        ExpenseNumbers = LEFT(NULLIF(LTRIM(RTRIM(@ExpenseNumbers)), N''), 1000), FinishedAtUtc = SYSUTCDATETIME()
+        ExpenseNumbers = LEFT(NULLIF(LTRIM(RTRIM(@ExpenseNumbers)), N''), 1000), FinishedAtUtc = SYSUTCDATETIME(),
+        RetryAfterUtc = CASE WHEN @Status = 'Failed' AND @RetryAfterSeconds > 0
+                             THEN DATEADD(SECOND, @RetryAfterSeconds, SYSUTCDATETIME()) END
     WHERE SisPostingId = @SisPostingId;
 
     IF @RowsJson IS NOT NULL
@@ -518,7 +575,7 @@ AS BEGIN /* script 127 */
     SET NOCOUNT ON;
     IF ISNULL(@Part, 'attempts') = 'attempts'
     SELECT p.SisPostingId, p.PayrollRunId, p.Attempt, p.[Status], p.[Trigger], p.BaseUrl, p.CompanyRef, p.ExpenseDate, p.TotalUsd,
-           p.ExpenseNumbers, p.[Message], p.UserId, u.Username AS UserName, p.StartedAtUtc, p.FinishedAtUtc
+           p.ExpenseNumbers, p.[Message], p.UserId, u.Username AS UserName, p.StartedAtUtc, p.FinishedAtUtc, p.RetryAfterUtc
     FROM payroll.SIS_POSTING p
     LEFT JOIN security.[USER] u ON u.UserId = p.UserId
     WHERE p.PayrollRunId = @PayrollRunId

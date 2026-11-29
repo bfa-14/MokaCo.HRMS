@@ -22,7 +22,9 @@ public interface ISisLinkRepository
 
     Task<SisPostingStarted> StartAsync(int payrollRunId, string trigger, int? userId, string? baseUrl, string? companyRef);
     /// <param name="rowsJson">The rows of the attempt, as payroll.usp_SisPosting_Finish reads them; null = leave them.</param>
-    Task FinishAsync(int sisPostingId, string status, string? message, DateTime? expenseDate, decimal? totalUsd, string? expenseNumbers, string? rowsJson);
+    /// <param name="retryAfterSeconds">A Failed attempt whose answer from SIS was lost: no new attempt for this long (SIS may still be saving it).</param>
+    Task FinishAsync(int sisPostingId, string status, string? message, DateTime? expenseDate, decimal? totalUsd, string? expenseNumbers, string? rowsJson,
+        int? retryAfterSeconds = null);
     Task<IReadOnlyList<SisPostingAttempt>> GetForRunAsync(int payrollRunId);
 }
 
@@ -110,7 +112,8 @@ public class SisLinkRepository : ISisLinkRepository
             }, commandType: CommandType.StoredProcedure);
         });
 
-    public Task FinishAsync(int sisPostingId, string status, string? message, DateTime? expenseDate, decimal? totalUsd, string? expenseNumbers, string? rowsJson)
+    public Task FinishAsync(int sisPostingId, string status, string? message, DateTime? expenseDate, decimal? totalUsd, string? expenseNumbers, string? rowsJson,
+        int? retryAfterSeconds = null)
         => MissingScriptException.GuardAsync(Script, "payroll.usp_SisPosting_Finish", async () =>
         {
             using var db = _factory.Create();
@@ -123,6 +126,7 @@ public class SisLinkRepository : ISisLinkRepository
                 TotalUsd = totalUsd,
                 ExpenseNumbers = Cut(expenseNumbers, 1000),
                 RowsJson = rowsJson,
+                RetryAfterSeconds = retryAfterSeconds,
             }, commandType: CommandType.StoredProcedure);
         });
 
