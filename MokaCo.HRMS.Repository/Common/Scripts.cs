@@ -99,6 +99,13 @@ public static class Scripts
     public const string PayBasisLineEdits128Marker = "payroll.usp_LineEdit_GetForPayslip";
 
     /// <summary>
+    /// Script 128 polished: the readiness counts of each person a run pays (the run's people before the first Generate, the
+    /// pay basis dialog's warning, the readiness refusal naming who holds a run back), a run that reads out of date not sent
+    /// to review, and Approve's sentence for a run regenerated after the Owner's list was read.
+    /// </summary>
+    public const string PayBasisPolish129 = "docs/129_pay_basis_polish.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -169,5 +176,9 @@ public static class Scripts
         // re-running 103, 108 or 117 shows 128 as missing again. 124 and 127 refuse to run again over 128 (124's guard does
         // not know Approve's @ExpectedGeneratedAt; 127 does not own 128's cost reader) and apply nothing.
         new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
+        // The last procedure the script creates. check-scripts.sql also reads 'script 129' in AssertReady and Approve, so
+        // re-running 103, 108 or 124 (or 128 on a database it would apply to) shows 129 as missing again. Without it the API
+        // sends a run to review through production's procedure, as before.
+        new(PayBasisPolish129, "payroll.usp_PayBasis_GetPeople"),
     ];
 }

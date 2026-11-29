@@ -261,10 +261,33 @@ public class PayrollRepository : IPayrollRepository
     public async Task<PayrollRunStatusResult?> SendToReviewAsync(int payrollRunId, int actedByUserId)
     {
         using var db = _factory.Create();
-        return await db.QuerySingleOrDefaultAsync<PayrollRunStatusResult>(
-            "payroll.usp_PayrollRun_SendToReview",
-            new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId },
-            commandType: CommandType.StoredProcedure);
+        db.Open();
+        return await SendToReviewAsync(db, null, payrollRunId, actedByUserId);
+    }
+
+    /// <summary>Script 129: production's send to review behind the checks Approve makes (a run out of date is refused).</summary>
+    public const string SendToReviewCheckedProcedure = "payroll.usp_PayrollRun_SendToReviewChecked";
+
+    /// <summary>
+    /// Sends a draft to review on an open connection (public so a test can run it inside its own transaction). SCRIPT 129:
+    /// through payroll.usp_PayrollRun_SendToReviewChecked, which refuses a run that reads out of date (a change saved after
+    /// the last generation, what the payslips were computed from) before calling production's procedure; a database
+    /// without the script gets production's procedure itself, as before. Comparing every payslip's inputs takes the
+    /// time Approve's comparison takes, so it gets Approve's timeout.
+    /// </summary>
+    public static async Task<PayrollRunStatusResult?> SendToReviewAsync(IDbConnection db, IDbTransaction? tx, int payrollRunId, int actedByUserId)
+    {
+        var args = new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId };
+        try
+        {
+            return await ReadFirstAndDrainAsync<PayrollRunStatusResult>(db, SendToReviewCheckedProcedure, args, tx, commandTimeout: 300);
+        }
+        catch (SqlException ex) when (ex.Number == MissingScriptException.ProcedureNotFound
+                                      && ex.Message.Contains("usp_PayrollRun_SendToReviewChecked", StringComparison.OrdinalIgnoreCase))
+        {
+            return await db.QuerySingleOrDefaultAsync<PayrollRunStatusResult>(
+                "payroll.usp_PayrollRun_SendToReview", args, tx, commandType: CommandType.StoredProcedure);
+        }
     }
 
     public async Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false,
@@ -745,6 +768,23 @@ ORDER BY Category, Name;";
         catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
         {
             return new PayrollRunChanges { Available = false };
+        }
+    }
+
+    /// <summary>Script 129: the run's people (none for a supplemental); Available = false without the script.</summary>
+    public async Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId)
+    {
+        using var db = _factory.Create();
+        try
+        {
+            var people = await db.QueryAsync<PayrollRunPerson>(
+                "payroll.usp_PayBasis_GetPeople", new { PayrollRunId = payrollRunId },
+                commandType: CommandType.StoredProcedure, commandTimeout: 120);
+            return new PayrollRunPeople { People = people.ToList() };
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+            return new PayrollRunPeople { Available = false };
         }
     }
 

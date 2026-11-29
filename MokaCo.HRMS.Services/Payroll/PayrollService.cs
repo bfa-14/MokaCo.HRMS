@@ -292,6 +292,8 @@ public class PayrollService : IPayrollService
 
     public Task<PayrollRunChanges> GetRunChangesAsync(int payrollRunId, int? viewerUserId) => _repo.GetRunChangesAsync(payrollRunId, viewerUserId);
 
+    public Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId) => _repo.GetRunPeopleAsync(payrollRunId);
+
     public Task<PayslipChanges> GetPayslipChangesAsync(int payslipId, int? viewerUserId) => _repo.GetPayslipChangesAsync(payslipId, viewerUserId);
 
     public Task<PayslipFound?> FindPayslipAsync(int payrollRunId, int employeeId) => _repo.FindPayslipAsync(payrollRunId, employeeId);

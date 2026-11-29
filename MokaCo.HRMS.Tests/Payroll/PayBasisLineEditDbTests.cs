@@ -93,6 +93,37 @@ public class PayBasisLineEditDbTests
         Assert.Equal("Approved", result!.Status);
     }
 
+    /// <summary>
+    /// Script 129: a draft that reads out of date is not sent to review (the Owner used to learn it at Approve); once
+    /// regenerated it goes, through production's procedure. Through the repository's own call, inside the test's transaction.
+    /// </summary>
+    [DbFact]
+    public async Task A_run_out_of_date_is_not_sent_to_review_and_goes_once_regenerated()
+    {
+        await using var f = await Fixture.OpenAsync();
+        if (f is null) return;
+        if (await f.Db.ExecuteScalarAsync<int?>("SELECT OBJECT_ID('payroll.usp_PayBasis_GetPeople')", transaction: f.Tx) is null) return;
+        var asOf = new DateTime(2099, 8, 2);
+        var run = await f.Db.QuerySingleAsync<int>("payroll.usp_PayrollRun_Create",
+            new { PeriodYearMonth = "2099-07", CreatedByUserId = f.Hr, Notes = "ZZ script 129", RunType = "Primary", AsOfDate = asOf },
+            f.Tx, commandType: CommandType.StoredProcedure);
+        await f.Db.ExecuteAsync("payroll.usp_PayrollRun_Generate", new { PayrollRunId = run, ActedByUserId = f.Hr, AsOfDate = asOf },
+            f.Tx, commandType: CommandType.StoredProcedure, commandTimeout: 300);
+        await f.Db.ExecuteAsync("payroll.usp_PayBasis_SetEmployee",
+            new { PayrollRunId = run, EmployeeId = f.Employee, Basis = "Full", Reason = "ZZ trains abroad", ActedByUserId = f.Hr },
+            f.Tx, commandType: CommandType.StoredProcedure);
+
+        var refused = await Assert.ThrowsAsync<SqlException>(() => PayrollRepository.SendToReviewAsync(f.Db, f.Tx, run, f.Hr));
+        Assert.Equal("A change was saved after the run was last generated. Regenerate the run, check it, then send it to review.",
+            refused.Errors[0].Message);
+        Assert.Equal("Draft", await f.Db.ExecuteScalarAsync<string>("SELECT [Status] FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @run", new { run }, f.Tx));
+
+        await f.Db.ExecuteAsync("payroll.usp_PayrollRun_Generate", new { PayrollRunId = run, ActedByUserId = f.Hr, AsOfDate = asOf },
+            f.Tx, commandType: CommandType.StoredProcedure, commandTimeout: 300);
+        var sent = await PayrollRepository.SendToReviewAsync(f.Db, f.Tx, run, f.Hr);
+        Assert.Equal("Review", sent!.Status);
+    }
+
     [DbFact]
     public async Task One_tick_off_the_generation_shown_is_refused()
     {

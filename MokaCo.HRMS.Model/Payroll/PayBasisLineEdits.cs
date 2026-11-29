@@ -311,3 +311,38 @@ public class StatutoryExtraBase
     public decimal ManualBasePrimary { get; set; }
     public decimal ExitBasePrimary { get; set; }
 }
+
+/// <summary>
+/// Script 129 (payroll.usp_PayBasis_GetPeople): one person a primary run pays, their pay basis in it, and the readiness
+/// counts of their own month - what would refuse Generate if they were paid by attendance. The run page lists them before
+/// the first Generate, and the pay basis dialog warns from it before somebody whose month is not ready is set to attendance.
+/// </summary>
+public class PayrollRunPerson
+{
+    public int EmployeeId { get; set; }
+    public string EmployeeName { get; set; } = string.Empty;
+    public string? BranchName { get; set; }
+    /// <summary>Their pay basis in the run: their own, else the run's.</summary>
+    public string Basis { get; set; } = PayBases.Attendance;
+    public bool IsOwn { get; set; }
+    public string? OwnReason { get; set; }
+    /// <summary>Their payslip once the run is generated.</summary>
+    public int? PayslipId { get; set; }
+    public DateTime? CountedUpTo { get; set; }
+    public int UnprocessedPunches { get; set; }
+    public int OpenAnomalies { get; set; }
+    public int PendingCorrections { get; set; }
+    public int RosteredDaysWithNoRecord { get; set; }
+    public int UndecidedExitVariances { get; set; }
+    public int UndecidedAnomalies { get; set; }
+    public int UndecidedUnrosteredDays { get; set; }
+    public bool UnrosteredDaysBlock { get; set; }
+    public bool IsReady { get; set; }
+}
+
+/// <summary>The people of a run (script 129); Available = false on a database without the script.</summary>
+public class PayrollRunPeople
+{
+    public bool Available { get; set; } = true;
+    public List<PayrollRunPerson> People { get; set; } = [];
+}
