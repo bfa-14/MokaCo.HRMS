@@ -75,7 +75,21 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'fn_ShiftHoursOn', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_DayReport_Create')), N'')) > 0
                                                        AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID('attendance.usp_Shift_RederiveDays') AND name = N'@Failed'), 1, 0),
        N'usp_Shift_GetChanges, the change log trigger, usp_Correction_Create and usp_DayReport_Create call fn_ShiftHoursOn, usp_Shift_RederiveDays has @Failed'),
- (123, N'123_roster_leaders.sql',                  IIF(OBJECT_ID('attendance.usp_AutoRoster_GetLeaderCandidates') IS NOT NULL, 1, 0), N'attendance.usp_AutoRoster_GetLeaderCandidates');
+ (123, N'123_roster_leaders.sql',                  IIF(OBJECT_ID('attendance.usp_AutoRoster_GetLeaderCandidates') IS NOT NULL, 1, 0), N'attendance.usp_AutoRoster_GetLeaderCandidates'),
+ (124, N'124_owner_exemption.sql',                 IIF(OBJECT_ID('hr.usp_Employee_SetExempt') IS NOT NULL AND COL_LENGTH('hr.EMPLOYEE', 'IsExempt') IS NOT NULL
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Attendance_ComputeDay')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Roster_AssertEditable')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_PayrollReadiness')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.fn_RunEmployees')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Attendance_ManualUpsert')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_UnrosteredDays')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_ShiftAssignment_Upsert')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve')), N'')) > 0
+                                                       AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Create')), N'')) > 0
+                                                       AND OBJECT_ID('attendance.trg_ShiftAssignment_NoExempt') IS NOT NULL
+                                                       AND OBJECT_ID('payroll.usp_PayrollRun_DropExemptPayslips') IS NOT NULL
+                                                       AND COL_LENGTH('hr.EMPLOYEE_EXEMPT_LOG', 'RequestsClosed') IS NOT NULL, 1, 0),
+       N'hr.usp_Employee_SetExempt, IsExempt, the roster trigger, usp_PayrollRun_DropExemptPayslips, and 10 redefined procedures read IsExempt');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

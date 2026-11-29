@@ -14,4 +14,6 @@ public class EmployeeListItem
     public string Branch { get; set; } = string.Empty;
     public string Department { get; set; } = string.Empty;
     public string Position { get; set; } = string.Empty;
+    /// <summary>Script 124: "No salary, attendance or roster". The list shows a badge; the roster grid leaves the person out.</summary>
+    public bool IsExempt { get; set; }
 }

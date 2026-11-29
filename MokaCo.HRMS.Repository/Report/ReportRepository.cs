@@ -3,6 +3,7 @@ using Dapper;
 using MokaCo.HRMS.Model.Report;
 using MokaCo.HRMS.Repository.Attendance;
 using MokaCo.HRMS.Repository.Common;
+using MokaCo.HRMS.Repository.HR;
 
 namespace MokaCo.HRMS.Repository.Report;
 
@@ -40,24 +41,32 @@ public class ReportRepository : IReportRepository
                 Rows = (await multi.ReadAsync<MonthlyAttendanceRow>()).ToList(),
             };
         }
+        // Script 124: somebody set to "No salary, attendance or roster" is not on the sheet (the procedure is a stale copy).
+        report.Rows = ExemptEmployees.Without(report.Rows, await ExemptEmployees.ReadAsync(db), r => r.EmployeeId);
         UnpaidAbsence.Apply(report.Rows, await UnpaidAbsence.ReadAsync(db, periodYearMonth),
             r => r.EmployeeId, (r, days) => r.UnpaidAbsenceDays = days);
         return report;
     }
 
+    /// <summary>The day sheet. Somebody set to "No salary, attendance or roster" is left out (script 124; the procedure is a stale copy).</summary>
     public async Task<ReportResult<DailyAttendanceHeader, DailyAttendanceRow>> GetDailyAttendanceAsync(DateTime workDate, int? branchId)
     {
         using var db = _factory.Create();
-        using var multi = await db.QueryMultipleAsync(
+        ReportResult<DailyAttendanceHeader, DailyAttendanceRow> report;
+        // Both result sets are read, and the reader closed, before the connection is asked anything else.
+        using (var multi = await db.QueryMultipleAsync(
             "report.usp_Report_DailyAttendance",
             new { WorkDate = workDate, BranchId = branchId },
-            commandType: CommandType.StoredProcedure);
-
-        return new ReportResult<DailyAttendanceHeader, DailyAttendanceRow>
+            commandType: CommandType.StoredProcedure))
         {
-            Header = await multi.ReadSingleAsync<DailyAttendanceHeader>(),
-            Rows = (await multi.ReadAsync<DailyAttendanceRow>()).ToList(),
-        };
+            report = new ReportResult<DailyAttendanceHeader, DailyAttendanceRow>
+            {
+                Header = await multi.ReadSingleAsync<DailyAttendanceHeader>(),
+                Rows = (await multi.ReadAsync<DailyAttendanceRow>()).ToList(),
+            };
+        }
+        report.Rows = ExemptEmployees.Without(report.Rows, await ExemptEmployees.ReadAsync(db), r => r.EmployeeId);
+        return report;
     }
 
     public async Task<ReportResult<LeaveBalanceHeader, LeaveBalanceRow>> GetLeaveBalanceAsync(string asOfYearMonth, int? employeeId, int? branchId)
@@ -79,12 +88,20 @@ public class ReportRepository : IReportRepository
         => MissingScriptException.GuardAsync(Scripts.WorkedTime113, "report.usp_Report_WorkedTime_Days", async () =>
         {
             using var db = _factory.Create();
-            using var multi = await db.QueryMultipleAsync(
+            WorkedTimeStandard standard;
+            List<WorkedTimeEmployeeDay> rows;
+            // Both result sets are read, and the reader closed, before the connection is asked anything else.
+            using (var multi = await db.QueryMultipleAsync(
                 "report.usp_Report_WorkedTime_Days",
                 new { From = from.Date, To = to.Date, BranchId = branchId, EmployeeId = employeeId },
-                commandType: CommandType.StoredProcedure);
-            var standard = await multi.ReadSingleAsync<WorkedTimeStandard>();
-            IEnumerable<WorkedTimeEmployeeDay> days = (await multi.ReadAsync<WorkedTimeEmployeeDay>()).ToList();
+                commandType: CommandType.StoredProcedure))
+            {
+                standard = await multi.ReadSingleAsync<WorkedTimeStandard>();
+                rows = (await multi.ReadAsync<WorkedTimeEmployeeDay>()).ToList();
+            }
+            // Script 124: the calendar leaves out somebody set to "No salary, attendance or roster" (the procedure is script
+            // 113's marker, so script 124 does not redefine it: trap 19); the report is built on this calendar.
+            IEnumerable<WorkedTimeEmployeeDay> days = ExemptEmployees.Without(rows, await ExemptEmployees.ReadAsync(db), r => r.EmployeeId);
             return (standard, days);
         });
 

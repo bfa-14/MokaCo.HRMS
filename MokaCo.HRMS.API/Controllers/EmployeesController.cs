@@ -162,6 +162,31 @@ public class EmployeesController : ControllerBase
         }
     }
 
+    /// <summary>
+    /// "No salary, attendance or roster" (script 124) — meant for the owner, who keeps his employee record (approvals,
+    /// the branch manager post, the org chart) but has no payslip, no attendance and no roster. Its own permission,
+    /// EMP_EXEMPT_SET (granted to Owner and Admin), never the edit form's EMP_EDIT: turning it ON removes what is not
+    /// paid yet in the same transaction (roster rows, attendance days, a draft payslip; the punches stay). The answer
+    /// says what was removed; Changed = false when the employee already had that value. Every change is logged.
+    /// </summary>
+    [HttpPut("{id:int}/exempt")]
+    [HasPermission("EMP_EXEMPT_SET")]
+    [InCallerScope(ScopeTarget.Employee)]
+    public async Task<IActionResult> SetExempt(int id, [FromBody] EmployeeExemptRequest request)
+    {
+        var result = await _employees.SetExemptAsync(id, request, CurrentUserId);
+        // The person leaves (or joins) the roster, attendance and the open payroll runs at once.
+        if (result.Changed)
+            await _live.NotifyAsync("hr", "attendance", "payroll", "dashboard");
+        return Ok(result);
+    }
+
+    /// <summary>Script 124: every change of "No salary, attendance or roster" for this employee (who, when, on or off), newest first.</summary>
+    [HttpGet("{id:int}/exempt-history")]
+    [HasPermission("EMP_VIEW")]
+    [InCallerScope(ScopeTarget.Employee)]
+    public async Task<IActionResult> GetExemptHistory(int id) => Ok(await _employees.GetExemptHistoryAsync(id));
+
     /// <summary>This employee's chain of command, bottom-up — shown under the "Reports to" field.</summary>
     [HttpGet("{id:int}/reporting-line")]
     [HasPermission("EMP_VIEW")]

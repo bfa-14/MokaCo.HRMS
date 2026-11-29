@@ -98,4 +98,21 @@ public class EmployeeService : IEmployeeService
     /// <summary>A caller who may not ask for this employee gets the procedure's sentence as a 400, nothing listed.</summary>
     public async Task<SwapCounterparts> GetSwapCounterpartsAsync(int employeeId, int callerUserId)
         => SwapCounterparts.From(await WorkflowSqlErrors.MapAsync(() => _repo.GetSwapCounterpartsAsync(employeeId, callerUserId)));
+
+    /// <summary>The longest note the change log keeps (hr.EMPLOYEE_EXEMPT_LOG.Note).</summary>
+    public const int ExemptNoteMaxLength = 400;
+
+    /// <summary>
+    /// A blank note is no note; one longer than the log keeps is refused here (SQL would cut it). Everything else - who
+    /// may, an unknown employee - is the procedure's, and its sentence travels as a 400.
+    /// </summary>
+    public Task<EmployeeExemptResult> SetExemptAsync(int employeeId, EmployeeExemptRequest request, int callerUserId)
+    {
+        var note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
+        if (note is { Length: > ExemptNoteMaxLength })
+            throw new WorkflowException(400, $"Keep the note to {ExemptNoteMaxLength} characters.");
+        return WorkflowSqlErrors.MapAsync(() => _repo.SetExemptAsync(employeeId, request.IsExempt, note, callerUserId));
+    }
+
+    public Task<IEnumerable<EmployeeExemptChange>> GetExemptHistoryAsync(int employeeId) => _repo.GetExemptHistoryAsync(employeeId);
 }
