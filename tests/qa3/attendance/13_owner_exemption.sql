@@ -1,19 +1,29 @@
 /* Script 124 (docs/124_owner_exemption.sql) - "NO SALARY, ATTENDANCE OR ROSTER" (hr.EMPLOYEE.IsExempt).
-   1  Turning it on removes what is not paid, in one transaction: roster rows, attendance days with their anomalies (a
-      day with a correction request stays, with its roster row), the payslip of a Draft run (the run reads out of date
-      until it is regenerated); raw punches stay, marked processed; the roster month stays "not changed since
-      approval". Readiness then ignores everything of the person: punches, the quarantined punches of their PIN,
-      anomalies, corrections, exit variances, rostered days with no record, days not on the roster. A regenerate makes
-      no payslip; a new punch makes no attendance day; a stale non-manual day is removed by the day rule; the
-      generators skip the person; the one-cell roster writer and the manual writer refuse by name.
-   2  The change log: who and when, on and off, a no-op logs nothing; the readers (employee list, gaps, Daily
-      attendance, worked without roster, the leave year) leave the person out. (The leader candidates and the worked
-      time calendar are other scripts' markers: the API leaves the person out of them, tested in EmployeeExemptTests.)
-   3  The refusals: without the permission EMP_EXEMPT_SET; a change or a delete of the log.
+   1  Turning it on removes what is not paid, in one transaction: roster rows, EVERY attendance day with its anomalies
+      (a day with a correction request goes too - pending or long closed - with its corrections; an open "wrong day"
+      report is closed), the payslip of a Draft run (the run reads out of date until it is regenerated); raw punches
+      stay, marked processed; the roster month stays "not changed since approval". Readiness then ignores everything
+      of the person: punches, the quarantined punches of their PIN, anomalies, corrections, exit variances, rostered
+      days with no record, days not on the roster. A regenerate makes no payslip; a new punch makes no attendance day;
+      a stale non-manual day is removed by the day rule; the generators skip the person; the one-cell roster writer
+      and the manual writer refuse by name.
+   2  The roster table: a stray row of the person (written before the setting) can still be removed through the
+      Roster page's delete; a writer that skips the guard is refused by name by the table's trigger, an INSERT or an
+      UPDATE that moves a row to the person or changes theirs; a touch that changes nothing passes; a manager of another
+      branch is told only that they may not plan it (not the person's setting).
+   3  The supplemental run: production's generator still makes the person a payslip from an adjustment, and
+      payroll.usp_PayrollRun_DropExemptPayslips (the API runs it right after) takes it out; a run that still holds one
+      is never approved; a supplemental is not made for the person's adjustments alone.
+   4  The change log: who and when, on and off, a no-op logs nothing; the readers (employee list, gaps, Daily
+      attendance, worked without roster, the leave year) leave the person out. (The leader candidates, the worked time
+      calendar, the leave overlay and the raw punch list are read through the API, which leaves the person out of
+      them: tested in EmployeeExemptTests.)
+   5  The refusals: without the permission EMP_EXEMPT_SET; a change or a delete of the log.
    Each phase runs in its own transaction, rolled back. Seeded rows start with 'QA3 ' (users 'qa3.ex.*'); payroll
-   uses the period 2099-08. Runs on a dev database with every numbered script up to 124.
+   uses the periods 2099-08 and 2098-07. Runs on a dev database with every numbered script up to 124.
    sqlcmd -I -b -i tests/qa3/attendance/13_owner_exemption.sql   ->  prints 'ok 13_owner_exemption_clean',
-   'ok 13_owner_exemption_log', 'ok 13_owner_exemption_refusals' */
+   'ok 13_owner_exemption_roster_writers', 'ok 13_owner_exemption_supplemental', 'ok 13_owner_exemption_log',
+   'ok 13_owner_exemption_refusals' */
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
 SET QUOTED_IDENTIFIER ON;
@@ -21,10 +31,10 @@ SET QUOTED_IDENTIFIER ON;
 /* ======================================== 1. turning it on cleans what is not paid ======================================== */
 BEGIN TRAN;
 DECLARE @fails INT = 0, @err NVARCHAR(2000), @m NVARCHAR(2000), @n INT, @n2 INT, @Hr INT, @B INT, @S INT, @Dev INT, @Basic INT,
-        @O INT, @W INT, @Run INT, @d DATE, @UAllowed INT, @RAllowed INT, @lc0 DATETIME2, @raw0 INT, @SaKept INT, @AttKept BIGINT;
+        @O INT, @W INT, @Run INT, @d DATE, @UAllowed INT, @RAllowed INT, @lc0 DATETIME2, @raw0 INT, @Att2 BIGINT, @Att4 BIGINT, @Rep INT;
 DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
 DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
-DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, AttendanceDaysKept INT,
+DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, RequestsClosed INT,
                   PayslipsRemoved INT, RunsOutOfDate INT, PunchesSetAside INT);
 DECLARE @bulk TABLE (EmployeesProcessed INT, RowsInserted INT);
 DECLARE @copy TABLE (RowsInserted INT);
@@ -98,13 +108,18 @@ INSERT INTO @b0 SELECT UnprocessedPunches, UnresolvedPinPunches, OpenAnomalies, 
 
 /* then everything that holds payroll back, all of it the owner's: an undecided anomaly (3rd), an exit variance (4th), a
    correction waiting (2nd), a rostered day with no record (9th), a punched day not on the roster (6th), a punch of his
-   PIN that reached no employee, and a punch not processed yet (8th) */
+   PIN that reached no employee, and a punch not processed yet (8th). And what does not hold payroll back but is still
+   his: a correction rejected long ago (4th) and a "wrong day" report still open (5th). */
 UPDATE attendance.ATTENDANCE_RECORD SET HasAnomaly = 1, LateMinutes = 25 WHERE EmployeeId = @O AND WorkDate = '2099-08-03';
 INSERT INTO attendance.ATTENDANCE_ANOMALY (AttendanceId, EmployeeId, WorkDate, [Type], [Minutes])
 SELECT AttendanceId, @O, WorkDate, 'LateArrival', 25 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O AND WorkDate = '2099-08-03';
 UPDATE attendance.ATTENDANCE_RECORD SET ExitVarianceMinutes = 20, ExitVarianceDisposition = NULL WHERE EmployeeId = @O AND WorkDate = '2099-08-04';
-SELECT @AttKept = AttendanceId, @SaKept = ShiftAssignmentId FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O AND WorkDate = '2099-08-02';
-INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus) VALUES (@AttKept, @Hr, N'QA3 exempt correction', 'Pending');
+SET @Att2 = (SELECT AttendanceId FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O AND WorkDate = '2099-08-02');
+SET @Att4 = (SELECT AttendanceId FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O AND WorkDate = '2099-08-04');
+INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus) VALUES (@Att2, @Hr, N'QA3 exempt correction', 'Pending');
+INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus) VALUES (@Att4, @Hr, N'QA3 exempt old correction', 'Rejected');
+INSERT INTO attendance.DAY_REPORT (EmployeeId, WorkDate, [Message], ReportedByUserId) VALUES (@O, '2099-08-05', N'QA3 exempt wrong day', @Hr);
+SET @Rep = SCOPE_IDENTITY();
 INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@O, @S, '2099-08-09', 0);
 INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
 VALUES (@Dev, 'QA3EX1', @O,   '2099-08-06T08:01:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 1),
@@ -129,18 +144,22 @@ IF @m <> '1,1,1,1,1,1,1,2'
 
 /* ---- turn it on ---- */
 INSERT INTO @x EXEC hr.usp_Employee_SetExempt @EmployeeId = @O, @IsExempt = 1, @CallerUserId = @UAllowed, @Note = N'QA3 the owner';
-SET @m = (SELECT CONCAT(IsExempt, Changed, '|', RosterDaysRemoved, '|', AttendanceDaysRemoved, '|', AttendanceDaysKept, '|', PayslipsRemoved, '|',
+SET @m = (SELECT CONCAT(IsExempt, Changed, '|', RosterDaysRemoved, '|', AttendanceDaysRemoved, '|', RequestsClosed, '|', PayslipsRemoved, '|',
                         RunsOutOfDate, '|', PunchesSetAside) FROM @x);
-IF ISNULL(@m, '') <> '11|5|4|1|1|1|1'
-    BEGIN SET @fails += 1; SET @m = CONCAT('13: turning it on should remove 5 roster days, 4 attendance days, keep 1, remove 1 payslip, put 1 run out of date and set 1 punch aside; got ', ISNULL(@m, 'nothing')); RAISERROR(@m, 16, 1); END
+IF ISNULL(@m, '') <> '11|6|5|3|1|1|1'
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: turning it on should remove 6 roster days and 5 attendance days, close 3 requests (2 corrections, 1 report), remove 1 payslip, put 1 run out of date and set 1 punch aside; got ', ISNULL(@m, 'nothing')); RAISERROR(@m, 16, 1); END
 IF (SELECT IsExempt FROM hr.EMPLOYEE WHERE EmployeeId = @O) <> 1
     BEGIN SET @fails += 1; RAISERROR('13: the setting is not stored on the employee.', 16, 1); END
-IF (SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @O) <> 1
-   OR NOT EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE ShiftAssignmentId = @SaKept)
-    BEGIN SET @fails += 1; RAISERROR('13: only the roster row of the kept day (it has a correction) should remain.', 16, 1); END
-IF (SELECT COUNT(*) FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O) <> 1
-   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE AttendanceId = @AttKept)
-    BEGIN SET @fails += 1; RAISERROR('13: only the attendance day with a correction request should remain.', 16, 1); END
+/* nothing of his is left: a day with a correction (pending or closed) went with the rest */
+IF EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @O)
+    BEGIN SET @fails += 1; RAISERROR('13: a roster row of the owner is still there (a day with a correction request must not keep it).', 16, 1); END
+IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O)
+    BEGIN SET @fails += 1; RAISERROR('13: an attendance day of the owner is still there (a day with a correction request must go too).', 16, 1); END
+IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_CORRECTION WHERE AttendanceId IN (@Att2, @Att4))
+    BEGIN SET @fails += 1; RAISERROR('13: a correction request of a removed day is still there.', 16, 1); END
+IF NOT EXISTS (SELECT 1 FROM attendance.DAY_REPORT WHERE ReportId = @Rep AND [Status] = 'Rejected' AND DecidedAtUtc IS NOT NULL
+                 AND DecisionNote = N'Closed: the employee is set to "No salary, attendance or roster".')
+    BEGIN SET @fails += 1; RAISERROR('13: the owner''s open "wrong day" report should be closed, with a note.', 16, 1); END
 IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @O)
     BEGIN SET @fails += 1; RAISERROR('13: an anomaly of the owner is still there.', 16, 1); END
 IF (SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @W) <> 5 OR (SELECT COUNT(*) FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @W) <> 5
@@ -158,7 +177,7 @@ IF NOT EXISTS (SELECT 1 FROM payroll.fn_RunStaleness(@Run))
 IF EXISTS (SELECT 1 FROM payroll.fn_RunEmployees(@Run) WHERE EmployeeId = @O)
     BEGIN SET @fails += 1; RAISERROR('13: the owner still belongs in the run.', 16, 1); END
 IF NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE_EXEMPT_LOG WHERE EmployeeId = @O AND IsExempt = 1 AND ChangedByUserId = @UAllowed AND Note = N'QA3 the owner'
-                 AND RosterDaysRemoved = 5 AND AttendanceDaysRemoved = 4 AND AttendanceDaysKept = 1 AND PayslipsRemoved = 1)
+                 AND RosterDaysRemoved = 6 AND AttendanceDaysRemoved = 5 AND RequestsClosed = 3 AND PayslipsRemoved = 1)
     BEGIN SET @fails += 1; RAISERROR('13: the change is not in the log with who, the note and what was removed.', 16, 1); END
 IF EXISTS (SELECT 1 FROM attendance.fn_UnrosteredDays('2099-08-01', '2099-08-31') WHERE EmployeeId = @O)
     BEGIN SET @fails += 1; RAISERROR('13: a punched day of the owner is still a day to decide.', 16, 1); END
@@ -222,17 +241,197 @@ IF XACT_STATE() <> 0 ROLLBACK TRAN;
 IF @fails = 0 PRINT 'ok 13_owner_exemption_clean';
 GO
 
-/* ======================================== 2. the log, on and off, and the readers ======================================== */
+/* ======================================== 2. the roster table: removal passes, every other writer is refused ======================================== */
+SET NOCOUNT ON;
+SET XACT_ABORT OFF;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @err NVARCHAR(2000), @m NVARCHAR(2000), @rc INT, @B INT, @B2 INT, @S INT, @O INT, @W INT, @Mgr INT, @UMgr INT,
+        @Dep INT, @Pos INT, @Stray1 INT, @Stray2 INT, @WRow INT;
+DECLARE @up TABLE (ShiftAssignmentId INT);
+SET @Dep = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+SET @Pos = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Exempt Roster Branch', 1); SET @B = SCOPE_IDENTITY();
+INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Exempt Other Branch', 1); SET @B2 = SCOPE_IDENTITY();
+INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+VALUES (N'QA3 Exempt R 08-16', '08:00', '16:00', NULL, 0, 0, 1);
+SET @S = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt R Owner', '2020-01-01');
+SET @O = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt R Worker', '2020-01-01');
+SET @W = SCOPE_IDENTITY();
+/* the manager of ANOTHER branch, who sees only their own branch */
+INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'qa3.ex.mgr', N'x', 1);
+SET @UMgr = (SELECT UserId FROM security.[USER] WHERE Username = N'qa3.ex.mgr');
+INSERT INTO hr.EMPLOYEE (UserId, BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@UMgr, @B2, @Dep, @Pos, N'QA3 Exempt R Manager', '2020-01-01');
+SET @Mgr = SCOPE_IDENTITY();
+UPDATE hr.BRANCH SET ManagerEmployeeId = @Mgr WHERE BranchId = @B2;
+INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom)
+SELECT e.EmployeeId, e.BranchId, e.HireDate FROM hr.EMPLOYEE e WHERE e.EmployeeId IN (@O, @W, @Mgr)
+  AND NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE_BRANCH_HISTORY h WHERE h.EmployeeId = e.EmployeeId);
+
+/* two roster rows of his written just before the setting (a writer racing the clean-up): stray rows */
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@O, @S, '2099-11-02', 0); SET @Stray1 = SCOPE_IDENTITY();
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@O, @S, '2099-11-03', 0); SET @Stray2 = SCOPE_IDENTITY();
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@W, @S, '2099-11-02', 0); SET @WRow = SCOPE_IDENTITY();
+UPDATE hr.EMPLOYEE SET IsExempt = 1 WHERE EmployeeId = @O;
+
+/* the Roster page's delete removes a stray row of his (it used to be refused by name) */
+SET @err = NULL;
+BEGIN TRY EXEC @rc = attendance.usp_ShiftAssignment_Delete @ShiftAssignmentId = @Stray1, @CallerUserId = NULL; END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF @err IS NOT NULL OR @rc <> 0 OR EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE ShiftAssignmentId = @Stray1)
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: removing a stray roster row of the owner: ', ISNULL(@err, CONCAT('rc=', @rc))); RAISERROR(@m, 16, 1); END
+/* a touch that changes nothing that matters passes (the change-stamp trigger does exactly this) */
+SET @err = NULL;
+BEGIN TRY UPDATE attendance.SHIFT_ASSIGNMENT SET ModifiedUtc = SYSUTCDATETIME() WHERE ShiftAssignmentId = @Stray2; END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF @err IS NOT NULL
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: stamping a stray row of the owner was refused: ', @err); RAISERROR(@m, 16, 1); END
+
+/* a manager of another branch is told only that (not the person's name or setting) */
+SET @err = NULL;
+BEGIN TRY INSERT INTO @up EXEC attendance.usp_ShiftAssignment_Upsert @EmployeeId = @O, @WorkDate = '2099-11-10', @ShiftId = @S, @CallerUserId = @UMgr; END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@err, N'') <> N'You can only plan rosters for the branches you manage.'
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: a manager of another branch rostering the owner: ', ISNULL(@err, 'allowed')); RAISERROR(@m, 16, 1); END
+/* the system (or HR) is told why, by name */
+SET @err = NULL;
+BEGIN TRY INSERT INTO @up EXEC attendance.usp_ShiftAssignment_Upsert @EmployeeId = @O, @WorkDate = '2099-11-10', @ShiftId = @S, @CallerUserId = NULL; END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@err, N'') <> N'QA3 Exempt R Owner has no roster: the employee is set to "No salary, attendance or roster".'
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: rostering the owner through the one-cell writer: ', ISNULL(@err, 'allowed')); RAISERROR(@m, 16, 1); END
+/* a writer that skips the guard (a rebuild, a swap, an import) is refused by the table, by name (last: it ends the transaction) */
+SET @err = NULL;
+BEGIN TRY INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@W, @S, '2099-11-04', 0), (@O, @S, '2099-11-04', 0); END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@err, N'') <> N'QA3 Exempt R Owner has no roster: the employee is set to "No salary, attendance or roster".'
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: a direct INSERT of a roster row for the owner: ', ISNULL(@err, 'allowed')); RAISERROR(@m, 16, 1); END
+IF XACT_STATE() = 1 AND EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE WorkDate = '2099-11-04' AND EmployeeId IN (@O, @W))
+    BEGIN SET @fails += 1; RAISERROR('13: a refused INSERT left rows behind.', 16, 1); END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
+/* an UPDATE that moves somebody's row to him, or changes the shift of his, is refused the same way */
+BEGIN TRAN;
+INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Exempt Roster Branch', 1); SET @B = SCOPE_IDENTITY();
+INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+VALUES (N'QA3 Exempt R 08-16', '08:00', '16:00', NULL, 0, 0, 1);
+SET @S = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt R Owner', '2020-01-01');
+SET @O = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt R Worker', '2020-01-01');
+SET @W = SCOPE_IDENTITY();
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@W, @S, '2099-11-05', 0); SET @WRow = SCOPE_IDENTITY();
+UPDATE hr.EMPLOYEE SET IsExempt = 1 WHERE EmployeeId = @O;
+SET @err = NULL;
+BEGIN TRY UPDATE attendance.SHIFT_ASSIGNMENT SET EmployeeId = @O WHERE ShiftAssignmentId = @WRow; END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@err, N'') <> N'QA3 Exempt R Owner has no roster: the employee is set to "No salary, attendance or roster".'
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: moving a roster row to the owner: ', ISNULL(@err, 'allowed')); RAISERROR(@m, 16, 1); END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
+IF @fails = 0 PRINT 'ok 13_owner_exemption_roster_writers';
+GO
+
+/* ======================================== 3. the supplemental run pays nobody exempt ======================================== */
+SET NOCOUNT ON;
+SET XACT_ABORT OFF;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @err NVARCHAR(2000), @m NVARCHAR(2000), @Hr INT, @Owner INT, @Basic INT, @B INT, @O INT, @W INT, @Dep INT, @Pos INT,
+        @Sup INT, @AdjO INT, @had INT;
+DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
+DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
+DECLARE @dr TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT, PayslipsRemoved INT);
+DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, RequestsClosed INT,
+                  PayslipsRemoved INT, RunsOutOfDate INT, PunchesSetAside INT);
+DECLARE @a TABLE (PayrollRunId INT, [Status] VARCHAR(12), LockedAt DATETIME2);
+SET @Hr = (SELECT TOP 1 UserId FROM security.[USER] u WHERE payroll.fn_UserHasRole(u.UserId, N'HR') = 1 OR payroll.fn_UserHasRole(u.UserId, N'Admin') = 1 ORDER BY UserId);
+SET @Owner = (SELECT TOP 1 UserId FROM security.[USER] u WHERE payroll.fn_UserHasRole(u.UserId, N'Owner') = 1 ORDER BY UserId);
+SET @Basic = (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC');
+SET @Dep = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+SET @Pos = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Exempt Sup Branch', 1); SET @B = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt Sup Owner', '2020-01-01');
+SET @O = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt Sup Worker', '2020-01-01');
+SET @W = SCOPE_IDENTITY();
+INSERT INTO @x EXEC hr.usp_Employee_SetExempt @EmployeeId = @O, @IsExempt = 1;
+/* an adjustment signed for each later (a company-wide bonus gives the owner one too) */
+INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId)
+VALUES (@O, @Basic, 100, 'USD', '2098-07', N'QA3 exempt bonus', @Hr);
+SET @AdjO = SCOPE_IDENTITY();
+INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId)
+VALUES (@W, @Basic, 50, 'USD', '2098-07', N'QA3 exempt bonus', @Hr);
+INSERT INTO @c EXEC payroll.usp_PayrollRun_Create @PeriodYearMonth = '2098-07', @CreatedByUserId = @Hr, @Notes = N'QA3 exempt sup', @RunType = 'Supplemental', @AsOfDate = '2099-09-02';
+SET @Sup = (SELECT PayrollRunId FROM @c);
+IF @Sup IS NULL
+    BEGIN SET @fails += 1; RAISERROR('13: the supplemental run was not created.', 16, 1); END
+
+/* production's generator (not redefined) pays whoever has an adjustment - the owner too ... */
+INSERT INTO @g EXEC payroll.usp_PayrollRun_GenerateSupplemental @PayrollRunId = @Sup, @ActedByUserId = @Hr;
+SET @had = (SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @Sup AND EmployeeId = @O);
+IF @had = 0
+    PRINT '13: (note) this database''s supplemental generator already leaves the owner out';
+/* ... and what the API runs right after it, in the same transaction, takes his payslip out; the worker's stays */
+INSERT INTO @dr EXEC payroll.usp_PayrollRun_DropExemptPayslips @PayrollRunId = @Sup, @ActedByUserId = @Hr;
+IF EXISTS (SELECT 1 FROM payroll.PAYSLIP WHERE PayrollRunId = @Sup AND EmployeeId = @O)
+   OR NOT EXISTS (SELECT 1 FROM payroll.PAYSLIP WHERE PayrollRunId = @Sup AND EmployeeId = @W)
+    BEGIN SET @fails += 1; RAISERROR('13: after the supplemental is generated the owner''s payslip should be gone and the worker''s kept.', 16, 1); END
+/* the answer replaces the generator's: the run's payslips now, and how many were left out */
+SET @m = (SELECT CONCAT(PayrollRunId, '|', PayslipCount, '|', PayslipsRemoved) FROM @dr);
+IF ISNULL(@m, '') <> CONCAT(@Sup, '|', (SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @Sup), '|', @had)
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: the answer should give the run''s payslips now and how many were left out; got ', ISNULL(@m, 'nothing')); RAISERROR(@m, 16, 1); END
+IF (SELECT AppliedToPayslipId FROM payroll.PAYROLL_ADJUSTMENT WHERE PayrollAdjustmentId = @AdjO) IS NOT NULL
+    BEGIN SET @fails += 1; RAISERROR('13: the owner''s adjustment should stay unpaid.', 16, 1); END
+
+/* a run that still holds his payslip (generated outside the application) is never approved (last: Approve refuses with
+   XACT_ABORT on, which leaves the transaction uncommittable) */
+DELETE FROM @g;
+INSERT INTO @g EXEC payroll.usp_PayrollRun_GenerateSupplemental @PayrollRunId = @Sup, @ActedByUserId = @Hr;
+IF NOT EXISTS (SELECT 1 FROM payroll.PAYSLIP WHERE PayrollRunId = @Sup AND EmployeeId = @O)
+    INSERT INTO payroll.PAYSLIP (PayrollRunId, EmployeeId, EmployeeName) VALUES (@Sup, @O, N'QA3 Exempt Sup Owner');
+UPDATE payroll.PAYROLL_RUN SET [Status] = 'Review' WHERE PayrollRunId = @Sup;        -- what usp_PayrollRun_SendToReview does
+SET @err = NULL;
+BEGIN TRY INSERT INTO @a EXEC payroll.usp_PayrollRun_Approve @PayrollRunId = @Sup, @ActedByUserId = @Owner; END TRY
+BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@err, N'') <> N'This run pays somebody set to "No salary, attendance or roster" (QA3 Exempt Sup Owner). Regenerate the run, then approve it.'
+    BEGIN SET @fails += 1; SET @m = CONCAT('13: approving a run that pays the owner: ', ISNULL(@err, 'allowed')); RAISERROR(@m, 16, 1); END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
+/* a supplemental is not made for the owner's adjustments alone */
+BEGIN TRAN;
+INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Exempt Sup Branch', 1); SET @B = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Exempt Sup Owner', '2020-01-01');
+SET @O = SCOPE_IDENTITY();
+DELETE FROM @x;
+INSERT INTO @x EXEC hr.usp_Employee_SetExempt @EmployeeId = @O, @IsExempt = 1;
+INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId)
+VALUES (@O, @Basic, 100, 'USD', '2098-06', N'QA3 exempt bonus', @Hr);
+IF NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_ADJUSTMENT WHERE TargetPeriod = '2098-06' AND AppliedToPayslipId IS NULL AND EmployeeId <> @O)
+BEGIN
+    SET @err = NULL;
+    DELETE FROM @c;
+    BEGIN TRY INSERT INTO @c EXEC payroll.usp_PayrollRun_Create @PeriodYearMonth = '2098-06', @CreatedByUserId = @Hr, @RunType = 'Supplemental', @AsOfDate = '2099-09-02'; END TRY
+    BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+    IF ISNULL(@err, N'') <> N'No approved, unpaid adjustments target 2098-06. There is nothing for a supplemental to pay.'
+        BEGIN SET @fails += 1; SET @m = CONCAT('13: a supplemental for the owner''s adjustment alone: ', ISNULL(@err, 'created')); RAISERROR(@m, 16, 1); END
+END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
+IF @fails = 0 PRINT 'ok 13_owner_exemption_supplemental';
+GO
+
+/* ======================================== 4. the log, on and off, and the readers ======================================== */
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
 BEGIN TRAN;
 DECLARE @fails INT = 0, @m NVARCHAR(2000), @B INT, @O INT, @W INT, @U INT, @R INT, @Dep INT, @Pos INT, @Year INT, @Dev INT;
-DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, AttendanceDaysKept INT,
+DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, RequestsClosed INT,
                   PayslipsRemoved INT, RunsOutOfDate INT, PunchesSetAside INT);
 DECLARE @h TABLE (ExemptLogId INT, EmployeeId INT, IsExempt BIT, ChangedAtUtc DATETIME2, ChangedByUserId INT, ChangedByName NVARCHAR(300), Note NVARCHAR(400),
-                  RosterDaysRemoved INT, AttendanceDaysRemoved INT, AttendanceDaysKept INT, PayslipsRemoved INT);
+                  RosterDaysRemoved INT, AttendanceDaysRemoved INT, RequestsClosed INT, PayslipsRemoved INT);
+/* IsExempt is the LAST column: a caller that reads the list by position keeps the columns it had */
 DECLARE @all TABLE (EmployeeId INT, FullName NVARCHAR(300), NationalId VARCHAR(50), NssfNumber VARCHAR(50), HireDate DATE, TerminationDate DATE,
-                    ApprovalTier INT, IsExempt BIT, Branch NVARCHAR(200), Department NVARCHAR(200), Position NVARCHAR(200));
+                    ApprovalTier INT, Branch NVARCHAR(200), Department NVARCHAR(200), Position NVARCHAR(200), IsExempt BIT);
 DECLARE @gaps TABLE (EmployeeId INT, FullName NVARCHAR(150), WorkDate DATE, BranchId INT);
 DECLARE @wr TABLE (EmployeeId INT, EmployeeName NVARCHAR(200), BranchId INT, BranchName NVARCHAR(200), WorkDate DATE, FirstPunch DATETIME2, LastPunch DATETIME2, PunchCount INT, WorkedMinutes INT);
 DECLARE @opened TABLE (LeaveTypeName NVARCHAR(60), EmployeesOpened INT, DaysGranted DECIMAL(9,2), ProratedEmployees INT, DaysCarriedOver DECIMAL(9,2), DaysExpired DECIMAL(9,2));
@@ -306,11 +505,11 @@ IF XACT_STATE() <> 0 ROLLBACK TRAN;
 IF @fails = 0 PRINT 'ok 13_owner_exemption_log';
 GO
 
-/* ======================================== 3. the refusals, each in its own transaction ======================================== */
+/* ======================================== 5. the refusals, each in its own transaction ======================================== */
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
 DECLARE @fails INT = 0, @err NVARCHAR(2000), @m NVARCHAR(2000), @O INT, @U INT, @Dep INT, @Pos INT, @B INT;
-DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, AttendanceDaysKept INT,
+DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, RequestsClosed INT,
                   PayslipsRemoved INT, RunsOutOfDate INT, PunchesSetAside INT);
 SET @Dep = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
 SET @Pos = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);

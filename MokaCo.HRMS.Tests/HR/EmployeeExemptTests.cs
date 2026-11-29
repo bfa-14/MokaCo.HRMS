@@ -9,8 +9,10 @@ using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Api.Controllers;
 using MokaCo.HRMS.Api.Hubs;
 using MokaCo.HRMS.Model.HR;
+using MokaCo.HRMS.Repository.Attendance;
 using MokaCo.HRMS.Repository.Common;
 using MokaCo.HRMS.Repository.HR;
+using MokaCo.HRMS.Repository.Payroll;
 using MokaCo.HRMS.Services.Attendance;
 using MokaCo.HRMS.Services.HR;
 using MokaCo.HRMS.Services.Workflow;
@@ -126,12 +128,29 @@ public class EmployeeExemptTests
 
     private static List<string> PropertiesOf<T>() => typeof(T).GetProperties().Select(p => p.Name).ToList();
 
+    private static async Task<List<string>> ColumnsOfNoOpSetExempt()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var someone = await db.ExecuteScalarAsync<int>("SELECT TOP 1 EmployeeId FROM hr.EMPLOYEE WHERE IsExempt = 0 ORDER BY EmployeeId", transaction: tx);
+        await using var reader = await db.ExecuteReaderAsync("hr.usp_Employee_SetExempt",
+            new { EmployeeId = someone, IsExempt = false, CallerUserId = (int?)null, Note = (string?)null }, tx, commandType: CommandType.StoredProcedure);
+        var names = Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToList();
+        await reader.CloseAsync();
+        await tx.RollbackAsync();
+        return names;
+    }
+
     [DbFact]
     public async Task The_procedures_give_exactly_the_columns_the_models_read()
     {
-        Assert.Equal(PropertiesOf<EmployeeExemptResult>(), await ColumnsOf("hr.usp_Employee_SetExempt"));
+        // SetExempt takes the punch processor's lock (sp_getapplock), which SQL Server's metadata discovery cannot read
+        // through: its columns are read from a real answer instead (a no-op for somebody it is already off for).
+        Assert.Equal(PropertiesOf<EmployeeExemptResult>(), await ColumnsOfNoOpSetExempt());
         Assert.Equal(PropertiesOf<EmployeeExemptChange>(), await ColumnsOf("hr.usp_Employee_GetExemptHistory"));
-        Assert.Contains("IsExempt", await ColumnsOf("hr.usp_Employee_GetAll"));
+        // appended LAST: a SQL caller that reads the list by position keeps the columns it had
+        Assert.Equal("IsExempt", (await ColumnsOf("hr.usp_Employee_GetAll")).Last());
         Assert.Equal(["EmployeeId"], await ColumnsOf("hr.usp_Employee_GetExemptIds"));
 
         await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
@@ -257,5 +276,172 @@ public class EmployeeExemptTests
             var people = (await multi.ReadAsync<(int EmployeeId, string FullName)>()).Select(r => r.EmployeeId).Distinct().ToList();
             Assert.DoesNotContain(s.Owner, people);
         }
+    }
+
+    /* ---- review fixes: nothing of the person is left, whoever writes ---- */
+
+    [DbFact]
+    public async Task Turning_it_on_also_removes_a_day_with_a_correction_request_pending_or_closed()
+    {
+        await using var s = await Seed.OpenAsync();
+        await s.Db.ExecuteAsync(
+            """
+            DECLARE @U INT = (SELECT TOP 1 UserId FROM security.[USER] ORDER BY UserId);
+            INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus)
+            SELECT AttendanceId, @U, N'ZZ old', 'Rejected' FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @o AND WorkDate = '2099-08-01';
+            INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus)
+            SELECT AttendanceId, @U, N'ZZ waiting', 'Pending' FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @o AND WorkDate = '2099-08-02';
+            """, new { o = s.Owner }, s.Tx);
+
+        var on = await s.SetAsync(s.Owner, true);
+
+        Assert.Equal(3, on.AttendanceDaysRemoved);
+        Assert.Equal(3, on.RosterDaysRemoved);
+        Assert.Equal(2, on.RequestsClosed);
+        Assert.Equal(0, await s.Db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @e", new { e = s.Owner }, s.Tx));
+        Assert.Equal(0, await s.Db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @e", new { e = s.Owner }, s.Tx));
+        Assert.Equal(0, await s.Db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM attendance.ATTENDANCE_CORRECTION WHERE Reason IN (N'ZZ old', N'ZZ waiting')", transaction: s.Tx));
+        var change = Assert.Single(await s.Db.QueryAsync<EmployeeExemptChange>("hr.usp_Employee_GetExemptHistory",
+            new { EmployeeId = s.Owner }, s.Tx, commandType: CommandType.StoredProcedure));
+        Assert.Equal(2, change.RequestsClosed);
+    }
+
+    [DbFact]
+    public async Task A_stray_roster_row_can_still_be_removed_and_a_writer_that_skips_the_guard_is_refused_by_name()
+    {
+        await using var s = await Seed.OpenAsync();
+        // a row written just before the setting (a writer racing the clean-up), then the setting itself
+        var stray = await s.Db.ExecuteScalarAsync<int>(
+            """
+            INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@o, @sh, '2099-11-02', 0);
+            DECLARE @id INT = SCOPE_IDENTITY();
+            UPDATE hr.EMPLOYEE SET IsExempt = 1 WHERE EmployeeId = @o;
+            SELECT @id;
+            """, new { o = s.Owner, sh = s.Shift }, s.Tx);
+
+        // the Roster page's delete goes through the guard, which no longer refuses the person by name
+        await s.Db.ExecuteAsync("attendance.usp_ShiftAssignment_Delete", new { ShiftAssignmentId = stray, CallerUserId = (int?)null },
+            s.Tx, commandType: CommandType.StoredProcedure);
+        Assert.Equal(0, await s.Db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE ShiftAssignmentId = @id", new { id = stray }, s.Tx));
+
+        // a direct INSERT (a rebuild, a swap, an import) is refused by the table's trigger, as a sentence the API shows
+        var refused = await Assert.ThrowsAsync<SqlException>(() => s.Db.ExecuteAsync(
+            "INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@o, @sh, '2099-11-04', 0)",
+            new { o = s.Owner, sh = s.Shift }, s.Tx));
+        Assert.Equal(50000, refused.Errors[0].Number);
+        Assert.Equal($"ZZ Exempt Owner {NoRoster}", refused.Errors[0].Message);
+        Assert.Equal(400, WorkflowSqlErrors.Translate(refused.Errors.Cast<SqlError>().Select(e => (e.Number, e.Message)))!.StatusCode);
+    }
+
+    /// <summary>A supplemental run for 2098-07 with an unpaid adjustment for the (exempt) owner and one for the worker.</summary>
+    private static async Task<(int Run, int Hr)> SupplementalAsync(Seed s)
+    {
+        await s.SetAsync(s.Owner, true);
+        var hr = await s.Db.ExecuteScalarAsync<int>(
+            """
+            SELECT TOP 1 UserId FROM security.[USER] u
+            WHERE payroll.fn_UserHasRole(u.UserId, N'HR') = 1 OR payroll.fn_UserHasRole(u.UserId, N'Admin') = 1 ORDER BY UserId
+            """, transaction: s.Tx);
+        await s.Db.ExecuteAsync(
+            """
+            DECLARE @Basic INT = (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC');
+            INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId)
+            VALUES (@o, @Basic, 100, 'USD', '2098-07', N'ZZ bonus', @hr), (@w, @Basic, 50, 'USD', '2098-07', N'ZZ bonus', @hr);
+            """, new { o = s.Owner, w = s.Worker, hr }, s.Tx);
+        var run = await s.Db.QuerySingleAsync<int>("payroll.usp_PayrollRun_Create",
+            new { PeriodYearMonth = "2098-07", CreatedByUserId = hr, Notes = "ZZ sup", RunType = "Supplemental", AsOfDate = new DateTime(2099, 9, 2) },
+            s.Tx, commandType: CommandType.StoredProcedure);
+        return (run, hr);
+    }
+
+    [DbFact]
+    public async Task A_supplemental_run_generated_through_the_API_pays_the_worker_and_not_the_exempt_person()
+    {
+        await using var s = await Seed.OpenAsync();
+        var (run, hr) = await SupplementalAsync(s);
+
+        var result = await PayrollRepository.GenerateSupplementalAsync(s.Db, s.Tx, run, hr);
+
+        Assert.NotNull(result);
+        Assert.Equal(run, result.PayrollRunId);
+        var slips = (await s.Db.QueryAsync<int>("SELECT EmployeeId FROM payroll.PAYSLIP WHERE PayrollRunId = @run", new { run }, s.Tx)).ToList();
+        Assert.Contains(s.Worker, slips);
+        Assert.DoesNotContain(s.Owner, slips);
+        Assert.Equal(slips.Count, result.PayslipCount);
+        // his adjustment is not paid: it stays for later
+        Assert.Equal(1, await s.Db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM payroll.PAYROLL_ADJUSTMENT WHERE EmployeeId = @o AND TargetPeriod = '2098-07' AND AppliedToPayslipId IS NULL",
+            new { o = s.Owner }, s.Tx));
+    }
+
+    [DbFact]
+    public async Task A_run_that_still_pays_somebody_exempt_is_never_approved()
+    {
+        await using var s = await Seed.OpenAsync();
+        var (run, _) = await SupplementalAsync(s);
+        var owner = await s.Db.ExecuteScalarAsync<int>(
+            """
+            INSERT INTO payroll.PAYSLIP (PayrollRunId, EmployeeId, EmployeeName) VALUES (@run, @o, N'ZZ Exempt Owner');
+            UPDATE payroll.PAYROLL_RUN SET [Status] = 'Review', GeneratedAt = SYSUTCDATETIME() WHERE PayrollRunId = @run;
+            SELECT TOP 1 UserId FROM security.[USER] u WHERE payroll.fn_UserHasRole(u.UserId, N'Owner') = 1 ORDER BY UserId;
+            """, new { run, o = s.Owner }, s.Tx);
+
+        var refused = await Assert.ThrowsAsync<SqlException>(() => s.Db.ExecuteAsync("payroll.usp_PayrollRun_Approve",
+            new { PayrollRunId = run, ActedByUserId = owner }, s.Tx, commandType: CommandType.StoredProcedure));
+        Assert.Equal("This run pays somebody set to \"No salary, attendance or roster\" (ZZ Exempt Owner). Regenerate the run, then approve it.",
+            refused.Errors[0].Message);
+        Assert.Equal(400, WorkflowSqlErrors.MapMessage(refused.Errors[0].Message).StatusCode);
+    }
+
+    [DbFact]
+    public async Task The_leave_overlay_and_the_raw_punch_list_leave_the_person_out()
+    {
+        await using var s = await Seed.OpenAsync();
+        await s.Db.ExecuteAsync(
+            """
+            DECLARE @U INT = (SELECT TOP 1 UserId FROM security.[USER] ORDER BY UserId);
+            DECLARE @LT INT = (SELECT RequestTypeId FROM workflow.REQUEST_TYPE WHERE Code = 'LEAVE_REQUEST');
+            DECLARE @LDef INT = (SELECT TOP 1 WorkflowDefinitionId FROM workflow.WORKFLOW_DEFINITION WHERE RequestTypeId = @LT
+                                 ORDER BY CASE WHEN [Status] = 'Active' THEN 0 ELSE 1 END, WorkflowDefinitionId DESC);
+            DECLARE @Annual INT = (SELECT TOP 1 LeaveTypeId FROM hr.LEAVE_TYPE ORDER BY CASE WHEN Name = N'Annual' THEN 0 ELSE 1 END, LeaveTypeId);
+            DECLARE @rid INT, @e INT, @i INT = 0;
+            WHILE @i < 2
+            BEGIN
+                SET @e = CASE WHEN @i = 0 THEN @o ELSE @w END;
+                INSERT INTO workflow.REQUEST_INSTANCE (RequestTypeId, WorkflowDefinitionId, EmployeeId, RaisedByUserId, [Status], Title, ClosedAt)
+                VALUES (@LT, @LDef, @e, @U, 'Approved', N'ZZ leave', SYSUTCDATETIME());
+                SET @rid = SCOPE_IDENTITY();
+                INSERT INTO workflow.LEAVE_REQUEST (RequestInstanceId, EmployeeId, LeaveTypeId, FromDate, ToDate, DaysRequested, IsDiscretionary)
+                VALUES (@rid, @e, @Annual, '2099-08-10', '2099-08-10', 1, 0);
+                SET @i += 1;
+            END
+            INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom)
+            SELECT e.EmployeeId, e.BranchId, e.HireDate FROM hr.EMPLOYEE e WHERE e.EmployeeId IN (@o, @w)
+              AND NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE_BRANCH_HISTORY h WHERE h.EmployeeId = e.EmployeeId);
+            INSERT INTO attendance.DEVICE (SerialNumber, BranchId, [Name]) VALUES (CONCAT('ZZ-EX-', @b), @b, N'ZZ exempt device');
+            DECLARE @Dev INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+            VALUES (@Dev, 'ZZEX1', @o, '2099-08-11T08:00:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 1),
+                   (@Dev, 'ZZEX2', @w, '2099-08-11T08:05:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 1),
+                   (@Dev, 'ZZEX9', NULL, '2099-08-11T08:10:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 0);
+            """, new { o = s.Owner, w = s.Worker, b = s.Branch }, s.Tx);
+
+        // before the setting both are listed (the procedures themselves are not filtered)
+        var leaveBefore = (await RosterRepository.ReadLeaveDaysAsync(s.Db, s.Tx, new DateTime(2099, 8, 10), new DateTime(2099, 8, 10), s.Branch, null)).ToList();
+        Assert.Contains(leaveBefore, l => l.EmployeeId == s.Owner);
+
+        await s.SetAsync(s.Owner, true);
+
+        var leave = (await RosterRepository.ReadLeaveDaysAsync(s.Db, s.Tx, new DateTime(2099, 8, 10), new DateTime(2099, 8, 10), s.Branch, null)).ToList();
+        Assert.Contains(leave, l => l.EmployeeId == s.Worker);
+        Assert.DoesNotContain(leave, l => l.EmployeeId == s.Owner);
+
+        var punches = (await IngestionRepository.ReadPunchesByDateAsync(s.Db, s.Tx, new DateTime(2099, 8, 11), null, false)).ToList();
+        Assert.Contains(punches, p => p.EmployeeId == s.Worker);
+        Assert.Contains(punches, p => p.EmployeeId is null && p.EnrollPin == "ZZEX9");       // a PIN nobody is enrolled on stays listed
+        Assert.DoesNotContain(punches, p => p.EmployeeId == s.Owner);
+        // the punch is still stored, for audit
+        Assert.Equal(1, await s.Db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @o", new { o = s.Owner }, s.Tx));
     }
 }

@@ -2,6 +2,7 @@ using System.Data;
 using Dapper;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Repository.Common;
+using MokaCo.HRMS.Repository.HR;
 
 namespace MokaCo.HRMS.Repository.Attendance;
 
@@ -115,10 +116,23 @@ public class IngestionRepository : IIngestionRepository
     public async Task<IEnumerable<RawPunch>> GetPunchesByDateAsync(DateTime date, int? deviceId, bool unresolvedOnly)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<RawPunch>(
+        return await ReadPunchesByDateAsync(db, null, date, deviceId, unresolvedOnly);
+    }
+
+    /// <summary>
+    /// The day's punches on the caller's connection (a test passes its transaction). Script 124: the punches of somebody
+    /// set to "No salary, attendance or roster" stay stored (audit) but no page lists them - Daily attendance's Punches
+    /// view, the Today board's last punch, the punch pipeline. The procedure is production's own, so it is filtered here.
+    /// A punch on a PIN nobody is enrolled on has no employee and is always listed.
+    /// </summary>
+    public static async Task<IEnumerable<RawPunch>> ReadPunchesByDateAsync(IDbConnection db, IDbTransaction? tx,
+        DateTime date, int? deviceId, bool unresolvedOnly)
+    {
+        var rows = await db.QueryAsync<RawPunch>(
             "attendance.usp_RawLog_GetByDate",
             new { Date = date.Date, DeviceId = deviceId, UnresolvedOnly = unresolvedOnly },
-            commandType: CommandType.StoredProcedure);
+            tx, commandType: CommandType.StoredProcedure);
+        return ExemptEmployees.Without(rows, await ExemptEmployees.ReadAsync(db, tx), r => r.EmployeeId ?? 0);
     }
 
     /// <summary>The raw punches behind one employee-day — what the machine ACTUALLY said, before any processing.</summary>

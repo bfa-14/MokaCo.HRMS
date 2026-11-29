@@ -2,6 +2,7 @@ using System.Data;
 using Dapper;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Repository.Common;
+using MokaCo.HRMS.Repository.HR;
 
 namespace MokaCo.HRMS.Repository.Attendance;
 
@@ -131,10 +132,22 @@ public class RosterRepository : IRosterRepository
     public async Task<IEnumerable<RosterLeaveDay>> GetLeaveDaysAsync(DateTime fromDate, DateTime toDate, int? branchId, int? callerUserId)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<RosterLeaveDay>(
+        return await ReadLeaveDaysAsync(db, null, fromDate, toDate, branchId, callerUserId);
+    }
+
+    /// <summary>
+    /// The leave days on the caller's connection (a test passes its transaction). Script 124: somebody set to "No salary,
+    /// attendance or roster" is left out (the roster's overlay, the Today board's "on leave", the team's shifts, the
+    /// worked time report): the procedure is script 102's marker, so script 124 does not redefine it (trap 19).
+    /// </summary>
+    public static async Task<IEnumerable<RosterLeaveDay>> ReadLeaveDaysAsync(IDbConnection db, IDbTransaction? tx,
+        DateTime fromDate, DateTime toDate, int? branchId, int? callerUserId)
+    {
+        var rows = await db.QueryAsync<RosterLeaveDay>(
             "attendance.usp_Roster_GetLeaveDays",
             new { FromDate = fromDate, ToDate = toDate, BranchId = branchId, CallerUserId = callerUserId },
-            commandType: CommandType.StoredProcedure);
+            tx, commandType: CommandType.StoredProcedure);
+        return ExemptEmployees.Without(rows, await ExemptEmployees.ReadAsync(db, tx), r => r.EmployeeId);
     }
 
     public async Task<RosterMonthStatus?> GetMonthAsync(int branchId, DateTime monthDate, int? callerUserId)

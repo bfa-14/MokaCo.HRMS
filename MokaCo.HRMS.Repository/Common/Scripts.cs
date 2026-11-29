@@ -61,7 +61,8 @@ public static class Scripts
 
     /// <summary>
     /// "No salary, attendance or roster" (hr.EMPLOYEE.IsExempt): the setting, its permission EMP_EXEMPT_SET, the change log,
-    /// and the writers and readers that leave such a person out (no roster, no attendance day, no payslip).
+    /// and the writers and readers that leave such a person out (no roster, no attendance day, no payslip). The API also
+    /// calls payroll.usp_PayrollRun_DropExemptPayslips right after the supplemental generator (production's own).
     /// </summary>
     public const string OwnerExemption124 = "docs/124_owner_exemption.sql";
 
@@ -113,8 +114,9 @@ public static class Scripts
         // The last procedure the script creates: a run that stopped half-way, or an earlier copy of the script (before
         // the picker's candidates), still reads as missing.
         new(RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates"),
-        // The last procedure the script creates. deploy/check-scripts.sql also reads the day rule, the roster guard and
-        // readiness, so re-running 108 or 117 shows 124 as missing again.
+        // The last procedure the script creates. deploy/check-scripts.sql also reads IsExempt in the procedures it redefines
+        // (the day rule, the roster guard, readiness, payroll Create and Approve...), its roster trigger and the
+        // supplemental clean-up, so re-running 103, 108 or 117 - or a later script built on their bodies - shows 124 as missing again.
         new(OwnerExemption124, "hr.usp_Employee_SetExempt"),
     ];
 }

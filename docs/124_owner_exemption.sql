@@ -13,20 +13,31 @@
       (who, when, on or off, a note, and what turning it on removed): append-only, an UPDATE or DELETE is refused.
       Change it with hr.usp_Employee_SetExempt; read the changes with hr.usp_Employee_GetExemptHistory.
    2  TURNING IT ON CLEANS WHAT IS NOT PAID, in the same transaction: the person's roster rows (and auto-roster cells)
-      on days not in a paid period, their attendance days of unpaid periods (anomalies and punch pairs go with them;
-      a day that carries a correction request stays, hidden, because the correction points at it), the exit-permission
-      leave posted for those days, and their payslip in any Draft or Review run - that run then reads "out of date"
-      and cannot be approved until it is regenerated. The punches stay in attendance.RAW_DEVICE_LOG (marked processed).
-      A roster month stays "approved, not changed" (the header's LastChangedUtc is put back): the person simply has no
-      roster. Turning it OFF restores nothing; the person is rostered and paid again from then on.
+      on days not in a paid period, ALL their attendance days of unpaid periods (anomalies and punch pairs go with
+      them; so do the correction requests on those days, pending or closed - the day they are about is gone - and the
+      person's open "wrong day" reports of those periods are closed), the exit-permission leave posted for those days,
+      and their payslip in any Draft or Review run - a primary run then reads "out of date" and cannot be approved
+      until it is regenerated. The punches stay in attendance.RAW_DEVICE_LOG (marked processed). A roster month stays
+      "approved, not changed" (the header's LastChangedUtc is put back): the person simply has no roster. It takes the
+      punch processor's lock, so the hourly run cannot write a day for the person while the setting changes. Turning
+      it OFF restores nothing; the person is rostered and paid again from then on.
    3  NOTHING IS CREATED FOR THEM AGAIN, where data is written:
         attendance.usp_Attendance_ComputeDay        an exempt person is treated like a day outside the employment
                                                     (a non-manual record is removed with its anomalies; nothing is written)
         attendance.usp_Attendance_ManualUpsert      refuses, by name
-        attendance.usp_Roster_AssertEditable        refuses their rows by name; the three generators skip them
-        attendance.usp_ShiftAssignment_Upsert       refuses, by name
+        attendance.usp_Roster_AssertEditable        takes them out of a generator's plan: the three generators skip them
+        attendance.usp_ShiftAssignment_Upsert       refuses, by name (after the branch-scope check: somebody out of scope
+                                                    is told only that)
+        attendance.trg_ShiftAssignment_NoExempt     NEW trigger: any other writer that adds a roster row for them, or
+                                                    changes one to them, is refused by name (rebuilds, swaps, imports);
+                                                    removing a row always passes
         attendance.fn_UnrosteredDays                never lists their days (nothing to decide)
-        payroll.fn_RunEmployees                     no payslip (Create and Generate read it)
+        payroll.fn_RunEmployees                     no payslip in a primary run (Create and Generate read it)
+        payroll.usp_PayrollRun_DropExemptPayslips   NEW: takes their payslip out of a supplemental run. The supplemental
+                                                    generator is production's own (not in the repository), so it is not
+                                                    redefined: the API runs this right after it, in the same transaction
+        payroll.usp_PayrollRun_Approve              never locks a run (primary or supplemental) holding their payslip
+        payroll.usp_PayrollRun_Create               a supplemental needs an unpaid adjustment of somebody who is paid
         attendance.fn_PayrollReadiness              none of their punches, quarantined punches of their PIN, anomalies,
                                                     corrections, rostered days or exit variances counts
    4  THE READERS leave them out: hr.usp_Employee_GetAll returns IsExempt (the list shows a badge, the roster grid hides
@@ -37,21 +48,28 @@
         - procedures that exist in the repository only as stale unnumbered copies (trap 13, CON-7):
           attendance.usp_Attendance_MonthlySummary_All / _MonthlyByBranch, report.usp_Report_MonthlyAttendance /
           _DailyAttendance;
-        - the markers of other scripts (trap 19): report.usp_Report_WorkedTime_Days (113) and
-          attendance.usp_AutoRoster_GetLeaderCandidates (123).
+        - production's own raw punch list (attendance.usp_RawLog_GetByDate: Daily attendance's Punches view, the Today
+          board's last punch, the punch pipeline) - the punches stay stored, no page lists them;
+        - the markers of other scripts (trap 19): report.usp_Report_WorkedTime_Days (113),
+          attendance.usp_AutoRoster_GetLeaderCandidates (123) and attendance.usp_Roster_GetLeaveDays (102: the roster's
+          leave overlay, the Today board's "on leave").
 
    NOT CHANGED: the payment sheet and the statutory report (production's own): an exempt person simply has no payslip.
-   Their leave ledger, salary components, advances and adjustments stay as they are (nothing pays them while the
-   setting is on). attendance.usp_AutoRoster_GetLeaders still lists a leader stored before the setting was turned on.
+   Their leave ledger, salary components, advances, approved expense claims, tip shares and adjustments stay as they
+   are: no payroll run pays them while the setting is on (pay an expense claim or a tip share outside payroll).
+   attendance.usp_AutoRoster_GetLeaders still lists a leader stored before the setting was turned on.
 
-   STALE-COPY GUARDS. Fourteen procedures and functions are redefined from the numbered scripts that last defined them
+   STALE-COPY GUARDS. Sixteen procedures and functions are redefined from the numbered scripts that last defined them
    (87, 99, 102, 103, 108, 117). The first batches stop the whole script (nothing applied) when a live copy
    has a parameter this script does not know or lacks the text the repo copy holds: it is then newer than the repo and
-   is merged by hand. A new name (the table, its trigger, the three new procedures) that already exists must be this
-   script's own.
+   is merged by hand. A new name (the table, its two triggers, the four new procedures) that already exists must be
+   this script's own. A later script that redefines one of the sixteen must start from THIS script's body
+   (deploy/check-scripts.sql reads IsExempt in the main ones and shows 124 as missing when it is lost).
 
    MARKER for the deploy guard (Scripts.Required, deploy/check-scripts.sql): hr.usp_Employee_SetExempt, the LAST
    procedure the script creates. Needs 87, 99, 102, 103, 108, 117 (and 113, 123 before it). Idempotent. Pure ASCII.
+   For the scripts after it: a writer of attendance.SHIFT_ASSIGNMENT should leave exempt people out itself (the trigger
+   refuses the whole statement otherwise), and a redefinition of a procedure listed above starts from this body.
    Apply with: sqlcmd -S <server> -U <login> -C -I -b -d <database> -i docs/124_owner_exemption.sql
    ============================================================================ */
 SET NOCOUNT ON;
@@ -74,7 +92,8 @@ GO
 DECLARE @foreign NVARCHAR(MAX) = NULL;
 SELECT @foreign = STRING_AGG(n.Name, N', ')
 FROM (VALUES (N'hr.EMPLOYEE_EXEMPT_LOG'), (N'hr.tr_EMPLOYEE_EXEMPT_LOG_KeepForever'), (N'hr.usp_Employee_GetExemptIds'),
-             (N'hr.usp_Employee_GetExemptHistory'), (N'hr.usp_Employee_SetExempt')) n(Name)
+             (N'hr.usp_Employee_GetExemptHistory'), (N'hr.usp_Employee_SetExempt'), (N'attendance.trg_ShiftAssignment_NoExempt'),
+             (N'payroll.usp_PayrollRun_DropExemptPayslips')) n(Name)
 WHERE OBJECT_ID(n.Name) IS NOT NULL
   AND CASE WHEN n.Name = N'hr.EMPLOYEE_EXEMPT_LOG'
                THEN IIF(OBJECTPROPERTY(OBJECT_ID(n.Name), 'IsUserTable') = 1 AND COL_LENGTH(n.Name, N'AttendanceDaysRemoved') IS NOT NULL
@@ -103,6 +122,10 @@ INSERT INTO @g (Obj, FromScript, Params, Text1, Text2) VALUES
      N'%IN FORCE ON THAT DAY%', N'%is not one of their working days%'),
  (N'attendance.fn_UnrosteredDays', '108', N'|@FromDate|@ToDate|', N'%UNROSTERED_DAY_DECISION%', N'%IsDismissed%'),
  (N'payroll.fn_RunEmployees', '103', N'|@PayrollRunId|', N'%SettlementOnly%', N'%fn_RunLeavePayouts%'),
+ (N'payroll.usp_PayrollRun_Approve', '103', N'|@PayrollRunId|@ActedByUserId|@AllowEarlyLock|@AsOfDate|',
+     N'%AN ADJUSTMENT IS PAID ONCE%', N'%QA3 PAY-11%'),
+ (N'payroll.usp_PayrollRun_Create', '103', N'|@PeriodYearMonth|@CreatedByUserId|@Notes|@RunType|@AsOfDate|',
+     N'%There is nothing for a supplemental to pay%', N'%QA3 CON-9%'),
  (N'attendance.usp_Roster_AssertEditable', '108', N'|@CallerUserId|@AllowPastInsert|', N'%a generator does not fill it%', N'%fn_MayDecideUnrostered%'),
  (N'attendance.usp_ShiftAssignment_Upsert', '108', N'|@EmployeeId|@WorkDate|@ShiftId|@IsRestDay|@CallerUserId|@Quiet|',
      N'%@AllowPastInsert = 1%', N'%UNROSTERED_DAY_DECISION%'),
@@ -166,11 +189,20 @@ BEGIN
         Note                  NVARCHAR(400) NULL,
         RosterDaysRemoved     INT           NOT NULL CONSTRAINT DF_EMPLOYEE_EXEMPT_LOG_Roster DEFAULT (0),
         AttendanceDaysRemoved INT           NOT NULL CONSTRAINT DF_EMPLOYEE_EXEMPT_LOG_Days DEFAULT (0),
-        AttendanceDaysKept    INT           NOT NULL CONSTRAINT DF_EMPLOYEE_EXEMPT_LOG_Kept DEFAULT (0),
+        RequestsClosed        INT           NOT NULL CONSTRAINT DF_EMPLOYEE_EXEMPT_LOG_Requests DEFAULT (0),  -- corrections removed with their days, open day reports closed
         PayslipsRemoved       INT           NOT NULL CONSTRAINT DF_EMPLOYEE_EXEMPT_LOG_Payslips DEFAULT (0)
     );
     CREATE INDEX IX_EMPLOYEE_EXEMPT_LOG_Employee ON hr.EMPLOYEE_EXEMPT_LOG (EmployeeId, ExemptLogId DESC);
     PRINT 'table hr.EMPLOYEE_EXEMPT_LOG created';
+END
+GO
+/* A database that ran an earlier copy of this script (test databases only: it was never released) has
+   AttendanceDaysKept instead (days kept because of a correction - no day is kept now). The new count is added; the old
+   column keeps its default and is no longer read or written. */
+IF COL_LENGTH('hr.EMPLOYEE_EXEMPT_LOG', 'RequestsClosed') IS NULL
+BEGIN
+    ALTER TABLE hr.EMPLOYEE_EXEMPT_LOG ADD RequestsClosed INT NOT NULL CONSTRAINT DF_EMPLOYEE_EXEMPT_LOG_Requests DEFAULT (0);
+    PRINT 'column hr.EMPLOYEE_EXEMPT_LOG.RequestsClosed added';
 END
 GO
 
@@ -883,6 +915,326 @@ WHERE e.IsExempt = 0                                                    -- scrip
        OR EXISTS (SELECT 1 FROM payroll.fn_RunLeavePayouts(@PayrollRunId) p WHERE p.EmployeeId = e.EmployeeId));
 GO
 
+/* ---------------------------------------------------------------- 7b. a supplemental is made for people who are paid (script 103's body; the change is marked 'script 124') */
+CREATE OR ALTER PROCEDURE payroll.usp_PayrollRun_Create
+    @PeriodYearMonth CHAR(7), @CreatedByUserId INT,
+    @Notes NVARCHAR(500)=NULL, @RunType VARCHAR(12)='Primary',
+    @AsOfDate DATE = NULL      -- script 81: the clock. NULL = today in Beirut; a caller passes a date only to test the rule
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+
+    /* script 78 (BUG-18): an explicit NULL or blank from the API means "the default", i.e. Primary. */
+    SET @RunType = ISNULL(NULLIF(LTRIM(RTRIM(@RunType)), ''), 'Primary');
+
+    IF payroll.fn_UserHasRole(@CreatedByUserId, N'HR') = 0
+       AND payroll.fn_UserHasRole(@CreatedByUserId, N'Admin') = 0
+    BEGIN RAISERROR('Payroll runs are prepared by HR.',16,1); RETURN 1; END
+    IF @RunType NOT IN ('Primary','Supplemental')
+    BEGIN RAISERROR('RunType is Primary or Supplemental.',16,1); RETURN 1; END
+    IF @PeriodYearMonth NOT LIKE '[12][0-9][0-9][0-9]-[01][0-9]' OR TRY_CAST(@PeriodYearMonth + '-01' AS DATE) IS NULL
+    BEGIN RAISERROR('The period must look like 2026-08.',16,1); RETURN 1; END
+
+    DECLARE @Start DATE = CAST(@PeriodYearMonth + '-01' AS DATE);
+    DECLARE @End   DATE = EOMONTH(@Start);
+    DECLARE @Today DATE = ISNULL(@AsOfDate, CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE));
+    DECLARE @UpTo  DATE = CASE WHEN DATEADD(DAY, -1, @Today) < @End THEN DATEADD(DAY, -1, @Today) ELSE @End END;   -- completed days
+    DECLARE @rc INT;
+
+    IF @RunType = 'Primary'
+    BEGIN
+        IF EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN
+                   WHERE PeriodYearMonth=@PeriodYearMonth AND RunType='Primary' AND [Status] <> 'Cancelled')
+        BEGIN
+            DECLARE @P1 CHAR(7)=@PeriodYearMonth;
+            RAISERROR('A primary run for %s already exists. Cancel it first if it must be redone.',16,1,@P1);
+            RETURN 1;
+        END
+        /* script 81: a primary may be created on ANY DAY OF ITS PERIOD - from the 1st on, not before */
+        IF @Start > @Today
+        BEGIN
+            DECLARE @P0 CHAR(7)=@PeriodYearMonth; DECLARE @P0d VARCHAR(10)=CONVERT(VARCHAR(10),@Start,23);
+            RAISERROR('The period %s has not started yet. Its primary run can be created from %s.',16,1,@P0,@P0d);
+            RETURN 1;
+        END
+        EXEC @rc = payroll.usp_PayrollRun_AssertReady @PeriodYearMonth = @PeriodYearMonth, @AsOfDate = @Today;
+        IF @rc <> 0 RETURN 1;
+    END
+    ELSE
+    BEGIN
+        IF EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN
+                   WHERE PeriodYearMonth=@PeriodYearMonth AND RunType='Supplemental' AND [Status] IN ('Draft','Review'))
+        BEGIN RAISERROR('An open supplemental for this period already exists. Finish or cancel it first.',16,1); RETURN 1; END
+        IF NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_ADJUSTMENT adj
+                       WHERE adj.TargetPeriod=@PeriodYearMonth AND adj.AppliedToPayslipId IS NULL
+                         /* script 124: an adjustment of somebody set to "No salary, attendance or roster" is never paid */
+                         AND NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE x WHERE x.EmployeeId = adj.EmployeeId AND x.IsExempt = 1))
+        BEGIN
+            DECLARE @P3 CHAR(7)=@PeriodYearMonth;
+            RAISERROR('No approved, unpaid adjustments target %s. There is nothing for a supplemental to pay.',16,1,@P3);
+            RETURN 1;
+        END
+    END
+
+    DECLARE @Primary CHAR(3) = ISNULL((SELECT SettingValue FROM core.SETTING WHERE SettingKey='PayrollPrimaryCurrency'),'USD');
+    DECLARE @RateType VARCHAR(20) = ISNULL((SELECT SettingValue FROM core.SETTING WHERE SettingKey='PayrollRateType'),'Official');
+
+    BEGIN TRAN;
+    INSERT INTO payroll.PAYROLL_RUN
+        (PeriodYearMonth,PeriodStart,PeriodEnd,PrimaryCurrency,Notes,CreatedByUserId,RunType)
+    VALUES (@PeriodYearMonth,@Start,@End,@Primary,@Notes,@CreatedByUserId,@RunType);
+    DECLARE @RunId INT = SCOPE_IDENTITY();
+
+    ;WITH ccy AS (
+        SELECT DISTINCT CurrencyCode FROM hr.SALARY_COMPONENT WHERE EffectiveTo IS NULL
+        UNION SELECT CurrencyCode FROM workflow.TIP_DISTRIBUTION_AMOUNT
+        UNION SELECT CurrencyCode FROM workflow.EXPENSE_REIMBURSEMENT
+        UNION SELECT CurrencyCode FROM payroll.SALARY_ADVANCE WHERE IsSettled=0
+        UNION SELECT CurrencyCode FROM payroll.PAYROLL_ADJUSTMENT WHERE AppliedToPayslipId IS NULL
+        UNION SELECT @Primary
+    )
+    INSERT INTO payroll.PAYROLL_RUN_RATE
+        (PayrollRunId,FromCurrency,ToCurrency,Rate,RateType,SourceEffectiveDate)
+    SELECT @RunId, c.CurrencyCode, @Primary, x.Rate, x.RateType, x.EffectiveDate
+    FROM ccy c
+    CROSS APPLY (
+        SELECT TOP 1
+               CAST(CASE WHEN er.FromCurrency=c.CurrencyCode THEN er.Rate ELSE 1.0/er.Rate END AS DECIMAL(28,12)) AS Rate,
+               er.RateType, er.EffectiveDate
+        FROM core.EXCHANGE_RATE er
+        WHERE ((er.FromCurrency=c.CurrencyCode AND er.ToCurrency=@Primary)
+            OR (er.FromCurrency=@Primary AND er.ToCurrency=c.CurrencyCode))
+          AND er.RateType=@RateType AND er.EffectiveDate <= @End
+          AND er.Rate > 0                                   -- QA3 CON-9: a rate lost to rounding (0) is never used
+        ORDER BY er.EffectiveDate DESC, er.ExchangeRateId DESC
+    ) x
+    WHERE c.CurrencyCode <> @Primary;
+
+    IF @RunType='Primary'
+    BEGIN
+        DECLARE @NoRate CHAR(3) = (
+            SELECT TOP 1 sc.CurrencyCode FROM hr.SALARY_COMPONENT sc
+            WHERE sc.EffectiveTo IS NULL AND sc.CurrencyCode <> @Primary
+              AND NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN_RATE r
+                              WHERE r.PayrollRunId=@RunId AND r.FromCurrency=sc.CurrencyCode));
+        IF @NoRate IS NOT NULL
+        BEGIN
+            ROLLBACK TRAN;
+            DECLARE @P4 CHAR(3)=@NoRate; DECLARE @P5 VARCHAR(20)=@RateType;
+            RAISERROR('No %s rate of type %s is on file. Add the rate, then create the run.',16,1,@P4,@P5);
+            RETURN 1;
+        END
+    END
+
+    INSERT INTO payroll.PAYROLL_RUN_EVENT (PayrollRunId,[Action],ActedByUserId,Detail)
+    VALUES (@RunId,'Created',@CreatedByUserId,
+            CONCAT(@RunType,N' run for ',@PeriodYearMonth,N', rates read as of the period end (re-read while Draft, frozen from Review)',
+                   CASE WHEN @RunType='Primary' AND @UpTo < @End
+                        THEN CONCAT(N'; created on ',CONVERT(NVARCHAR(10),@Today,23),N', attendance checked up to ',CONVERT(NVARCHAR(10),@UpTo,23)) ELSE N'' END));
+    COMMIT TRAN;
+
+    SELECT @RunId AS PayrollRunId, @PeriodYearMonth AS PeriodYearMonth,
+           'Draft' AS [Status], @Primary AS PrimaryCurrency, @RunType AS RunType;
+END;
+GO
+
+/* ---------------------------------------------------------------- 7c. a run that pays an exempt person is never locked (script 103's body; the change is marked 'script 124') */
+CREATE OR ALTER PROCEDURE payroll.usp_PayrollRun_Approve
+    @PayrollRunId INT, @ActedByUserId INT,
+    @AllowEarlyLock BIT = 0,    -- QA3 PAY-3: the Owner explicitly locks a primary before its period is over
+    @AsOfDate DATE = NULL       -- the clock. NULL = today in Beirut; a caller passes a date only to test the rule
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+
+    IF payroll.fn_UserHasRole(@ActedByUserId, N'Owner') = 0
+    BEGIN RAISERROR('Only the Owner approves and locks a payroll run.',16,1); RETURN 1; END
+
+    DECLARE @S VARCHAR(12), @Gen DATETIME2, @Type VARCHAR(12), @Period CHAR(7), @End DATE, @GenUpTo DATE;
+    SELECT @S=[Status], @Gen=GeneratedAt, @Type=RunType, @Period=PeriodYearMonth, @End=PeriodEnd, @GenUpTo=GeneratedUpTo
+    FROM payroll.PAYROLL_RUN WHERE PayrollRunId=@PayrollRunId;
+    IF @S IS NULL BEGIN RAISERROR('No such payroll run.',16,1); RETURN 1; END
+    IF @S = 'Approved' BEGIN RAISERROR('This run is already approved and locked.',16,1); RETURN 1; END
+    IF @S <> 'Review'
+    BEGIN RAISERROR('A run is approved from Review - HR sends it there once the figures are ready.',16,1); RETURN 1; END
+    IF @Gen IS NULL
+    BEGIN RAISERROR('Nothing has been generated - there is nothing to approve.',16,1); RETURN 1; END
+
+    /* script 124: NOBODY SET TO "No salary, attendance or roster" IS PAID. A primary run never gives them a payslip
+       (fn_RunEmployees), and the API takes theirs out of a supplemental right after production's generator
+       (usp_PayrollRun_DropExemptPayslips). A run that still holds one - generated outside the application, or before
+       the setting was turned on - is never locked, whatever its type. */
+    DECLARE @ExemptNames NVARCHAR(400) = (
+        SELECT LEFT(STRING_AGG(CAST(ps.EmployeeName AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY ps.EmployeeName), 300)
+        FROM payroll.PAYSLIP ps
+        JOIN hr.EMPLOYEE e ON e.EmployeeId = ps.EmployeeId AND e.IsExempt = 1
+        WHERE ps.PayrollRunId = @PayrollRunId);
+    IF @ExemptNames IS NOT NULL
+    BEGIN
+        RAISERROR(N'This run pays somebody set to "No salary, attendance or roster" (%s). Regenerate the run, then approve it.', 16, 1, @ExemptNames);
+        RETURN 1;
+    END
+
+    /* script 81: AN ADJUSTMENT IS PAID ONCE - consumed by another run's payslip, or (for a primary) held by an open
+       supplemental. QA3: or no longer there at all (its request was taken back after the run was generated). */
+    DECLARE @Twice INT = (
+        SELECT COUNT(DISTINCT adj.PayrollAdjustmentId)
+        FROM payroll.PAYSLIP_LINE l
+        JOIN payroll.PAYSLIP ps ON ps.PayslipId=l.PayslipId AND ps.PayrollRunId=@PayrollRunId
+        JOIN payroll.PAYROLL_ADJUSTMENT adj ON adj.PayrollAdjustmentId=l.SourceId
+        WHERE l.SourceType='Adjustment'
+          AND (   EXISTS (SELECT 1 FROM payroll.PAYSLIP paid
+                          WHERE paid.PayslipId=adj.AppliedToPayslipId AND paid.PayrollRunId<>@PayrollRunId)
+               OR (@Type='Primary' AND EXISTS (
+                          SELECT 1 FROM payroll.PAYSLIP_LINE sl
+                          JOIN payroll.PAYSLIP sp ON sp.PayslipId=sl.PayslipId
+                          JOIN payroll.PAYROLL_RUN sr ON sr.PayrollRunId=sp.PayrollRunId
+                          WHERE sl.SourceType='Adjustment' AND sl.SourceId=adj.PayrollAdjustmentId
+                            AND sr.PayrollRunId<>@PayrollRunId
+                            AND sr.RunType='Supplemental' AND sr.[Status] IN ('Draft','Review')))));
+    IF @Twice > 0
+    BEGIN
+        RAISERROR('This run carries %d adjustment(s) that a supplemental run pays. Regenerate the run so each adjustment is paid once, then approve it.',16,1,@Twice);
+        RETURN 1;
+    END
+    DECLARE @Gone INT = (
+        SELECT COUNT(DISTINCT l.SourceId)
+        FROM payroll.PAYSLIP_LINE l
+        JOIN payroll.PAYSLIP ps ON ps.PayslipId=l.PayslipId AND ps.PayrollRunId=@PayrollRunId
+        WHERE l.SourceType='Adjustment'
+          AND NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_ADJUSTMENT adj WHERE adj.PayrollAdjustmentId=l.SourceId));
+    IF @Gone > 0
+    BEGIN
+        RAISERROR('This run pays %d adjustment(s) that no longer exist (the request was taken back). Regenerate the run, then approve it.',16,1,@Gone);
+        RETURN 1;
+    END
+
+    DECLARE @Today DATE = ISNULL(@AsOfDate, CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE));
+    DECLARE @Early BIT = 0, @rc INT;
+    IF @Type = 'Primary'
+    BEGIN
+        /* QA3 PAY-3: a primary is locked once its last day is over. Before that, only by the Owner's explicit early lock -
+           whatever happens after the run's attendance cut-off is then not paid by it (and the month counts as paid). */
+        IF @Today <= @End
+        BEGIN
+            IF ISNULL(@AllowEarlyLock, 0) = 0
+            BEGIN
+                DECLARE @EndText VARCHAR(10) = CONVERT(VARCHAR(10), @End, 23),
+                        @NextText VARCHAR(10) = CONVERT(VARCHAR(10), DATEADD(DAY, 1, @End), 23),
+                        @CutText VARCHAR(10) = CONVERT(VARCHAR(10), ISNULL(@GenUpTo, DATEADD(DAY, -1, @Today)), 23);
+                RAISERROR('The period %s runs until %s; it can be locked from %s. Locking it now is an EARLY LOCK, the Owner''s choice: the days after %s are paid as scheduled, and absences, overtime, holiday work and tips dated after that day, or anything entered for the month later, will not be paid by this run.',16,1,@Period,@EndText,@NextText,@CutText);
+                RETURN 1;
+            END
+            SET @Early = 1;
+        END
+
+        /* QA3 PAY-4: the readiness gate of Create and Generate, asked once more for the completed days */
+        EXEC @rc = payroll.usp_PayrollRun_AssertReady @PeriodYearMonth = @Period, @AsOfDate = @Today;
+        IF @rc <> 0 RETURN 1;
+
+        /* QA3 PAY-5 / REL-3 / ATT-11: nothing the payslips were computed from may have changed since they were generated */
+        DECLARE @StaleN INT, @StaleWhat NVARCHAR(1000);
+        ;WITH st AS (SELECT DISTINCT EmployeeId, EmployeeName, Source FROM payroll.fn_RunStaleness(@PayrollRunId)),
+              per AS (SELECT EmployeeId, EmployeeName, STRING_AGG(CAST(Source AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY Source) AS Sources
+                      FROM st GROUP BY EmployeeId, EmployeeName)
+        SELECT @StaleN = COUNT(*),
+               @StaleWhat = LEFT(STRING_AGG(CAST(CONCAT(ISNULL(EmployeeName, N'the run'), N': ', Sources) AS NVARCHAR(MAX)), N'; ')
+                                 WITHIN GROUP (ORDER BY EmployeeName), 900)
+        FROM per;
+        IF @StaleN > 0
+        BEGIN
+            RAISERROR(N'This run is out of date: what %d payslip(s) were computed from changed after it was generated (%s). Regenerate the run, check it, then approve it.',16,1,@StaleN,@StaleWhat);
+            RETURN 1;
+        END
+    END
+
+    BEGIN TRAN;
+    /* QA3 PAY-11: the FIRST statement claims the run - only from Review and only as it was checked above. A second approval
+       (or a regenerate or cancel in between) finds no row and changes nothing. */
+    UPDATE payroll.PAYROLL_RUN
+    SET [Status]='Approved', ApprovedByUserId=@ActedByUserId,
+        ApprovedAt=SYSUTCDATETIME(), LockedAt=SYSUTCDATETIME(),
+        LockedEarly = CASE WHEN @Early = 1 THEN CAST(1 AS BIT) ELSE NULL END
+    WHERE PayrollRunId=@PayrollRunId AND [Status]='Review' AND GeneratedAt=@Gen;
+    IF @@ROWCOUNT <> 1
+    BEGIN
+        ROLLBACK TRAN;
+        RAISERROR('This run changed while it was being approved - approved, regenerated or cancelled by someone else. Open it again.',16,1);
+        RETURN 1;
+    END
+
+    UPDATE er SET ReimbursedInPayrollAt=SYSUTCDATETIME()
+    FROM workflow.EXPENSE_REIMBURSEMENT er
+    WHERE er.ReimbursedInPayrollAt IS NULL
+      AND EXISTS (SELECT 1 FROM payroll.PAYSLIP_LINE l
+                  JOIN payroll.PAYSLIP ps ON ps.PayslipId=l.PayslipId
+                  WHERE ps.PayrollRunId=@PayrollRunId
+                    AND l.SourceType='Expense' AND l.SourceId=er.ExpenseReimbursementId);
+
+    UPDATE a SET RemainingAmount = a.RemainingAmount - d.Deducted,
+                 IsSettled = IIF(a.RemainingAmount - d.Deducted <= 0, 1, 0)
+    FROM payroll.SALARY_ADVANCE a
+    JOIN (SELECT l.SourceId, SUM(l.Amount) AS Deducted
+          FROM payroll.PAYSLIP_LINE l
+          JOIN payroll.PAYSLIP ps ON ps.PayslipId=l.PayslipId
+          WHERE ps.PayrollRunId=@PayrollRunId AND l.SourceType='Advance'
+          GROUP BY l.SourceId) d ON d.SourceId=a.SalaryAdvanceId;
+
+    UPDATE adj SET AppliedToPayslipId = l.PayslipId
+    FROM payroll.PAYROLL_ADJUSTMENT adj
+    JOIN (SELECT l2.SourceId, MIN(l2.PayslipId) AS PayslipId
+          FROM payroll.PAYSLIP_LINE l2
+          JOIN payroll.PAYSLIP ps2 ON ps2.PayslipId=l2.PayslipId
+          WHERE ps2.PayrollRunId=@PayrollRunId AND l2.SourceType='Adjustment'
+          GROUP BY l2.SourceId) l ON l.SourceId=adj.PayrollAdjustmentId
+    WHERE adj.AppliedToPayslipId IS NULL;
+
+    /* QA3 PAY-2: the settlement is paid - by this payslip */
+    UPDATE s SET PaidInPayslipId = l.PayslipId
+    FROM workflow.SEPARATION s
+    JOIN (SELECT l2.SourceId, MIN(l2.PayslipId) AS PayslipId
+          FROM payroll.PAYSLIP_LINE l2
+          JOIN payroll.PAYSLIP ps2 ON ps2.PayslipId=l2.PayslipId
+          WHERE ps2.PayrollRunId=@PayrollRunId AND l2.SourceType='Separation'
+          GROUP BY l2.SourceId) l ON l.SourceId=s.SeparationId
+    WHERE s.PaidInPayslipId IS NULL;
+
+    /* QA3 REL-14 / LEV-8: the leave balance paid (or recovered) on termination - by the payout line, or by the separation
+       settlement's unused-leave line - is SETTLED in the ledger, per type, as of the termination date: the balance reads 0,
+       so a moved termination date (or a later employment of the same person) never pays it twice */
+    INSERT INTO hr.LEAVE_LEDGER (EmployeeId, LeaveTypeId, PeriodYearMonth, MovementType, LeaveRequestId, Days, EffectiveDate, Note, CreatedBy, SourceType, SourceRef)
+    SELECT e.EmployeeId, b.LeaveTypeId, CONVERT(CHAR(7), e.TerminationDate, 23), 'Adjustment', NULL, -b.Balance, e.TerminationDate,
+           CONCAT(N'Leave balance settled on termination (payroll ', @Period, N', payslip ', ps.PayslipId, N').'), @ActedByUserId, 'TerminationPayout', ps.PayslipId
+    FROM payroll.PAYSLIP ps
+    JOIN hr.EMPLOYEE e ON e.EmployeeId=ps.EmployeeId AND e.TerminationDate IS NOT NULL
+    CROSS APPLY (SELECT l.LeaveTypeId, CAST(SUM(l.Days) AS DECIMAL(9,2)) AS Balance
+                 FROM hr.LEAVE_LEDGER l
+                 JOIN hr.LEAVE_TYPE lt ON lt.LeaveTypeId=l.LeaveTypeId AND lt.IsPaid=1
+                 WHERE l.EmployeeId=e.EmployeeId AND l.EffectiveDate <= e.TerminationDate
+                   AND EXISTS (SELECT 1 FROM hr.LEAVE_ACCRUAL_TIER t WHERE t.LeaveTypeId=l.LeaveTypeId)
+                 GROUP BY l.LeaveTypeId) b
+    WHERE ps.PayrollRunId=@PayrollRunId
+      AND EXISTS (SELECT 1 FROM payroll.PAYSLIP_LINE pl
+                  LEFT JOIN hr.COMPONENT_TYPE pc ON pc.ComponentTypeId=pl.ComponentTypeId
+                  WHERE pl.PayslipId=ps.PayslipId
+                    AND (pl.SourceType='LeavePayout' OR (pl.SourceType='Separation' AND pc.SystemCode='UNUSED_LEAVE')))
+      AND b.Balance <> 0
+      AND NOT EXISTS (SELECT 1 FROM hr.LEAVE_LEDGER z WHERE z.SourceType='TerminationPayout' AND z.SourceRef=ps.PayslipId AND z.LeaveTypeId=b.LeaveTypeId);
+
+    INSERT INTO payroll.PAYROLL_RUN_EVENT (PayrollRunId,[Action],ActedByUserId,Detail)
+    VALUES (@PayrollRunId,'Approved',@ActedByUserId,
+            CONCAT(N'Locked by the Owner; expenses stamped, advances reduced, adjustments applied, settlements stamped, leave payouts settled in the ledger',
+                   CASE WHEN @Early = 1
+                        THEN CONCAT(N'; EARLY LOCK on ', CONVERT(NVARCHAR(10), @Today, 23), N': days after ',
+                                    CONVERT(NVARCHAR(10), ISNULL(@GenUpTo, DATEADD(DAY, -1, @Today)), 23), N' paid as scheduled')
+                        ELSE N'' END));
+    COMMIT TRAN;
+
+    SELECT @PayrollRunId AS PayrollRunId, 'Approved' AS [Status],
+           (SELECT LockedAt FROM payroll.PAYROLL_RUN WHERE PayrollRunId=@PayrollRunId) AS LockedAt;
+END;
+GO
+
 /* ---------------------------------------------------------------- 8. the guard of every roster writer: no roster for an exempt person (script 108's body; the change is marked 'script 124') */
 CREATE OR ALTER PROCEDURE attendance.usp_Roster_AssertEditable
     @CallerUserId    INT = NULL,
@@ -902,20 +1254,15 @@ BEGIN
 
     /* script 124: nobody set to "No salary, attendance or roster" (hr.EMPLOYEE.IsExempt) is rostered. The three
        generators (GenerateRange, CopyPeriod, ApplyPattern) insert from their #roster_plan AFTER this guard: an exempt
-       person is taken out of the plan here, so a generator skips them. Any other writer is refused by name. */
+       person is taken out of the plan here, so a generator skips them. Nothing is refused here: this guard cannot tell
+       a removal from an addition, and removing a stray row of theirs must pass. Adding or changing a row of theirs is
+       refused by the table's trigger (attendance.trg_ShiftAssignment_NoExempt, by name), after the checks below - so
+       somebody out of scope hears only that. */
     IF OBJECT_ID('tempdb..#roster_plan') IS NOT NULL
     BEGIN
         DELETE p FROM #roster_plan p JOIN hr.EMPLOYEE e ON e.EmployeeId = p.EmployeeId WHERE e.IsExempt = 1;
         DELETE c FROM #roster_change c JOIN hr.EMPLOYEE e ON e.EmployeeId = c.EmployeeId WHERE e.IsExempt = 1;
         IF NOT EXISTS (SELECT 1 FROM #roster_change) RETURN 0;
-    END
-    DECLARE @ExemptName NVARCHAR(150) = (SELECT TOP 1 e.FullName FROM #roster_change c
-                                         JOIN hr.EMPLOYEE e ON e.EmployeeId = c.EmployeeId
-                                         WHERE e.IsExempt = 1 ORDER BY e.FullName);
-    IF @ExemptName IS NOT NULL
-    BEGIN
-        RAISERROR(N'%s has no roster: the employee is set to "No salary, attendance or roster".', 16, 1, @ExemptName);
-        RETURN 1;
     END
 
     /* 102 (ROS-14): whose roster this caller may change */
@@ -1027,14 +1374,6 @@ BEGIN
     IF @ShiftId IS NULL AND @IsRestDay = 0
     BEGIN RAISERROR('Choose a shift, or mark the day as a rest day.', 16, 1); RETURN 1; END
 
-    /* script 124: nobody set to "No salary, attendance or roster" is rostered */
-    SELECT @Name = FullName FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId AND IsExempt = 1;
-    IF @Name IS NOT NULL
-    BEGIN
-        RAISERROR(N'%s has no roster: the employee is set to "No salary, attendance or roster".', 16, 1, @Name);
-        RETURN 1;
-    END
-
     /* 102 (ROS-1): nobody is rostered outside their employment */
     SELECT @Name = FullName, @Hire = HireDate, @Term = TerminationDate FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId;
     IF @Name IS NOT NULL AND (@WorkDate < @Hire OR @WorkDate > @Term)
@@ -1083,6 +1422,15 @@ BEGIN
     EXEC @rc = attendance.usp_Roster_AssertEditable @CallerUserId = @CallerUserId, @AllowPastInsert = 1;
     DROP TABLE #roster_change;
     IF @rc <> 0 RETURN 1;
+
+    /* script 124: nobody set to "No salary, attendance or roster" is rostered. Asked after the guard, so a caller who
+       may not plan this person's branch is told only that (the table's trigger refuses any other writer the same way). */
+    SET @Name = (SELECT FullName FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId AND IsExempt = 1);
+    IF @Name IS NOT NULL
+    BEGIN
+        RAISERROR(N'%s has no roster: the employee is set to "No salary, attendance or roster".', 16, 1, @Name);
+        RETURN 1;
+    END
 
     DECLARE @Inserted BIT = 0;
     IF EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT
@@ -1133,6 +1481,40 @@ BEGIN
         SELECT ShiftAssignmentId FROM attendance.SHIFT_ASSIGNMENT
         WHERE EmployeeId = @EmployeeId AND WorkDate = @WorkDate;
     RETURN 0;
+END;
+GO
+
+/* ---------------------------------------------------------------- 9b. the roster table itself: no row is added for an exempt person, whoever writes it (NEW) */
+/* Every roster writer of the repository goes through usp_Roster_AssertEditable, but not every writer has to (a rebuild
+   from attendance, a swap, a test or an import writes the table directly). This trigger is the last word: a statement
+   that adds a row for somebody set to "No salary, attendance or roster", or moves a row to them, or changes the shift
+   or the day of one of theirs, is refused as a whole, by name. Removing a row always passes (a clean-up, the Roster
+   page's delete), and so does an update that changes nothing that matters (the change-stamp trigger's ModifiedUtc).
+   The person is read in the writer's transaction: while hr.usp_Employee_SetExempt is turning the setting on, the
+   read waits for it, so a generator cannot slip a row in after the clean-up. THROW, not RAISERROR: inside a trigger
+   it ends the statement and rolls the caller's transaction back, and the API shows the first sentence (50000). */
+CREATE OR ALTER TRIGGER attendance.trg_ShiftAssignment_NoExempt
+ON attendance.SHIFT_ASSIGNMENT
+AFTER INSERT, UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    /* script 124 */
+    IF NOT EXISTS (SELECT 1 FROM inserted) RETURN;
+    DECLARE @Name NVARCHAR(150) = (
+        SELECT TOP 1 e.FullName
+        FROM inserted i
+        JOIN hr.EMPLOYEE e ON e.EmployeeId = i.EmployeeId AND e.IsExempt = 1
+        LEFT JOIN deleted d ON d.ShiftAssignmentId = i.ShiftAssignmentId
+        WHERE d.ShiftAssignmentId IS NULL
+           OR i.EmployeeId <> d.EmployeeId
+           OR i.WorkDate <> d.WorkDate
+           OR ISNULL(i.ShiftId, -1) <> ISNULL(d.ShiftId, -1)
+           OR i.IsRestDay <> d.IsRestDay
+        ORDER BY e.FullName);
+    IF @Name IS NULL RETURN;
+    DECLARE @msg NVARCHAR(400) = CONCAT(@Name, N' has no roster: the employee is set to "No salary, attendance or roster".');
+    THROW 50000, @msg, 1;
 END;
 GO
 
@@ -1214,8 +1596,8 @@ AS BEGIN SET NOCOUNT ON;
     SELECT @SeesAll = SeesAll, @CallerEmp = CallerEmployeeId FROM hr.fn_CallerScope(@CallerUserId);
     SELECT e.EmployeeId, e.FullName, e.NationalId, e.NssfNumber, e.HireDate, e.TerminationDate,
            e.ApprovalTier,
-           e.IsExempt,                                                     -- script 124: the list's badge; the roster hides them
-           b.Name AS Branch, d.Name AS Department, p.Title AS Position
+           b.Name AS Branch, d.Name AS Department, p.Title AS Position,
+           e.IsExempt                                                      -- script 124 (appended: a reader by position keeps its columns): the list's badge; the roster hides them
     FROM hr.EMPLOYEE e
     JOIN hr.BRANCH b     ON b.BranchId = e.BranchId
     JOIN hr.DEPARTMENT d ON d.DepartmentId = e.DepartmentId
@@ -1730,9 +2112,9 @@ BEGIN
 END;
 GO
 
-/* ==================================== 12. the three procedures of the setting ==================================== */
+/* ==================================== 12. the procedures of the setting ==================================== */
 /* Who is set to "No salary, attendance or roster": the API leaves them out of the procedures it does not redefine
-   (the stale unnumbered monthly summaries and reports). */
+   (the stale unnumbered monthly summaries and reports, production's raw punch list, other scripts' markers). */
 CREATE OR ALTER PROCEDURE hr.usp_Employee_GetExemptIds
 AS
 BEGIN
@@ -1751,7 +2133,7 @@ BEGIN
     /* script 124 */
     SELECT l.ExemptLogId, l.EmployeeId, l.IsExempt, l.ChangedAtUtc, l.ChangedByUserId,
            COALESCE(ce.FullName, u.Username) AS ChangedByName,
-           l.Note, l.RosterDaysRemoved, l.AttendanceDaysRemoved, l.AttendanceDaysKept, l.PayslipsRemoved
+           l.Note, l.RosterDaysRemoved, l.AttendanceDaysRemoved, l.RequestsClosed, l.PayslipsRemoved
     FROM hr.EMPLOYEE_EXEMPT_LOG l
     LEFT JOIN security.[USER] u ON u.UserId = l.ChangedByUserId
     OUTER APPLY (SELECT TOP 1 x.FullName FROM hr.EMPLOYEE x WHERE x.UserId = l.ChangedByUserId ORDER BY x.IsDeleted, x.EmployeeId DESC) ce
@@ -1760,12 +2142,65 @@ BEGIN
 END;
 GO
 
+/* THE SUPPLEMENTAL RUN pays whoever has an unpaid adjustment for its period. Its generator,
+   payroll.usp_PayrollRun_GenerateSupplemental, is production's own (no numbered script defines it, the stand-in
+   database has an approximation), so it is NOT redefined here (trap 13). Instead the API calls this right after it,
+   in the same transaction: the payslips of people set to "No salary, attendance or roster" are taken out of the run
+   (their lines and inputs go with them; an adjustment is not paid, it stays for later). A run that is no longer Draft
+   or Review is left as it is. usp_PayrollRun_Approve refuses a run that still holds such a payslip.
+   One row, as the generators answer: PayrollRunId, PayslipCount, PayslipsWithWarnings (counted as script 117 counts
+   them), and PayslipsRemoved. */
+CREATE OR ALTER PROCEDURE payroll.usp_PayrollRun_DropExemptPayslips
+    @PayrollRunId  INT,
+    @ActedByUserId INT = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    /* script 124 */
+    DECLARE @Status VARCHAR(12) = (SELECT [Status] FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId);
+    IF @Status IS NULL BEGIN RAISERROR('No such payroll run.', 16, 1); RETURN 1; END
+
+    DECLARE @Removed INT = 0;
+    IF @Status IN ('Draft', 'Review')
+    BEGIN
+        DECLARE @slips TABLE (PayslipId INT NOT NULL PRIMARY KEY);
+        BEGIN TRAN;
+        INSERT INTO @slips (PayslipId)
+        SELECT ps.PayslipId
+        FROM payroll.PAYSLIP ps WITH (UPDLOCK, HOLDLOCK)
+        JOIN hr.EMPLOYEE e ON e.EmployeeId = ps.EmployeeId AND e.IsExempt = 1
+        WHERE ps.PayrollRunId = @PayrollRunId;
+        IF EXISTS (SELECT 1 FROM @slips)
+        BEGIN
+            UPDATE adj SET AppliedToPayslipId = NULL
+            FROM payroll.PAYROLL_ADJUSTMENT adj JOIN @slips s ON s.PayslipId = adj.AppliedToPayslipId;
+            DELETE ps FROM payroll.PAYSLIP ps JOIN @slips s ON s.PayslipId = ps.PayslipId;     -- lines and inputs cascade
+            SET @Removed = @@ROWCOUNT;
+            INSERT INTO payroll.PAYROLL_RUN_EVENT (PayrollRunId, [Action], ActedByUserId, Detail)
+            VALUES (@PayrollRunId, 'Generated', @ActedByUserId,
+                    CONCAT(@Removed, N' payslip(s) left out: set to "No salary, attendance or roster"'));
+        END
+        COMMIT TRAN;
+    END
+
+    SELECT @PayrollRunId AS PayrollRunId,
+           (SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @PayrollRunId) AS PayslipCount,
+           (SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @PayrollRunId AND Notes IS NOT NULL AND Notes <> N'') AS PayslipsWithWarnings,
+           @Removed AS PayslipsRemoved;
+    RETURN 0;
+END;
+GO
+
 /* Turns the setting on or off, logs it, and - turning it ON - removes in the same transaction what is not paid yet:
-   roster rows and auto-roster cells, attendance days (a day with a correction request on file stays: the correction
-   points at it), anomalies left without a day, the exit-permission leave posted for the days removed, and the
-   person's payslip in a Draft or Review run (the run then reads out of date: Approve refuses it until it is
+   roster rows and auto-roster cells, EVERY attendance day of an unpaid period with its anomalies and punch pairs, the
+   correction requests on those days (pending or closed: the day they are about is gone), the person's open "wrong day"
+   reports of unpaid periods (closed, with a note), the exit-permission leave posted for the days removed, and the
+   person's payslip in a Draft or Review run (a primary run then reads out of date: Approve refuses it until it is
    regenerated). Raw punches are kept, marked processed. A paid period is never touched. Turning it OFF restores
    nothing. Setting the value it already has changes nothing and logs nothing (Changed = 0).
+   It takes the punch processor's lock (usp_Attendance_ProcessRawLogs) for its transaction, so an hourly or nightly run
+   cannot write a day for the person between the clean-up and the commit; a run in progress is waited for (15 s).
    WHO: EMP_EXEMPT_SET, read from the role tables now; the roles Owner and Admin always may. NULL caller = the system.
    One result row: what was done. */
 CREATE OR ALTER PROCEDURE hr.usp_Employee_SetExempt
@@ -1793,20 +2228,29 @@ BEGIN
     BEGIN RAISERROR('You do not have the permission to change "No salary, attendance or roster".', 16, 1); RETURN 1; END
 
     SET @Note = NULLIF(LTRIM(RTRIM(@Note)), N'');
-    DECLARE @Name NVARCHAR(150), @Was BIT;
-    DECLARE @Roster INT = 0, @Days INT = 0, @Kept INT = 0, @Payslips INT = 0, @Runs INT = 0, @Punches INT = 0;
+    DECLARE @Name NVARCHAR(150), @Was BIT, @lock INT;
+    DECLARE @Roster INT = 0, @Days INT = 0, @Requests INT = 0, @Payslips INT = 0, @Runs INT = 0, @Punches INT = 0;
 
     IF NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId)
     BEGIN RAISERROR('Employee not found.', 16, 1); RETURN 1; END
 
     BEGIN TRAN;
+    /* the punch processor's lock first (the hourly run holds it while it derives days), then the employee row */
+    EXEC @lock = sp_getapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockMode = 'Exclusive',
+                               @LockOwner = 'Transaction', @LockTimeout = 15000;
+    IF @lock < 0
+    BEGIN
+        ROLLBACK TRAN;
+        RAISERROR('Punches are being processed right now. Try again in a minute.', 16, 1);
+        RETURN 1;
+    END
     SELECT @Name = FullName, @Was = IsExempt FROM hr.EMPLOYEE WITH (UPDLOCK, HOLDLOCK) WHERE EmployeeId = @EmployeeId;
 
     IF @Was = @IsExempt
     BEGIN
         COMMIT;
         SELECT @EmployeeId AS EmployeeId, @IsExempt AS IsExempt, CAST(0 AS BIT) AS Changed,
-               0 AS RosterDaysRemoved, 0 AS AttendanceDaysRemoved, 0 AS AttendanceDaysKept, 0 AS PayslipsRemoved,
+               0 AS RosterDaysRemoved, 0 AS AttendanceDaysRemoved, 0 AS RequestsClosed, 0 AS PayslipsRemoved,
                0 AS RunsOutOfDate, 0 AS PunchesSetAside;
         RETURN 0;
     END
@@ -1827,16 +2271,23 @@ BEGIN
                         AND rm.MonthDate = DATEFROMPARTS(YEAR(sa.WorkDate), MONTH(sa.WorkDate), 1)
                         AND rm.BranchId = hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate));
 
-        /* attendance days of unpaid periods; a day carrying a correction request stays (the correction points at it) */
+        /* every attendance day of an unpaid period */
         DECLARE @dayRows TABLE (AttendanceId BIGINT NOT NULL PRIMARY KEY, WorkDate DATE NOT NULL);
         INSERT INTO @dayRows (AttendanceId, WorkDate)
         SELECT a.AttendanceId, a.WorkDate
         FROM attendance.ATTENDANCE_RECORD a
-        WHERE a.EmployeeId = @EmployeeId AND payroll.fn_IsPeriodPaid(a.EmployeeId, a.WorkDate) = 0
-          AND NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_CORRECTION c WHERE c.AttendanceId = a.AttendanceId);
-        SET @Kept = (SELECT COUNT(*) FROM attendance.ATTENDANCE_RECORD a
-                     WHERE a.EmployeeId = @EmployeeId AND payroll.fn_IsPeriodPaid(a.EmployeeId, a.WorkDate) = 0
-                       AND EXISTS (SELECT 1 FROM attendance.ATTENDANCE_CORRECTION c WHERE c.AttendanceId = a.AttendanceId));
+        WHERE a.EmployeeId = @EmployeeId AND payroll.fn_IsPeriodPaid(a.EmployeeId, a.WorkDate) = 0;
+
+        /* the correction requests on those days go first (they point at the day): a pending one can no longer be
+           approved - the person has no attendance - and a closed one is the history of a day that is gone. Counted. */
+        DELETE c FROM attendance.ATTENDANCE_CORRECTION c JOIN @dayRows d ON d.AttendanceId = c.AttendanceId;
+        SET @Requests = @@ROWCOUNT;
+        /* the person's open "wrong day" reports of unpaid periods are answered (nothing is left to correct) */
+        UPDATE attendance.DAY_REPORT
+        SET [Status] = 'Rejected', DecidedByUserId = @CallerUserId, DecidedAtUtc = SYSUTCDATETIME(),
+            DecisionNote = N'Closed: the employee is set to "No salary, attendance or roster".'
+        WHERE EmployeeId = @EmployeeId AND [Status] = 'Open' AND payroll.fn_IsPeriodPaid(EmployeeId, WorkDate) = 0;
+        SET @Requests += @@ROWCOUNT;
 
         DELETE a FROM attendance.ATTENDANCE_RECORD a JOIN @dayRows d ON d.AttendanceId = a.AttendanceId;   -- anomalies and pairs cascade
         SET @Days = @@ROWCOUNT;
@@ -1855,7 +2306,7 @@ BEGIN
         END
         CLOSE day_cur; DEALLOCATE day_cur;
 
-        /* roster rows of unpaid periods (one a kept day still points at stays with it) and the auto-roster's cells */
+        /* roster rows of unpaid periods (a row a stored day still points at - a paid one - stays) and the auto-roster's cells */
         DELETE sa FROM attendance.SHIFT_ASSIGNMENT sa
         WHERE sa.EmployeeId = @EmployeeId AND payroll.fn_IsPeriodPaid(sa.EmployeeId, sa.WorkDate) = 0
           AND NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a WHERE a.ShiftAssignmentId = sa.ShiftAssignmentId);
@@ -1871,7 +2322,7 @@ BEGIN
         UPDATE attendance.RAW_DEVICE_LOG SET IsProcessed = 1 WHERE EmployeeId = @EmployeeId AND IsProcessed = 0;
         SET @Punches = @@ROWCOUNT;
 
-        /* the payslip of an open run (lines and inputs cascade); the run reads out of date until it is regenerated */
+        /* the payslip of an open run (lines and inputs cascade); a primary run reads out of date until it is regenerated */
         DECLARE @slips TABLE (PayslipId INT NOT NULL PRIMARY KEY, PayrollRunId INT NOT NULL);
         INSERT INTO @slips (PayslipId, PayrollRunId)
         SELECT ps.PayslipId, ps.PayrollRunId
@@ -1889,12 +2340,12 @@ BEGIN
     END
 
     INSERT INTO hr.EMPLOYEE_EXEMPT_LOG (EmployeeId, IsExempt, ChangedByUserId, Note, RosterDaysRemoved, AttendanceDaysRemoved,
-                                        AttendanceDaysKept, PayslipsRemoved)
-    VALUES (@EmployeeId, @IsExempt, @CallerUserId, @Note, @Roster, @Days, @Kept, @Payslips);
+                                        RequestsClosed, PayslipsRemoved)
+    VALUES (@EmployeeId, @IsExempt, @CallerUserId, @Note, @Roster, @Days, @Requests, @Payslips);
     COMMIT;
 
     SELECT @EmployeeId AS EmployeeId, @IsExempt AS IsExempt, CAST(1 AS BIT) AS Changed,
-           @Roster AS RosterDaysRemoved, @Days AS AttendanceDaysRemoved, @Kept AS AttendanceDaysKept, @Payslips AS PayslipsRemoved,
+           @Roster AS RosterDaysRemoved, @Days AS AttendanceDaysRemoved, @Requests AS RequestsClosed, @Payslips AS PayslipsRemoved,
            @Runs AS RunsOutOfDate, @Punches AS PunchesSetAside;
     RETURN 0;
 END;

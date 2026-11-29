@@ -20,10 +20,10 @@ public class EmployeeExemptResult
     public bool Changed { get; set; }
     public int RosterDaysRemoved { get; set; }
     public int AttendanceDaysRemoved { get; set; }
-    /// <summary>Attendance days of unpaid periods kept because a correction request points at them (hidden like the rest).</summary>
-    public int AttendanceDaysKept { get; set; }
+    /// <summary>Correction requests removed with their days (pending or closed) plus the person's open "wrong day" reports closed.</summary>
+    public int RequestsClosed { get; set; }
     public int PayslipsRemoved { get; set; }
-    /// <summary>Draft or Review runs that lost the person's payslip: they read "out of date" until regenerated.</summary>
+    /// <summary>Draft or Review runs that lost the person's payslip: a primary one reads "out of date" until regenerated.</summary>
     public int RunsOutOfDate { get; set; }
     /// <summary>Punches not processed yet, marked processed (they stay stored and never make a day).</summary>
     public int PunchesSetAside { get; set; }
@@ -43,6 +43,6 @@ public class EmployeeExemptChange
     public string? Note { get; set; }
     public int RosterDaysRemoved { get; set; }
     public int AttendanceDaysRemoved { get; set; }
-    public int AttendanceDaysKept { get; set; }
+    public int RequestsClosed { get; set; }
     public int PayslipsRemoved { get; set; }
 }
