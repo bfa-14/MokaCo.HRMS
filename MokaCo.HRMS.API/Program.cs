@@ -28,6 +28,7 @@ using MokaCo.HRMS.Services.Attendance;
 using MokaCo.HRMS.Services.Report;
 using MokaCo.HRMS.Services.Workflow;
 using MokaCo.HRMS.Services.Payroll;
+using MokaCo.HRMS.Services.Payroll.Sis;
 using MokaCo.HRMS.Services.Booking;
 using MokaCo.HRMS.Services.Booking.Payments;
 using MokaCo.HRMS.Api.Hubs;
@@ -280,6 +281,23 @@ builder.Services.AddScoped<IWorkflowSupportService, WorkflowSupportService>();
 
 // --- DI: services (Payroll) ---
 builder.Services.AddScoped<IPayrollService, PayrollService>();
+
+// SCRIPT 127: EACH APPROVED PAYROLL RUN POSTED TO THE SIS EXPENSES, through SIS's web API as a SIS user of our own. The
+// SIS user's password is encrypted like the gateways' keys (GatewayKeyProtector, registered below). The approval only
+// QUEUES the run (a singleton: the approval and the worker must share it); SisPostingWorker posts it in the background.
+// The HTTP client follows the server's proxy settings (HTTPS_PROXY) like every other; its headers carry the SIS token,
+// so they are redacted from the logs.
+builder.Services.AddHttpClient(SisLinkDefaults.HttpClientName,
+        client => client.Timeout = SisLinkDefaults.Timeout)
+    .RedactLoggedHeaders(_ => true);
+builder.Services.AddSingleton(new SisServerFacts(builder.Environment.IsProduction()));
+builder.Services.AddSingleton<ISisPostingQueue, SisPostingQueue>();
+builder.Services.AddSingleton<ISisClientFactory, SisClientFactory>();
+builder.Services.AddScoped<ISisLinkRepository, SisLinkRepository>();
+builder.Services.AddScoped<SisLinkReader>();
+builder.Services.AddScoped<ISisLinkService, SisLinkService>();
+builder.Services.AddScoped<ISisPostingService, SisPostingService>();
+builder.Services.AddHostedService<SisPostingWorker>();
 
 // --- DI: services (Booking) ---
 builder.Services.AddScoped<IRoomService, RoomService>();
