@@ -265,11 +265,11 @@ public class PayrollRepository : IPayrollRepository
         return await SendToReviewAsync(db, null, payrollRunId, actedByUserId);
     }
 
-    /// <summary>Script 129: production's send to review behind the checks Approve makes (a run out of date is refused).</summary>
+    /// <summary>Script 130: production's send to review behind the checks Approve makes (a run out of date is refused).</summary>
     public const string SendToReviewCheckedProcedure = "payroll.usp_PayrollRun_SendToReviewChecked";
 
     /// <summary>
-    /// Sends a draft to review on an open connection (public so a test can run it inside its own transaction). SCRIPT 129:
+    /// Sends a draft to review on an open connection (public so a test can run it inside its own transaction). SCRIPT 130:
     /// through payroll.usp_PayrollRun_SendToReviewChecked, which refuses a run that reads out of date (a change saved after
     /// the last generation, what the payslips were computed from) before calling production's procedure; a database
     /// without the script gets production's procedure itself, as before. Comparing every payslip's inputs takes the
@@ -771,7 +771,7 @@ ORDER BY Category, Name;";
         }
     }
 
-    /// <summary>Script 129: the run's people (none for a supplemental); Available = false without the script.</summary>
+    /// <summary>Script 130: the run's people (none for a supplemental); Available = false without the script.</summary>
     public async Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId)
     {
         using var db = _factory.Create();

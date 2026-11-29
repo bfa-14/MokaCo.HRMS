@@ -1,12 +1,13 @@
-/* Script 129 - script 128 polished: the readiness counts of each person a run pays (attendance.fn_PayrollReadinessByPerson,
+/* Script 130 - script 128 polished: the readiness counts of each person a run pays (attendance.fn_PayrollReadinessByPerson,
    payroll.usp_PayBasis_GetPeople), a person's basis set before the first Generate, the readiness refusal for a run naming
    the people paid by attendance who hold it back (and Create's sentence unchanged), a run that reads out of date not sent
    to review (payroll.usp_PayrollRun_SendToReviewChecked: a change saved after the last generation, a payslip's inputs
    changed), a current run sent, and Approve's sentence for a run regenerated after the Owner's list was read.
-   Runs on a dev database with scripts 124-129 applied, in transactions that are rolled back; months of 2099, the
+   Runs on a dev database with scripts 124-130 applied (the stand-in, or a copy of the live server: production's send to
+   review is the live text there, called and never changed), in transactions that are rolled back; months of 2099, the
    procedures' clock injected; its own NSSF / tax / rate / settings (those of 11_pay_basis).
    The refusals of a block come LAST where they could leave the transaction uncommittable (trap 21); the readiness gate and
-   129's send to review refuse before any transaction, so they can follow one another - called with a plain EXEC: an
+   130's send to review refuse before any transaction, so they can follow one another - called with a plain EXEC: an
    error inside INSERT ... EXEC leaves the caller's transaction uncommittable.
    sqlcmd -I -b -i tests/qa3/payroll/13_pay_basis_polish.sql   ->  prints 'ok 13_pay_basis_polish' */
 SET NOCOUNT ON;
@@ -70,7 +71,7 @@ BEGIN TRAN;
 EXEC #qa3_13_setup @P1 OUTPUT, @P2 OUTPUT, @Hr OUTPUT, @Owner OUTPUT;
 
 /* 1. created on full salary while P1's month is not ready: each person's counts, whatever their basis */
-INSERT INTO @c EXEC payroll.usp_PayBasis_CreateRun @PeriodYearMonth = '2099-03', @CreatedByUserId = @Hr, @Notes = N'QA3 129',
+INSERT INTO @c EXEC payroll.usp_PayBasis_CreateRun @PeriodYearMonth = '2099-03', @CreatedByUserId = @Hr, @Notes = N'QA3 130',
                                                     @Reason = N'The device was down in March', @AsOfDate = '2099-04-02';
 SET @Run = (SELECT PayrollRunId FROM @c);
 IF (SELECT CONCAT(Basis, '|', IsOwn, '|', OpenAnomalies, '|', UndecidedAnomalies, '|', PendingCorrections, '|', IsReady, '|', CountedUpTo)
@@ -124,7 +125,7 @@ IF EXISTS (SELECT 1 FROM payroll.fn_RunStaleness(@Run))
        WHERE p.EmployeeId IN (@P1, @P2)) <> 2
     BEGIN SET @fails += 1; RAISERROR('13 A4: after Generate the run is out of date, or the people do not name their payslips.', 16, 1); END
 
-/* 5. P2 set to attendance after the generation: send to review refuses the change saved after it (a run of 129) */
+/* 5. P2 set to attendance after the generation: send to review refuses the change saved after it (a run of 130) */
 DELETE FROM @r;
 INSERT INTO @r EXEC payroll.usp_PayBasis_SetEmployee @PayrollRunId = @Run, @EmployeeId = @P2, @Basis = 'Attendance', @Reason = N'P2 too', @ActedByUserId = @Hr;
 SET @x = NULL;
@@ -156,17 +157,17 @@ IF (SELECT CONCAT(PayrollRunId, '|', [Status]) FROM @s) <> CONCAT(@Run, '|Review
    OR NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN_EVENT WHERE PayrollRunId = @Run AND [Action] = 'Review')
     BEGIN SET @fails += 1; RAISERROR('13 A7: a current run was not sent to review.', 16, 1); END
 
-/* 8. production's refusals pass through: a run in review is not a draft */
+/* 8. production's refusals pass through: a run in review is not a draft (the stand-in's words, or the live server's) */
 SET @x = NULL;
 BEGIN TRY EXEC payroll.usp_PayrollRun_SendToReviewChecked @PayrollRunId = @Run, @ActedByUserId = @Hr; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
-IF @x IS NULL OR @x <> N'A run is sent to review from Draft - this one is not a draft any more.'
+IF @x IS NULL OR @x NOT IN (N'A run is sent to review from Draft - this one is not a draft any more.', N'Only a draft goes to review.')
     BEGIN SET @fails += 1; RAISERROR('13 A8: production''s refusal did not pass through (%s).', 16, 1, @x); END
 
-/* 9. none of 129's objects is on 126's list of what does not follow the Owner and Admin rule */
+/* 9. none of 130's objects is on 126's list of what does not follow the Owner and Admin rule */
 IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() p
            WHERE p.Name IN (N'attendance.fn_PayrollReadinessByPerson', N'payroll.usp_PayBasis_GetPeople', N'payroll.usp_PayrollRun_SendToReviewChecked',
                             N'payroll.usp_PayrollRun_AssertReady', N'payroll.usp_PayrollRun_Approve'))
-    BEGIN SET @fails += 1; RAISERROR('13 A9: a 129 object is on security.fn_FullAccess_Pending().', 16, 1); END
+    BEGIN SET @fails += 1; RAISERROR('13 A9: a 130 object is on security.fn_FullAccess_Pending().', 16, 1); END
 
 /* 10. LAST: Approve with a generation other than the one shown says only what is known */
 SET @Gen = (SELECT GeneratedAt FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @Run);
@@ -186,10 +187,10 @@ BEGIN TRAN;
 SET @Hr = (SELECT TOP 1 UserId FROM security.[USER] u WHERE payroll.fn_UserHasRole(u.UserId, N'HR') = 1 ORDER BY UserId);
 SET @E = (SELECT TOP 1 EmployeeId FROM hr.EMPLOYEE WHERE IsDeleted = 0 AND IsExempt = 0 ORDER BY EmployeeId);
 INSERT INTO payroll.PAYROLL_RUN (PeriodYearMonth, PeriodStart, PeriodEnd, PrimaryCurrency, Notes, CreatedByUserId, RunType, GeneratedAt)
-VALUES ('2099-10', '2099-10-01', '2099-10-31', 'USD', N'QA3 129 supplemental', @Hr, 'Supplemental', DATEADD(MINUTE, -5, SYSUTCDATETIME()));
+VALUES ('2099-10', '2099-10-01', '2099-10-31', 'USD', N'QA3 130 supplemental', @Hr, 'Supplemental', DATEADD(MINUTE, -5, SYSUTCDATETIME()));
 SET @Run = SCOPE_IDENTITY();
 INSERT INTO payroll.PAYROLL_EDIT_LOG (PayrollRunId, EmployeeId, Kind, [Action], ComponentName, CurrencyCode, OldAmount, NewAmount, Reason, ActedByUserId)
-VALUES (@Run, @E, 'Line', 'Edited', N'Bonus', 'USD', 100, 80, N'QA3 129', @Hr);
+VALUES (@Run, @E, 'Line', 'Edited', N'Bonus', 'USD', 100, 80, N'QA3 130', @Hr);
 BEGIN TRY EXEC payroll.usp_PayrollRun_SendToReviewChecked @PayrollRunId = @Run, @ActedByUserId = @Hr; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
 IF @x IS NULL OR @x <> N'A change was saved after the run was last generated. Regenerate the run, check it, then send it to review.'
    OR (SELECT [Status] FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @Run) <> 'Draft'

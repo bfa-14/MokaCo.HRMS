@@ -313,7 +313,7 @@ public class StatutoryExtraBase
 }
 
 /// <summary>
-/// Script 129 (payroll.usp_PayBasis_GetPeople): one person a primary run pays, their pay basis in it, and the readiness
+/// Script 130 (payroll.usp_PayBasis_GetPeople): one person a primary run pays, their pay basis in it, and the readiness
 /// counts of their own month - what would refuse Generate if they were paid by attendance. The run page lists them before
 /// the first Generate, and the pay basis dialog warns from it before somebody whose month is not ready is set to attendance.
 /// </summary>
@@ -340,7 +340,7 @@ public class PayrollRunPerson
     public bool IsReady { get; set; }
 }
 
-/// <summary>The people of a run (script 129); Available = false on a database without the script.</summary>
+/// <summary>The people of a run (script 130); Available = false on a database without the script.</summary>
 public class PayrollRunPeople
 {
     public bool Available { get; set; } = true;

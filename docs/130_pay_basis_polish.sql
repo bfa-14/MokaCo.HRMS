@@ -1,8 +1,11 @@
 /* ============================================================================
-   129_pay_basis_polish.sql - SCRIPT 128 POLISHED: WHO HOLDS A RUN BACK, A RUN SENT TO REVIEW OUT OF DATE, ONE SENTENCE.
+   130_pay_basis_polish.sql - SCRIPT 128 POLISHED: WHO HOLDS A RUN BACK, A RUN SENT TO REVIEW OUT OF DATE, ONE SENTENCE.
 
-   Script 128 (full salary or attendance per run and per person, payslip lines edited by hand) is on its way to production
-   as it is; this script changes nothing it decided. What it adds:
+   Script 128 (full salary or attendance per run and per person, payslip lines edited by hand) and script 129 (the live
+   server's own send-to-review, salary and cancel checks let the Owner and the Admin pass) are on production as they are;
+   this script changes nothing they decided and touches none of the live server's own procedures (MOKACO_HANDOFF.md trap
+   50): production's payroll.usp_PayrollRun_SendToReview - the live text, or the stand-in's - is CALLED, never redefined
+   or edited. What it adds:
 
    1. WHO HOLDS A RUN BACK. attendance.fn_PayrollReadinessByPerson (new): for every person a primary run pays
       (payroll.fn_RunEmployees), their pay basis in it and the readiness counts of their own month - the counts of
@@ -13,7 +16,7 @@
       in the run before any payslip exists), and the Change dialog's warning before somebody whose month is not ready is
       set to attendance (their Generate would be refused from then on).
       A LATER SCRIPT THAT CHANGES attendance.fn_PayrollReadiness (and so 128's copy for a run) MUST CHANGE THIS ONE TOO.
-   2. payroll.usp_PayrollRun_AssertReady (128's body; the change is marked 'script 129'): a refusal FOR A RUN (Generate,
+   2. payroll.usp_PayrollRun_AssertReady (128's body; the change is marked 'script 130'): a refusal FOR A RUN (Generate,
       Approve) names the people paid by attendance whose month carries the counts - "Paid by attendance and not ready:
       Rami Haddad (2), Lina Saab (1)." - before 128's last sentence ("People on full salary in this run are not
       counted."). The number is that person's count of what the sentence is about (undecided anomalies, days not on the
@@ -22,15 +25,16 @@
       the last generation (both run types), what a primary's payslips were computed from (payroll.fn_RunStaleness, the
       comparison Approve makes), a supplemental's adjustment gone or paid by another run - is not sent to review: "This
       run is out of date: ... Regenerate the run, check it, then send it to review." The Owner used to learn it only at
-      Approve. Otherwise it calls production's payroll.usp_PayrollRun_SendToReview, untouched (its answer and refusals).
-      The API calls this procedure (production's when this script is missing).
+      Approve. Otherwise it calls production's payroll.usp_PayrollRun_SendToReview, untouched, whichever text it holds
+      (the live server's older one with 129's line, or the stand-in's): its role check, its refusals, its answer and its
+      event stay its own. The API calls this procedure (production's when this script is missing).
    4. payroll.usp_PayrollRun_Approve: EDITED IN PLACE, one sentence. "The run was regenerated after you opened it - a line
       was edited or a pay basis changed." claimed a reason whenever the generation moved (a plain Regenerate moves it
       too); it now says "The run was regenerated after you opened it. Open it again, check it, then approve." (the line
-      carries 'script 129'). Nothing else in it changes.
+      carries 'script 130'). Nothing else in it changes.
 
    GUARDED like 128: a new name that exists must be this script's own; payroll.usp_PayrollRun_AssertReady and
-   payroll.usp_PayrollRun_Approve must hold 128's own body (128's OWN128 hashes) or THIS script's (OWN129), anything else
+   payroll.usp_PayrollRun_Approve must hold 128's own body (128's OWN128 hashes) or THIS script's (OWN130), anything else
    - a later script's version - stops the script with nothing applied, and the sentence names the body it expected.
    attendance.fn_PayrollReadinessForRun must be 128's (this script copies its counts per person).
    Neither redefined procedure carries one of script 126's checks (security.fn_FullAccess_Patches), so no alignment runs.
@@ -38,11 +42,11 @@
    128's sentence then names the redefined procedure by the script 128 was written from ("(script 108)", "(script 124)"),
    which 128's text, not to be edited, cannot say otherwise; deploy/check-scripts.sql still reads 128 as applied, so the
    update scripts never run it again. Re-running 103 or 108 (or 124) puts back an older AssertReady or Approve:
-   check-scripts.sql then shows 128 AND 129 missing, and they run again in that order.
+   check-scripts.sql then shows 128 AND 130 missing, and they run again in that order.
 
    MARKER for the deploy guard: payroll.usp_PayBasis_GetPeople - the last object the script creates.
-   Needs 128 (applied before it). Idempotent.
-   Apply: sqlcmd -C -I -b -d <database> -i docs/129_pay_basis_polish.sql
+   Needs 128 (applied before it; 129 too, in number order, though nothing here depends on it). Idempotent.
+   Apply: sqlcmd -C -I -b -d <database> -i docs/130_pay_basis_polish.sql
    ============================================================================ */
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -55,7 +59,7 @@ IF OBJECT_ID('payroll.usp_LineEdit_GetForPayslip') IS NULL OR OBJECT_ID('payroll
    OR OBJECT_ID('attendance.fn_PayrollReadinessForRun') IS NULL OR OBJECT_ID('payroll.fn_RunStaleness') IS NULL
    OR OBJECT_ID('payroll.usp_PayrollRun_SendToReview') IS NULL
 BEGIN
-    RAISERROR('129 needs script 128 (payroll.usp_LineEdit_GetForPayslip, payroll.fn_PayBasis_ForRun, attendance.fn_PayrollReadinessForRun) and production''s payroll.usp_PayrollRun_SendToReview. Nothing was applied.', 16, 1);
+    RAISERROR('130 needs script 128 (payroll.usp_LineEdit_GetForPayslip, payroll.fn_PayBasis_ForRun, attendance.fn_PayrollReadinessForRun) and production''s payroll.usp_PayrollRun_SendToReview. Nothing was applied.', 16, 1);
     SET NOEXEC ON;
 END
 GO
@@ -66,27 +70,27 @@ SELECT @foreign = STRING_AGG(n.Name, N', ')
 FROM (VALUES (N'attendance.fn_PayrollReadinessByPerson'), (N'payroll.usp_PayrollRun_SendToReviewChecked'),
              (N'payroll.usp_PayBasis_GetPeople')) n(Name)
 WHERE OBJECT_ID(n.Name) IS NOT NULL
-  AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(n.Name)), N'') NOT LIKE N'%script 129%';
+  AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(n.Name)), N'') NOT LIKE N'%script 130%';
 IF NULLIF(@foreign, N'') IS NOT NULL
 BEGIN
-    RAISERROR('129_pay_basis_polish.sql: this database already has object(s) with a name this script uses, which it did not create: %s. Nothing was applied.', 16, 1, @foreign);
+    RAISERROR('130_pay_basis_polish.sql: this database already has object(s) with a name this script uses, which it did not create: %s. Nothing was applied.', 16, 1, @foreign);
     SET NOEXEC ON;
 END
 GO
 
 /* ------------------------- the objects it changes are 128's, or its own -------------------------
    Hashes: SHA-256 of the live text without carriage returns. The 128 values are 128's own OWN128 hashes (measured on the
-   stand-in after scripts 124-128); the OWN129 values are measured on the same copy after this script. */
+   stand-in after scripts 124-128); the OWN130 values are measured on the same copy after this script. */
 DECLARE @stale NVARCHAR(MAX) = NULL;
 DECLARE @g TABLE (Obj NVARCHAR(128) NOT NULL, Expected NVARCHAR(200) NOT NULL, Params NVARCHAR(400) NOT NULL,
-                  Own128 VARBINARY(32) NOT NULL, Own129 VARBINARY(32) NULL);
-INSERT INTO @g (Obj, Expected, Params, Own128, Own129) VALUES
+                  Own128 VARBINARY(32) NOT NULL, Own130 VARBINARY(32) NULL);
+INSERT INTO @g (Obj, Expected, Params, Own128, Own130) VALUES
  (N'payroll.usp_PayrollRun_AssertReady', N'script 128''s body or this script''s own', N'|@PeriodYearMonth|@AsOfDate|@PayrollRunId|',
      0x10A4A3EEB31589FA37B1566FA1EA19CFBB1A5E7F98203264C6A2A4CD2BD775A4,
-     0x664D0D10F2E473455CEDAC92966A0D13887A33821C46C6C4A0ECD3DF31F14DD9 /* OWN129 AssertReady */),
+     0xB6C4E116A44CD14E60F0A15E7851E0DFEE74AF3AA506EDF77633E1F05D48F5B4 /* OWN130 AssertReady */),
  (N'payroll.usp_PayrollRun_Approve', N'script 128''s body or this script''s own', N'|@PayrollRunId|@ActedByUserId|@AllowEarlyLock|@AsOfDate|@ExpectedGeneratedAt|',
      0xAB163556260A3438E898AB4FA4BBC1124B614283F7EC69D0F56AB33C70FC0520,
-     0xED0AD9B08CD392E1AB7CD828A8A6B8DFDE389AE797D92BE838BCAB648D608A74 /* OWN129 Approve */),
+     0x19CA22CF6A20AA4FF8FC0DD7916046F40CD6EDF89E3DDAED8A86A24047031AE7 /* OWN130 Approve */),
  (N'attendance.fn_PayrollReadinessForRun', N'script 128''s body (this script copies its counts per person)', N'|@PayrollRunId|@AsOfDate|',
      0xD91D6A46CAAD3AF399452E0471C1BF55F479BFD0AC9A333194C148AB3D9FD80C, NULL);
 SELECT @stale = STRING_AGG(CONCAT(g.Obj, N' (expected: ', g.Expected, N')'), N', ')
@@ -94,7 +98,7 @@ FROM @g g
 WHERE OBJECT_ID(g.Obj) IS NULL
    OR EXISTS (SELECT 1 FROM sys.parameters p WHERE p.object_id = OBJECT_ID(g.Obj) AND p.parameter_id > 0
               AND CHARINDEX(N'|' + p.name + N'|', g.Params) = 0)
-   OR HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) NOT IN (g.Own128, ISNULL(g.Own129, g.Own128));
+   OR HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) NOT IN (g.Own128, ISNULL(g.Own130, g.Own128));
 /* production's send to review: the two parameters this script passes */
 IF EXISTS (SELECT 1 FROM sys.parameters p WHERE p.object_id = OBJECT_ID('payroll.usp_PayrollRun_SendToReview') AND p.parameter_id > 0
            AND p.name NOT IN (N'@PayrollRunId', N'@ActedByUserId'))
@@ -104,13 +108,13 @@ IF EXISTS (SELECT 1 FROM sys.parameters p WHERE p.object_id = OBJECT_ID('payroll
                         N'payroll.usp_PayrollRun_SendToReview (expected: production''s, with @PayrollRunId and @ActedByUserId only)');
 IF NULLIF(@stale, N'') IS NOT NULL
 BEGIN
-    RAISERROR('129_pay_basis_polish.sql: the live copy of %s is something else (a later script''s version, or a change the repository does not have). Merge by hand into this script; nothing was applied.', 16, 1, @stale);
+    RAISERROR('130_pay_basis_polish.sql: the live copy of %s is something else (a later script''s version, or a change the repository does not have). Merge by hand into this script; nothing was applied.', 16, 1, @stale);
     SET NOEXEC ON;
 END
 GO
 
 /* ------------------------- 1. the readiness counts of each person a run pays ------------------------- */
-/* script 129: attendance.fn_PayrollReadinessForRun's counts (script 128, itself a copy of 124's
+/* script 130: attendance.fn_PayrollReadinessForRun's counts (script 128, itself a copy of 124's
    attendance.fn_PayrollReadiness), one row per person the run pays, whatever their pay basis in it. The same conditions
    per count; the period and "up to" are the run's. A PIN's quarantined punches belong to nobody and are not here.
    IsReady: every count 0, the days not on the roster only while they block (setting OffRosterBlocksPayrollFrom).
@@ -200,7 +204,7 @@ GO
    adds. The anomaly sentence stays first.
    script 128: with @PayrollRunId (Generate and Approve) the counts are the run's own - nobody on full salary in that
    run counts (attendance.fn_PayrollReadinessForRun); without it (Create) they are the company's, as before.
-   script 129: a refusal for a run names the people paid by attendance whose month carries the counts (at most five, then
+   script 130: a refusal for a run names the people paid by attendance whose month carries the counts (at most five, then
    "and N more"), before 128's sentence about the people on full salary. */
 CREATE OR ALTER PROCEDURE payroll.usp_PayrollRun_AssertReady
     @PeriodYearMonth CHAR(7), @AsOfDate DATE = NULL,
@@ -230,7 +234,7 @@ BEGIN
                                                       JOIN payroll.fn_RunEmployees(@PayrollRunId) re ON re.EmployeeId = b.EmployeeId
                                                       WHERE b.Basis = 'Full')
                                          THEN ' People on full salary in this run are not counted.' ELSE '' END;
-    /* script 129: who holds the run back - the people paid by attendance whose month carries what the sentence is about */
+    /* script 130: who holds the run back - the people paid by attendance whose month carries what the sentence is about */
     DECLARE @Who NVARCHAR(600) = N'';
     IF @PayrollRunId IS NOT NULL AND (@IsReady = 0 OR @Undecided > 0 OR (@Unrostered > 0 AND @UnrosteredBlock = 1))
     BEGIN
@@ -284,7 +288,7 @@ CREATE OR ALTER PROCEDURE payroll.usp_PayrollRun_SendToReviewChecked
 AS
 BEGIN
     SET NOCOUNT ON;
-    /* script 129: the comparisons Approve makes, asked before the run goes to review, so the Owner does not learn at
+    /* script 130: the comparisons Approve makes, asked before the run goes to review, so the Owner does not learn at
        Approve what HR could have fixed with one Regenerate: a pay basis or a line changed after the last generation (both
        run types); for a primary, what its payslips were computed from (payroll.fn_RunStaleness); for a supplemental, an
        adjustment it pays that is gone or was paid by another run (what the run page's banner reads for it). Then
@@ -336,17 +340,17 @@ END;
 GO
 
 /* ------------------------- 4. Approve: the snapshot refusal says only what is known (edited in place) ------------------------- */
-/* 128's body, hash-checked above: one statement is replaced. A text that already carries 'script 129' is this script's own. */
+/* 128's body, hash-checked above: one statement is replaced. A text that already carries 'script 130' is this script's own. */
 DECLARE @d NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve'));
 DECLARE @old NVARCHAR(400) = N'BEGIN RAISERROR(''The run was regenerated after you opened it - a line was edited or a pay basis changed. Open it again, check it, then approve.'',16,1); RETURN 1; END';
-DECLARE @new NVARCHAR(400) = N'BEGIN RAISERROR(''The run was regenerated after you opened it. Open it again, check it, then approve.'',16,1); RETURN 1; END   /* script 129: no reason claimed */';
-IF CHARINDEX(N'script 129', @d) = 0
+DECLARE @new NVARCHAR(400) = N'BEGIN RAISERROR(''The run was regenerated after you opened it. Open it again, check it, then approve.'',16,1); RETURN 1; END   /* script 130: no reason claimed */';
+IF CHARINDEX(N'script 130', @d) = 0
 BEGIN
     /* the module's own header (126's finder skips comments and strings), "CREATE <spaces> PROCEDURE", becomes ALTER */
     DECLARE @at INT = security.fn_FullAccess_HeaderAt(@d, N'payroll.usp_PayrollRun_Approve');
     IF @at = 0 OR (DATALENGTH(@d) - DATALENGTH(REPLACE(@d, @old, N''))) / DATALENGTH(@old) <> 1
     BEGIN
-        RAISERROR('129_pay_basis_polish.sql: payroll.usp_PayrollRun_Approve has no header of its own, or does not hold the sentence to replace exactly once. Nothing more was applied.', 16, 1);
+        RAISERROR('130_pay_basis_polish.sql: payroll.usp_PayrollRun_Approve has no header of its own, or does not hold the sentence to replace exactly once. Nothing more was applied.', 16, 1);
         SET NOEXEC ON;
     END
     ELSE
@@ -365,7 +369,7 @@ CREATE OR ALTER PROCEDURE payroll.usp_PayBasis_GetPeople
 AS
 BEGIN
     SET NOCOUNT ON;
-    /* script 129: one row per person a PRIMARY run pays (none for a supplemental): their branch at the period's end, their
+    /* script 130: one row per person a PRIMARY run pays (none for a supplemental): their branch at the period's end, their
        pay basis in the run (their own or the run's) with the reason of their own, their payslip once generated, and the
        readiness counts of their month (attendance.fn_PayrollReadinessByPerson) - what would refuse Generate if they were
        paid by attendance. The run page lists them before the first Generate, and the Change dialog warns from it. */
@@ -381,5 +385,5 @@ BEGIN
 END;
 GO
 
-PRINT N'129_pay_basis_polish.sql: who holds a run back named, a run out of date not sent to review, the snapshot sentence of Approve, the run''s people before Generate.';
+PRINT N'130_pay_basis_polish.sql: who holds a run back named, a run out of date not sent to review, the snapshot sentence of Approve, the run''s people before Generate.';
 GO

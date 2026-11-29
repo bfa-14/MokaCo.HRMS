@@ -130,7 +130,7 @@ public class PayrollController : ControllerBase
     }
 
     /// <summary>
-    /// Moves a generated draft to review. An ungenerated run is refused, and says so; SCRIPT 129: so is a run that reads
+    /// Moves a generated draft to review. An ungenerated run is refused, and says so; SCRIPT 130: so is a run that reads
     /// out of date (Approve would refuse it), with the names and what changed.
     /// </summary>
     [HttpPost("runs/{id:int}/send-to-review")]
@@ -535,7 +535,7 @@ public class PayrollController : ControllerBase
     }
 
     /// <summary>
-    /// SCRIPT 129: the people a primary run pays, each with their pay basis in it and the readiness counts of their own
+    /// SCRIPT 130: the people a primary run pays, each with their pay basis in it and the readiness counts of their own
     /// month (what would refuse Generate if they were paid by attendance). The run page lists them before the first
     /// Generate, so a person's basis can be set then, and the pay basis dialog warns from it.
     /// </summary>
