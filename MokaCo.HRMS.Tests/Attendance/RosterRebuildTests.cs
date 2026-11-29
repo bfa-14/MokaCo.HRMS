@@ -595,16 +595,21 @@ public class RosterRebuildTests
             VALUES ('2026-10-01', @B, '2026-10-01', '2026-10-31', NULL, 'x', 0);
             DECLARE @R INT = SCOPE_IDENTITY();
             INSERT INTO attendance.ROSTER_REBUILD_CHECK (RebuildId, EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches)
-            VALUES (@R, @E, '2026-10-11', @B, 3, 2), (@R, @E, '2026-10-10', @B, 1, 2);
+            VALUES (@R, @E, '2026-10-11', @B, 3, 2), (@R, @E, '2026-10-10', @B, 1, 2), (@R, @E, '2026-10-20', @B, 2, 1);
+            -- the 10th was a day to confirm (kept, not chosen now): it and the 11th may simply follow its shift; the 20th not
+            INSERT INTO attendance.ROSTER_REBUILD_DAY (RebuildId, EmployeeId, WorkDate, BranchId, BeforeExists, AfterIsRestDay, Changed,
+                                                       Reason, ChosenByUser, PunchCount)
+            VALUES (@R, @E, '2026-10-10', @B, 1, 0, 1, 'NightNoIn', 0, 1);
             SELECT @R AS Rebuild, @E AS Employee;
             """, transaction: tx);
 
         var days = (await db.QueryAsync<RosterRebuildDayToCheck>("attendance.usp_RosterRebuild_GetDaysToCheck",
             new { RebuildId = rebuild, CallerUserId = (int?)null }, tx, commandType: System.Data.CommandType.StoredProcedure)).ToList();
 
-        Assert.Equal([new DateTime(2026, 10, 10), new DateTime(2026, 10, 11)], days.Select(d => d.WorkDate));
+        Assert.Equal([new DateTime(2026, 10, 10), new DateTime(2026, 10, 11), new DateTime(2026, 10, 20)], days.Select(d => d.WorkDate));
         Assert.All(days, d => Assert.Equal((employee, "QA3 Rebuild Check E"), (d.EmployeeId, d.FullName)));
         Assert.Equal((1, 2), (days[0].PlanPunches, days[0].SavedPunches));
+        Assert.Equal([true, true, false], days.Select(d => d.NextToConfirmed));
         var nobody = await db.QuerySingleAsync<int>(
             "INSERT INTO security.[USER] (Username, PasswordHash, IsActive) OUTPUT INSERTED.UserId VALUES (N'qa3.rb.check.nobody', N'x', 1);", transaction: tx);
         var refused = await Assert.ThrowsAsync<SqlException>(() => db.QueryAsync<RosterRebuildDayToCheck>("attendance.usp_RosterRebuild_GetDaysToCheck",

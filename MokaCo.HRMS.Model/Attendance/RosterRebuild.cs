@@ -216,6 +216,13 @@ public class RosterRebuildDayToCheck
 
     /// <summary>The punches the attendance gives it on the roster as saved.</summary>
     public int SavedPunches { get; set; }
+
+    /// <summary>
+    /// The day, or the day before or after it, was one of the run's days to confirm (one punch, a night whose IN is
+    /// missing, a day too long): the shift it got - chosen now, kept from an earlier rebuild or as proposed - can move a
+    /// punch to the day before or after, so the day may need nothing.
+    /// </summary>
+    public bool NextToConfirmed { get; set; }
 }
 
 /// <summary>attendance.usp_RosterRebuild_FinishPending's row (the nightly net).</summary>

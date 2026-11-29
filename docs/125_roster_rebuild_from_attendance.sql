@@ -106,8 +106,9 @@
    (the roster banner says so), a request approved with every step skipped would read as "approved automatically" in
    the requests hub, mail its outcome and could itself be retracted. What reads a month approved without a request
    keeps working: the day rule, the payroll short-day rule, the gaps, "not on roster" days and the nightly re-derive
-   read ROSTER_MONTH.Status / ApprovedAt only. THREE PROCEDURES ARE EDITED IN PLACE (section 12; their live text is kept,
-   a block marked "script 125 (rebuild approval)" is inserted - trap 13 / CON-7):
+   read ROSTER_MONTH.Status / ApprovedAt only. FOUR PROCEDURES ARE EDITED IN PLACE (section 12; their live text is kept,
+   a block marked "script 125 (rebuild approval)" - or "script 125 (lone punch)" - is inserted - trap 13 / CON-7; the
+   guard tries each edited text, rolled back, before anything is applied):
      attendance.usp_RosterMonth_Get (the banner) and workflow.usp_RosterApproval_Create (submitting again) measured
      "changed since approval" against the latest approved REQUEST and read the month's own approval only when no
      request ever approved it: a month approved by a request before the rebuild would have read "changed". They now
@@ -119,6 +120,10 @@
      unapproved (the roster then ignored). It now calls attendance.usp_RosterRebuild_KeepApproval: the owner's latest
      approval stands like an approved request. A reversal of a request older than the rebuild never touches the month
      (the month no longer points at it).
+     attendance.usp_Anomaly_Decide (a Correct ruling, script 100's body): a missing punch on a day with ONE punch takes
+     a time entered before that punch as the IN and the punch as the OUT. A night whose IN punch is missing (NightNoIn,
+     which the rebuild proposes) has its one punch, the next morning's, read as the IN (PunchDirectionMode Alternate):
+     every out time HR could enter was refused, and only entering the whole day by hand fixed it.
 
    The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_GetDaysToCheck, the LAST object this script creates
    (an earlier copy of 125, from before the merge or before the review of 29 Nov, lacks it and reads as missing).
@@ -127,8 +132,9 @@
    refused like any day that is not a one-punch day of the plan, the commit writes and logs nothing for them, and the
    attribution check never reads them. It has to: script 124's trigger attendance.trg_ShiftAssignment_NoExempt refuses
    a whole statement that adds a roster row for such a person, so one row of theirs would refuse the month.
-   A later script that redefines one of the three edited procedures must keep its "script 125 (rebuild approval)"
-   block (deploy/check-scripts.sql reads it; applying 125 again only re-inserts the block, it never replaces a body).
+   A later script that redefines one of the four edited procedures must keep its "script 125 (rebuild approval)" /
+   "script 125 (lone punch)" block (deploy/check-scripts.sql reads them; applying 125 again only re-inserts a missing
+   block, it never replaces a body).
 
    Needs 96 (ROSTER_CELL), 101, 102, 108 (fn_UnrosteredDays), 117 (fn_ShiftHoursOn), 124 (IsExempt). Idempotent.
    Apply: sqlcmd -C -I -b -d <database> -i docs/125_roster_rebuild_from_attendance.sql
@@ -151,8 +157,86 @@ BEGIN
 END
 GO
 
+/* THE IN-PLACE EDITS (section 12), defined here so that the guard below can TRY each one first: the block inserted after
+   the statement it is known by, CREATE made ALTER, and the text run inside a transaction that is rolled back. A text
+   that would not compile here stops the script before anything is applied (a failure in section 12 used to leave the
+   permission, the tables and the procedures saved without the marker). */
+IF OBJECT_ID('tempdb..#rb125_patch') IS NOT NULL DROP PROCEDURE #rb125_patch;
+IF OBJECT_ID('tempdb..#rb125_edit') IS NOT NULL DROP TABLE #rb125_edit;
+GO
+CREATE PROCEDURE #rb125_patch
+    @Object NVARCHAR(256),
+    @Anchor NVARCHAR(400),
+    @Insert NVARCHAR(MAX),
+    @Marker NVARCHAR(60),
+    @Try    BIT = 0,           -- 1 = run the edited text in a transaction that is rolled back (the guard), 0 = apply it
+    @TryFirst NVARCHAR(MAX) = NULL   -- with @Try = 1: run first in that transaction (a stand-in for what the block calls)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @def NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID(@Object));
+    IF @def IS NULL BEGIN RAISERROR('125: %s is missing. Nothing more was applied.', 16, 1, @Object); RETURN 1; END
+    IF CHARINDEX(@Marker, @def) > 0
+    BEGIN
+        IF @Try = 0 PRINT CONCAT(@Object, ' already carries script 125''s block');
+        RETURN 0;
+    END
+    IF (DATALENGTH(@def) - DATALENGTH(REPLACE(@def, @Anchor, N''))) / DATALENGTH(@Anchor) <> 1
+    BEGIN RAISERROR('125: the statement script 125 edits in %s is not there exactly once. Nothing more was applied; tell the developer.', 16, 1, @Object); RETURN 1; END
+
+    DECLARE @at INT = CHARINDEX(@Anchor, @def) + DATALENGTH(@Anchor) / 2;
+    SET @def = STUFF(@def, @at, 0, @Insert);
+
+    /* the module's own CREATE: the first word after the leading blanks and comments (block comments nest) */
+    DECLARE @i INT = 1, @len INT = DATALENGTH(@def) / 2, @depth INT;
+    WHILE @i <= @len
+    BEGIN
+        IF SUBSTRING(@def, @i, 1) IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13)) SET @i += 1;
+        ELSE IF SUBSTRING(@def, @i, 2) = N'--'
+        BEGIN
+            SET @i = CHARINDEX(NCHAR(10), @def, @i);
+            IF @i = 0 SET @i = @len + 1;
+        END
+        ELSE IF SUBSTRING(@def, @i, 2) = N'/*'
+        BEGIN
+            SELECT @depth = 1, @i += 2;
+            WHILE @depth > 0 AND @i <= @len
+            BEGIN
+                IF SUBSTRING(@def, @i, 2) = N'/*' SELECT @depth += 1, @i += 2;
+                ELSE IF SUBSTRING(@def, @i, 2) = N'*/' SELECT @depth -= 1, @i += 2;
+                ELSE SET @i += 1;
+            END
+        END
+        ELSE BREAK;
+    END
+    IF UPPER(SUBSTRING(@def, @i, 6)) <> N'CREATE' OR SUBSTRING(@def, @i + 6, 1) NOT IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13))
+    BEGIN RAISERROR('125: the text of %s does not start with CREATE. Nothing more was applied; tell the developer.', 16, 1, @Object); RETURN 1; END
+    SET @def = STUFF(@def, @i, 6, N'ALTER');
+    IF @Try = 1
+    BEGIN
+        DECLARE @why NVARCHAR(2048);
+        BEGIN TRY
+            BEGIN TRAN;
+            IF @TryFirst IS NOT NULL EXEC sp_executesql @TryFirst;
+            EXEC sp_executesql @def;
+            ROLLBACK;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK;
+            SET @why = ERROR_MESSAGE();
+            RAISERROR('125: %s, with script 125''s block inserted, does not compile here (%s). Nothing was applied; tell the developer.', 16, 1, @Object, @why);
+            RETURN 1;
+        END CATCH;
+        RETURN 0;
+    END
+    EXEC sp_executesql @def;
+    PRINT CONCAT(@Object, ': script 125''s block inserted');
+    RETURN 0;
+END;
+GO
+
 /* PRODUCTION HOLDS OBJECTS THE REPOSITORY NEVER HAD. An object that already carries one of this script's names must be
-   this script's own (a table with a column of ours, a module whose text says "script 125"). The three procedures it
+   this script's own (a table with a column of ours, a module whose text says "script 125"). The four procedures it
    edits in place (section 12) must hold, exactly once, the statement its block goes after - or already carry the
    block. Anything else stops the script here, naming it, with nothing applied. */
 DECLARE @foreign NVARCHAR(MAX) = NULL;
@@ -183,27 +267,68 @@ WHERE OBJECT_ID(o.Name) IS NOT NULL
   AND (   (o.OwnColumn IS NOT NULL AND COL_LENGTH(o.Name, o.OwnColumn) IS NULL)
        OR (o.OwnColumn IS NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(o.Name)), N'') NOT LIKE N'%script 125%'));
 
-/* the edits of section 12: the procedure, the statement the block goes after, what the block reads, its parameters */
-DECLARE @edit TABLE (Name NVARCHAR(128) NOT NULL, Anchor NVARCHAR(400) NOT NULL, Needs NVARCHAR(200) NOT NULL, Params NVARCHAR(400) NOT NULL);
-INSERT INTO @edit (Name, Anchor, Needs, Params) VALUES
-    (N'attendance.usp_RosterMonth_Get', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
-     N'@BranchId,@MonthDate,@CallerUserId'),
-    (N'workflow.usp_RosterApproval_Create', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
-     N'@EmployeeId,@RaisedByUserId,@BranchId,@MonthDate,@Title'),
-    (N'workflow.usp_Reversal_UndoEffects', N'WHERE BranchId = @RaBranch AND MonthDate = @RaMonth;', N'UPDATE attendance.ROSTER_MONTH',
-     N'@RequestInstanceId');
+/* the edits of section 12: the procedure, the statement the block goes after, what the block reads, its parameters,
+   the block's marker and the block itself (kept in #rb125_edit for section 12) */
+DECLARE @nl NCHAR(1) = NCHAR(10);
+CREATE TABLE #rb125_edit (Seq INT NOT NULL PRIMARY KEY, Name NVARCHAR(128) NOT NULL, Anchor NVARCHAR(400) NOT NULL, Needs NVARCHAR(200) NOT NULL,
+                          Params NVARCHAR(400) NOT NULL, Marker NVARCHAR(60) NOT NULL, InsertText NVARCHAR(MAX) NOT NULL,
+                          TryFirst NVARCHAR(MAX) NULL);
+DECLARE @Measure NVARCHAR(MAX) = CONCAT(@nl,
+    N'    /* script 125 (rebuild approval): the month''s own approval counts when it is the later one (the owner''s, recorded', @nl,
+    N'       without a request when the roster was rebuilt from attendance) */', @nl,
+    N'    DECLARE @rb125MonthAt DATETIME2 = (SELECT ApprovedAt FROM attendance.ROSTER_MONTH', @nl,
+    N'                                       WHERE BranchId = @BranchId AND MonthDate = @MonthDate AND [Status] = ''Approved'');', @nl,
+    N'    IF @rb125MonthAt > @ApprovedAt SET @ApprovedAt = @rb125MonthAt;');
+DECLARE @Keep NVARCHAR(MAX) = CONCAT(@nl,
+    N'            /* script 125 (rebuild approval): the owner''s approval recorded when the roster was rebuilt from attendance', @nl,
+    N'               stands like an approved request */', @nl,
+    N'            EXEC attendance.usp_RosterRebuild_KeepApproval @BranchId = @RaBranch, @MonthDate = @RaMonth;');
+DECLARE @Lone NVARCHAR(MAX) = CONCAT(@nl,
+    N'        /* script 125 (lone punch): a missing punch on a day with ONE punch takes the time entered on the side the time', @nl,
+    N'           order gives it - before that punch it is the IN and the punch the OUT. A night whose IN punch is missing has', @nl,
+    N'           its one punch, the next morning''s, read as the IN; every out time HR could enter was refused. */', @nl,
+    N'        IF @Type = ''MissingPunch'' AND (@In IS NULL OR @Out IS NULL) AND COALESCE(@In, @Out) IS NOT NULL', @nl,
+    N'            SELECT @NewIn  = CASE WHEN @CorrectedTimeUtc < COALESCE(@In, @Out) THEN @CorrectedTimeUtc ELSE COALESCE(@In, @Out) END,', @nl,
+    N'                   @NewOut = CASE WHEN @CorrectedTimeUtc < COALESCE(@In, @Out) THEN COALESCE(@In, @Out) ELSE @CorrectedTimeUtc END;');
+INSERT INTO #rb125_edit (Seq, Name, Anchor, Needs, Params, Marker, InsertText, TryFirst) VALUES
+    (1, N'attendance.usp_RosterMonth_Get', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
+     N'@BranchId,@MonthDate,@CallerUserId', N'script 125 (rebuild approval)', @Measure, NULL),
+    (2, N'workflow.usp_RosterApproval_Create', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
+     N'@EmployeeId,@RaisedByUserId,@BranchId,@MonthDate,@Title', N'script 125 (rebuild approval)', @Measure, NULL),
+    (3, N'workflow.usp_Reversal_UndoEffects', N'WHERE BranchId = @RaBranch AND MonthDate = @RaMonth;', N'UPDATE attendance.ROSTER_MONTH',
+     N'@RequestInstanceId', N'script 125 (rebuild approval)', @Keep,
+     /* the procedure its block calls is created later (section 9): a stand-in for the trial, rolled back with it */
+     N'IF OBJECT_ID(''attendance.usp_RosterRebuild_KeepApproval'') IS NULL
+           EXEC (N''CREATE PROCEDURE attendance.usp_RosterRebuild_KeepApproval @BranchId INT, @MonthDate DATE AS RETURN 0;'');'),
+    (4, N'attendance.usp_Anomaly_Decide', N'ELSE SET @NewOut = @CorrectedTimeUtc;', N'DECLARE @NewIn DATETIME2 = @In, @NewOut DATETIME2 = @Out;',
+     N'@AnomalyId,@Decision,@CorrectedTimeUtc,@Note,@DecidedByUserId', N'script 125 (lone punch)', @Lone, NULL);
 SELECT @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END,
                          STRING_AGG(CONCAT(x.Name, N' (not the version script 125 knows)'), N', '))
 FROM (SELECT e.Name
-      FROM @edit e
+      FROM #rb125_edit e
       CROSS APPLY (SELECT ISNULL(OBJECT_DEFINITION(OBJECT_ID(e.Name)), N'') AS Def) d
-      WHERE d.Def NOT LIKE N'%script 125 (rebuild approval)%'
+      WHERE CHARINDEX(e.Marker, d.Def) = 0
         AND (   (DATALENGTH(d.Def) - DATALENGTH(REPLACE(d.Def, e.Anchor, N''))) / DATALENGTH(e.Anchor) <> 1
              OR CHARINDEX(e.Needs, d.Def) = 0
              OR CHARINDEX(e.Needs, d.Def) > CHARINDEX(e.Anchor, d.Def)
              OR ISNULL((SELECT STRING_AGG(name, N',') WITHIN GROUP (ORDER BY parameter_id) FROM sys.parameters
                         WHERE object_id = OBJECT_ID(e.Name)), N'') <> e.Params)) x
 HAVING COUNT(*) > 0;
+
+/* each edit tried before anything is applied (rolled back): its text must compile with the block in it */
+IF NULLIF(@foreign, N'') IS NULL
+BEGIN
+    DECLARE @rc INT = 0, @Name NVARCHAR(128), @Anchor NVARCHAR(400), @Insert NVARCHAR(MAX), @Marker NVARCHAR(60), @TryFirst NVARCHAR(MAX);
+    DECLARE t_cur CURSOR LOCAL STATIC FOR SELECT Name, Anchor, InsertText, Marker, TryFirst FROM #rb125_edit ORDER BY Seq;
+    OPEN t_cur; FETCH NEXT FROM t_cur INTO @Name, @Anchor, @Insert, @Marker, @TryFirst;
+    WHILE @@FETCH_STATUS = 0 AND @rc = 0
+    BEGIN
+        EXEC @rc = #rb125_patch @Object = @Name, @Anchor = @Anchor, @Insert = @Insert, @Marker = @Marker, @Try = 1, @TryFirst = @TryFirst;
+        FETCH NEXT FROM t_cur INTO @Name, @Anchor, @Insert, @Marker, @TryFirst;
+    END
+    CLOSE t_cur; DEALLOCATE t_cur;
+    IF @rc <> 0 SET NOEXEC ON;
+END
 
 IF NULLIF(@foreign, N'') IS NOT NULL
 BEGIN
@@ -411,7 +536,9 @@ BEGIN
        rebuilt as a morning and an evening). To these come the active shifts the punches fit when no listed shift does
        ('Punches'): at least two pairs of consecutive punches of the branch's staff that month, in within an hour of the
        shift's start and out within two hours of its end, that fit none of the listed shifts so (a night nobody ever
-       rostered). With nothing listed at all: every active shift ('Active'). */
+       rostered). With nothing listed at all: every active shift ('Active'). Somebody set to "No salary, attendance or
+       roster" (script 124) counts in none of the sources: the rows of his paid months, which the setting keeps, would
+       otherwise add a shift only he worked (offered first, suggested, the longest shift of the day-too-long limit). */
     DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
     DECLARE @MonthEnd DATE = EOMONTH(@From);
     DECLARE @Back DATE = DATEADD(MONTH, -2, @From);
@@ -427,10 +554,12 @@ BEGIN
           FROM attendance.SHIFT_ASSIGNMENT sa
           WHERE sa.IsRestDay = 0 AND sa.ShiftId IS NOT NULL AND sa.WorkDate >= @Back AND sa.WorkDate <= @MonthEnd
             AND hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate) = @BranchId
+            AND NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE e WHERE e.EmployeeId = sa.EmployeeId AND e.IsExempt = 1)   -- script 124
           UNION ALL
           SELECT ar.RelatedShiftId, 3
           FROM attendance.ATTENDANCE_RECORD ar
-          WHERE ar.BranchId = @BranchId AND ar.RelatedShiftId IS NOT NULL AND ar.WorkDate >= @Back AND ar.WorkDate <= @MonthEnd) x
+          WHERE ar.BranchId = @BranchId AND ar.RelatedShiftId IS NOT NULL AND ar.WorkDate >= @Back AND ar.WorkDate <= @MonthEnd
+            AND NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE e WHERE e.EmployeeId = ar.EmployeeId AND e.IsExempt = 1)) x
     JOIN attendance.SHIFT s ON s.ShiftId = x.ShiftId AND s.IsActive = 1
     GROUP BY x.ShiftId;
 
@@ -1385,8 +1514,13 @@ BEGIN
     /* script 125. Read-only. The plan re-implements the overnight rule of attendance.fn_AttributedWorkDate, whose
        production text is not in the repository; this asks the function itself. Run after a rebuild was saved: every day
        of the month (@BranchId NULL = every active branch) whose punch count in the plan differs from the punches the
-       function gives it (repeats inside PunchDebounceMinutes counted once, as both read them). Empty = the rebuilt
-       roster and the attendance worked out from it agree. */
+       function gives it (repeats inside PunchDebounceMinutes counted once, as both read them). And the day after the
+       plan's last day, once it has begun (today, or the 1st of the next month): a record of a person of the plan there
+       must not hold a punch the function gives another day - built before the rebuild, against the roster as it was,
+       it held the last night's out punch, which then counted twice (the out of the rebuilt night and the lone in of
+       that day, with a missing punch to decide); PlanPunches = the punches the function gives that day, SavedPunches =
+       those plus the ones the record holds of another day. Empty = the rebuilt roster and the attendance worked out
+       from it agree. */
     DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
     DECLARE @DebounceSec INT = 60 * ISNULL(TRY_CAST((SELECT SettingValue FROM core.SETTING WHERE SettingKey = 'PunchDebounceMinutes') AS INT), 0);
     IF @DebounceSec < 0 SET @DebounceSec = 0;
@@ -1416,6 +1550,19 @@ BEGIN
     FROM @pl pl
     CROSS APPLY (SELECT COUNT(*) AS Cnt FROM @p p WHERE p.EmployeeId = pl.EmployeeId AND p.WorkDate = pl.WorkDate AND p.Kept = 1) c
     WHERE pl.PunchCount <> c.Cnt;
+
+    /* the day after the plan's last day, when it has begun: a record holding a punch of another day */
+    DECLARE @Next DATE = DATEADD(DAY, 1, @To);
+    IF @Next <= CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE)
+        INSERT INTO @gap (EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches)
+        SELECT pl.EmployeeId, @Next, pl.BranchId, c.Cnt, c.Cnt + f.Other
+        FROM @pl pl
+        JOIN attendance.ATTENDANCE_RECORD a ON a.EmployeeId = pl.EmployeeId AND a.WorkDate = @Next
+        CROSS APPLY (SELECT COUNT(*) AS Cnt FROM @p p WHERE p.EmployeeId = pl.EmployeeId AND p.WorkDate = @Next AND p.Kept = 1) c
+        CROSS APPLY (SELECT COUNT(*) AS Other FROM @p p
+                     WHERE p.EmployeeId = pl.EmployeeId AND p.Kept = 1 AND p.WorkDate <> @Next
+                       AND (p.T = a.FirstInUtc OR p.T = a.LastOutUtc)) f
+        WHERE pl.WorkDate = @To AND f.Other > 0;
     RETURN;
 END;
 GO
@@ -1448,6 +1595,12 @@ BEGIN
        already derived since that approval (a finish run again, or the nightly safety net first). When the commit asked
        for it: attendance.usp_Anomaly_DecideAll 'Excuse' for each branch-month - every undecided late arrival, early
        departure and half-day absence of the month; missing punches have no minutes to excuse and are counted instead.
+       A night whose IN punch is missing (the plan's NightNoIn) that still holds its one punch alone is taken back out
+       of the excuse: the next morning's out punch is read as its IN, so its "late arrival" is the missing IN, not
+       lateness - it waits with the missing punch for HR, who enters the IN (the missing punch's Correct takes a time
+       before the punch as the IN, section 12). The day after the rebuilt days (today, or the 1st of the next month)
+       is worked out again for the people of the run's branches, as attendance.usp_Attendance_ReprocessDay does for
+       one day: a record built there before the rebuild may hold the last night's out punch.
        DecideAll is RUN, not captured: its result set goes through to the caller (trap 14 - an INSERT...EXEC around it
        breaks as soon as anything it calls captures a procedure, and production holds bodies the repository has not);
        what it excused is counted by the note it files. Then the saved month is checked against
@@ -1456,7 +1609,8 @@ BEGIN
        (attendance.usp_RosterRebuild_FinishPending) run it for a run whose finish never completed. Do not capture it. */
     SET NOCOUNT ON;
     DECLARE @Month DATE, @Excuse BIT, @AskedBy INT, @RunBranch INT, @MonthEnd DATE, @Ym CHAR(7), @Y INT, @Mo INT;
-    SELECT @Month = MonthDate, @Excuse = ExcuseLateEarly, @AskedBy = RequestedByUserId, @RunBranch = BranchId
+    DECLARE @RunTo DATE, @Next DATE, @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
+    SELECT @Month = MonthDate, @Excuse = ExcuseLateEarly, @AskedBy = RequestedByUserId, @RunBranch = BranchId, @RunTo = ToDate
     FROM attendance.ROSTER_REBUILD WHERE RebuildId = @RebuildId;
     IF @Month IS NULL
     BEGIN RAISERROR('That roster rebuild was not found.', 16, 1); RETURN 1; END
@@ -1467,8 +1621,36 @@ BEGIN
 
     DECLARE @Note NVARCHAR(300) = CONCAT(N'Excused when the roster was rebuilt from attendance (#', @RebuildId, N').');
     DECLARE @Rederived INT = 0, @n INT, @rc INT, @B INT, @Rederive BIT;
+    DECLARE @NxEmp INT, @NxDay DATE;
+    DECLARE @nx TABLE (EmployeeId INT NOT NULL PRIMARY KEY);
+    DECLARE @nn TABLE (AttendanceId BIGINT NOT NULL PRIMARY KEY, EmployeeId INT NOT NULL, WorkDate DATE NOT NULL);
+    SET @Next = DATEADD(DAY, 1, @RunTo);
 
     BEGIN TRY
+        /* the day after the rebuilt days, once it has begun: a record built there before the rebuild, against the roster
+           as it was, may hold the last night's out punch (it counted twice: the out of the rebuilt night and the lone in
+           of that day, with a missing punch blocking the next payroll). Its people's day is worked out again - the
+           records of that day that are not manual and the punches attributed to it, as a reprocess of the day does */
+        IF @Next <= @Today
+        BEGIN
+            INSERT INTO @nx (EmployeeId)
+            SELECT e.EmployeeId
+            FROM hr.EMPLOYEE e
+            WHERE hr.fn_EmployeeBranchOn(e.EmployeeId, @RunTo) IN (SELECT BranchId FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId)
+              AND (   EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a WHERE a.EmployeeId = e.EmployeeId AND a.WorkDate = @Next AND a.IsManual = 0)
+                   OR EXISTS (SELECT 1 FROM attendance.RAW_DEVICE_LOG r
+                              WHERE r.EmployeeId = e.EmployeeId AND r.PunchTimeUtc >= CAST(@Next AS DATETIME2)
+                                AND r.PunchTimeUtc < CAST(DATEADD(DAY, 2, @Next) AS DATETIME2)
+                                AND attendance.fn_AttributedWorkDate(r.EmployeeId, r.PunchTimeUtc) = @Next));
+            WHILE EXISTS (SELECT 1 FROM @nx)
+            BEGIN
+                SELECT TOP 1 @NxEmp = EmployeeId FROM @nx ORDER BY EmployeeId;
+                EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @NxEmp, @WorkDate = @Next;
+                SET @Rederived += 1;
+                DELETE FROM @nx WHERE EmployeeId = @NxEmp;
+            END
+        END
+
         DECLARE b_cur CURSOR LOCAL FAST_FORWARD FOR
             SELECT rb.BranchId,
                    CASE WHEN (rb.Approved = 1 OR rb.DaysChanged > 0)
@@ -1497,6 +1679,35 @@ BEGIN
             FETCH NEXT FROM b_cur INTO @B, @Rederive;
         END
         CLOSE b_cur; DEALLOCATE b_cur;
+
+        /* a night whose IN punch is missing (this run's NightNoIn day) that still holds its one punch alone, its missing
+           punch undecided: its "late arrival" (the next morning's out punch read as the IN) is the missing IN, not
+           lateness. The excuse is taken back - as a changed punch takes a decision back - and the day worked out again */
+        IF @Excuse = 1
+        BEGIN
+            INSERT INTO @nn (AttendanceId, EmployeeId, WorkDate)
+            SELECT DISTINCT a.AttendanceId, a.EmployeeId, a.WorkDate
+            FROM attendance.ATTENDANCE_ANOMALY an
+            JOIN attendance.ATTENDANCE_RECORD a ON a.AttendanceId = an.AttendanceId AND a.IsManual = 0
+            WHERE an.WorkDate BETWEEN @Month AND @MonthEnd AND an.Decision = 'Excused' AND an.Note = @Note
+              AND EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
+                          WHERE d.RebuildId = @RebuildId AND d.EmployeeId = a.EmployeeId AND d.WorkDate = a.WorkDate AND d.Reason = 'NightNoIn')
+              AND EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY m
+                          WHERE m.AttendanceId = a.AttendanceId AND m.[Type] = 'MissingPunch' AND m.Decision IS NULL);
+            UPDATE an
+            SET an.Decision = NULL, an.DecidedByUserId = NULL, an.DecidedAt = NULL, an.UpdatedAt = SYSUTCDATETIME(),
+                an.Note = CONCAT(N'Not excused when the roster was rebuilt from attendance (#', @RebuildId,
+                                 N'): the night''s IN punch is missing - its one punch is the next morning''s. Enter the missing IN.')
+            FROM attendance.ATTENDANCE_ANOMALY an
+            JOIN @nn x ON x.AttendanceId = an.AttendanceId
+            WHERE an.Decision = 'Excused' AND an.Note = @Note;
+            WHILE EXISTS (SELECT 1 FROM @nn)
+            BEGIN
+                SELECT TOP 1 @NxEmp = EmployeeId, @NxDay = WorkDate FROM @nn ORDER BY WorkDate, EmployeeId;
+                EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @NxEmp, @WorkDate = @NxDay;
+                DELETE FROM @nn WHERE EmployeeId = @NxEmp AND WorkDate = @NxDay;
+            END
+        END
     END TRY
     BEGIN CATCH
         IF XACT_STATE() <> 0 ROLLBACK;
@@ -1555,90 +1766,35 @@ BEGIN
 END;
 GO
 
-/* ---------------------------------------------------------------- 12. three reads patched in place */
+/* ---------------------------------------------------------------- 12. four procedures patched in place */
 /* THE LIVE TEXT IS EDITED, NOT REPLACED (trap 13 / CON-7): each procedure keeps whatever production holds; a short block
-   marked "script 125 (rebuild approval)" is inserted right after one statement it is known by, which the guard at the
-   top found exactly once. Then CREATE becomes ALTER and the text is run.
+   marked "script 125 (rebuild approval)" (or "script 125 (lone punch)") is inserted right after one statement it is
+   known by, which the guard at the top found exactly once and tried (#rb125_patch, #rb125_edit). Then CREATE becomes
+   ALTER and the text is run.
    - attendance.usp_RosterMonth_Get (the banner) and workflow.usp_RosterApproval_Create (submitting again) measure
      "changed since approval" against the later of the latest approved request and the month's own approval while the
      month is Approved (they read the month's own only when no request ever approved it): a rebuilt month does not read
      changed, and a later change still does.
    - workflow.usp_Reversal_UndoEffects (retract, reopen, withdraw of an approved request): after its roster arm set the
      month back to the approval that still stands among the requests, attendance.usp_RosterRebuild_KeepApproval lets the
-     owner's approval stand too. */
-IF OBJECT_ID('tempdb..#rb125_patch') IS NOT NULL DROP PROCEDURE #rb125_patch;
-GO
-CREATE PROCEDURE #rb125_patch
-    @Object NVARCHAR(256),
-    @Anchor NVARCHAR(400),
-    @Insert NVARCHAR(MAX)
-AS
+     owner's approval stand too.
+   - attendance.usp_Anomaly_Decide (script 100's body: a Correct ruling): a missing punch on a day with one punch takes
+     the time entered BEFORE that punch as the IN and the punch as the OUT (it refused: "the corrected time leaves the
+     out time at or before the in time"). A night whose IN punch is missing - the rebuild proposes them (NightNoIn) -
+     has its one punch, the next morning's, read as the IN; HR could only enter the whole day by hand. */
+DECLARE @rc INT = 0, @Name NVARCHAR(128), @Anchor NVARCHAR(400), @Insert NVARCHAR(MAX), @Marker NVARCHAR(60);
+DECLARE e_cur CURSOR LOCAL STATIC FOR SELECT Name, Anchor, InsertText, Marker FROM #rb125_edit ORDER BY Seq;
+OPEN e_cur; FETCH NEXT FROM e_cur INTO @Name, @Anchor, @Insert, @Marker;
+WHILE @@FETCH_STATUS = 0 AND @rc = 0
 BEGIN
-    SET NOCOUNT ON;
-    DECLARE @Marker NVARCHAR(60) = N'script 125 (rebuild approval)';
-    DECLARE @def NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID(@Object));
-    IF @def IS NULL BEGIN RAISERROR('125: %s is missing. Nothing more was applied.', 16, 1, @Object); RETURN 1; END
-    IF CHARINDEX(@Marker, @def) > 0 BEGIN PRINT CONCAT(@Object, ' already carries script 125''s block'); RETURN 0; END
-    IF (DATALENGTH(@def) - DATALENGTH(REPLACE(@def, @Anchor, N''))) / DATALENGTH(@Anchor) <> 1
-    BEGIN RAISERROR('125: the statement script 125 edits in %s is not there exactly once. Nothing more was applied; tell the developer.', 16, 1, @Object); RETURN 1; END
-
-    DECLARE @at INT = CHARINDEX(@Anchor, @def) + DATALENGTH(@Anchor) / 2;
-    SET @def = STUFF(@def, @at, 0, @Insert);
-
-    /* the module's own CREATE: the first word after the leading blanks and comments (block comments nest) */
-    DECLARE @i INT = 1, @len INT = DATALENGTH(@def) / 2, @depth INT;
-    WHILE @i <= @len
-    BEGIN
-        IF SUBSTRING(@def, @i, 1) IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13)) SET @i += 1;
-        ELSE IF SUBSTRING(@def, @i, 2) = N'--'
-        BEGIN
-            SET @i = CHARINDEX(NCHAR(10), @def, @i);
-            IF @i = 0 SET @i = @len + 1;
-        END
-        ELSE IF SUBSTRING(@def, @i, 2) = N'/*'
-        BEGIN
-            SELECT @depth = 1, @i += 2;
-            WHILE @depth > 0 AND @i <= @len
-            BEGIN
-                IF SUBSTRING(@def, @i, 2) = N'/*' SELECT @depth += 1, @i += 2;
-                ELSE IF SUBSTRING(@def, @i, 2) = N'*/' SELECT @depth -= 1, @i += 2;
-                ELSE SET @i += 1;
-            END
-        END
-        ELSE BREAK;
-    END
-    IF UPPER(SUBSTRING(@def, @i, 6)) <> N'CREATE' OR SUBSTRING(@def, @i + 6, 1) NOT IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13))
-    BEGIN RAISERROR('125: the text of %s does not start with CREATE. Nothing more was applied; tell the developer.', 16, 1, @Object); RETURN 1; END
-    SET @def = STUFF(@def, @i, 6, N'ALTER');
-    EXEC sp_executesql @def;
-    PRINT CONCAT(@Object, ': script 125''s block inserted');
-    RETURN 0;
-END;
-GO
-
-DECLARE @rc INT, @nl NCHAR(1) = NCHAR(10);
-DECLARE @Measure NVARCHAR(MAX) = CONCAT(@nl,
-    N'    /* script 125 (rebuild approval): the month''s own approval counts when it is the later one (the owner''s, recorded', @nl,
-    N'       without a request when the roster was rebuilt from attendance) */', @nl,
-    N'    DECLARE @rb125MonthAt DATETIME2 = (SELECT ApprovedAt FROM attendance.ROSTER_MONTH', @nl,
-    N'                                       WHERE BranchId = @BranchId AND MonthDate = @MonthDate AND [Status] = ''Approved'');', @nl,
-    N'    IF @rb125MonthAt > @ApprovedAt SET @ApprovedAt = @rb125MonthAt;');
-DECLARE @Keep NVARCHAR(MAX) = CONCAT(@nl,
-    N'            /* script 125 (rebuild approval): the owner''s approval recorded when the roster was rebuilt from attendance', @nl,
-    N'               stands like an approved request */', @nl,
-    N'            EXEC attendance.usp_RosterRebuild_KeepApproval @BranchId = @RaBranch, @MonthDate = @RaMonth;');
-
-EXEC @rc = #rb125_patch @Object = N'attendance.usp_RosterMonth_Get',
-                        @Anchor = N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', @Insert = @Measure;
-IF @rc = 0
-    EXEC @rc = #rb125_patch @Object = N'workflow.usp_RosterApproval_Create',
-                            @Anchor = N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', @Insert = @Measure;
-IF @rc = 0
-    EXEC @rc = #rb125_patch @Object = N'workflow.usp_Reversal_UndoEffects',
-                            @Anchor = N'WHERE BranchId = @RaBranch AND MonthDate = @RaMonth;', @Insert = @Keep;
+    EXEC @rc = #rb125_patch @Object = @Name, @Anchor = @Anchor, @Insert = @Insert, @Marker = @Marker, @Try = 0;
+    FETCH NEXT FROM e_cur INTO @Name, @Anchor, @Insert, @Marker;
+END
+CLOSE e_cur; DEALLOCATE e_cur;
 IF @rc <> 0 SET NOEXEC ON;
 GO
 DROP PROCEDURE #rb125_patch;
+DROP TABLE #rb125_edit;
 GO
 
 /* ---------------------------------------------------------------- 13. the nightly net */
@@ -1685,8 +1841,10 @@ AS
 BEGIN
     /* script 125. The days of a run whose punches the attendance places differently from the preview, as its last finish
        found them (attendance.ROSTER_REBUILD_CHECK): who, which day, the branch, the punches the preview gave the day
-       and the punches it has now - the result names them, each a link to Daily attendance. Only the branches the caller
-       sees. Read-only. */
+       and the punches it has now - the result names them, each a link to Daily attendance; NextToConfirmed: the day or
+       the day before or after it was one of the run's days to confirm (one punch, a night whose IN is missing, a day
+       too long), whose shift - chosen, kept from an earlier rebuild or as proposed - can move a punch to the day before
+       or after: the result then says the day may need nothing. Only the branches the caller sees. Read-only. */
     SET NOCOUNT ON;
     IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @RebuildId)
     BEGIN RAISERROR('That roster rebuild was not found.', 16, 1); RETURN 1; END
@@ -1695,7 +1853,11 @@ BEGIN
     DECLARE @SeesAll BIT = 1, @CallerEmp INT = NULL;
     IF @CallerUserId IS NOT NULL
         SELECT @SeesAll = SeesAll, @CallerEmp = CallerEmployeeId FROM hr.fn_CallerScope(@CallerUserId);
-    SELECT c.EmployeeId, e.FullName, c.BranchId, c.WorkDate, c.PlanPunches, c.SavedPunches
+    SELECT c.EmployeeId, e.FullName, c.BranchId, c.WorkDate, c.PlanPunches, c.SavedPunches,
+           CAST(CASE WHEN EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
+                                  WHERE d.RebuildId = c.RebuildId AND d.EmployeeId = c.EmployeeId
+                                    AND d.WorkDate BETWEEN DATEADD(DAY, -1, c.WorkDate) AND DATEADD(DAY, 1, c.WorkDate)
+                                    AND d.Reason IN ('OnePunch', 'NightNoIn', 'LongDay')) THEN 1 ELSE 0 END AS BIT) AS NextToConfirmed
     FROM attendance.ROSTER_REBUILD_CHECK c
     JOIN hr.EMPLOYEE e ON e.EmployeeId = c.EmployeeId
     WHERE c.RebuildId = @RebuildId

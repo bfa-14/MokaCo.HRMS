@@ -70,16 +70,19 @@ public class RosterRepository : IRosterRepository
     /// <summary>
     /// @EmployeeIds is a comma-separated list ('10,11,12') — the procedure splits and loops it. QA3 (ROS-13): the
     /// procedure captures the per-employee results, so its one result set is EmployeesProcessed + RowsInserted.
+    /// Script 124: people set to "No salary, attendance or roster" are taken out of the list first and counted in
+    /// SkippedNoRoster (the generator skipped them without a word and counted them as processed).
     /// </summary>
     public async Task<RosterBulkResult> GenerateRangeBulkAsync(string employeeIds, DateTime fromDate, DateTime toDate, int shiftId, string weekdays, bool overwrite,
         int? callerUserId = null, int? branchId = null)
     {
         using var db = _factory.Create();
-        return await db.QuerySingleAsync<RosterBulkResult>(
+        var (kept, skipped) = ExemptEmployees.SplitIds(employeeIds, await ExemptEmployees.ReadAsync(db));
+        var result = await db.QuerySingleAsync<RosterBulkResult>(
             "attendance.usp_ShiftAssignment_GenerateRange_Bulk",
             new
             {
-                EmployeeIds = employeeIds,
+                EmployeeIds = kept,
                 FromDate = fromDate,
                 ToDate = toDate,
                 ShiftId = shiftId,
@@ -89,6 +92,8 @@ public class RosterRepository : IRosterRepository
                 BranchId = branchId
             },
             commandType: CommandType.StoredProcedure);
+        result.SkippedNoRoster = skipped;
+        return result;
     }
 
     public async Task<RosterGenerateResult> CopyPeriodAsync(string sourceYearMonth, string targetYearMonth, int? employeeId, bool overwrite,

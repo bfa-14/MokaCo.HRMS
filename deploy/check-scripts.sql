@@ -94,8 +94,9 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
  (125, N'125_roster_rebuild_from_attendance.sql',  IIF(OBJECT_ID('attendance.usp_RosterRebuild_GetDaysToCheck') IS NOT NULL
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterMonth_Get')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_RosterApproval_Create')), N'')) > 0
-                                                       AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_Reversal_UndoEffects')), N'')) > 0, 1, 0),
-       N'attendance.usp_RosterRebuild_GetDaysToCheck (an earlier copy of 125 lacks it); usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects carry its block');
+                                                       AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_Reversal_UndoEffects')), N'')) > 0
+                                                      AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0, 1, 0),
+       N'attendance.usp_RosterRebuild_GetDaysToCheck (an earlier copy of 125 lacks it); usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide carry its block');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),
