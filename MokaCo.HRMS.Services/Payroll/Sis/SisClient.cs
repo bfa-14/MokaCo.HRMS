@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -146,9 +147,10 @@ public static class SisAddress
 /// <summary>What went wrong with SIS, in a sentence written for the person who reads it. Never carries a secret.</summary>
 public sealed class SisException(string message, string kind, int? statusCode = null) : Exception(message)
 {
-    /// <summary>Unreachable | Timeout | SignIn | PasswordRefused | Locked | Forbidden | ModuleOff | NotFound | Refused | Server | NotSis | Session.
-    /// PasswordRefused (401 to the sign-in: a wrong e-mail or password) is never tried again: 5 in a row lock the SIS
-    /// account for 15 minutes.</summary>
+    /// <summary>Unreachable | Timeout | SignIn | PasswordRefused | LockedOut | Locked | Forbidden | ModuleOff | NotFound | Refused | Server | NotSis | Session.
+    /// PasswordRefused (401 to the sign-in: a wrong e-mail or password) and LockedOut (429 to the sign-in: the SIS user is
+    /// locked after too many wrong passwords) are never tried again: 5 wrong passwords in a row lock the SIS account for 15
+    /// minutes. Locked: SIS's limit of requests from one address, which passes by itself.</summary>
     public string Kind { get; } = kind;
     public int? StatusCode { get; } = statusCode;
 }
@@ -305,10 +307,10 @@ public interface ISisClientFactory
     ISisClient Create(string baseUrl, string? databaseKey = null);
 }
 
-public sealed class SisClientFactory(IHttpClientFactory http) : ISisClientFactory
+public sealed class SisClientFactory(IHttpClientFactory http, SisServerFacts server) : ISisClientFactory
 {
     public ISisClient Create(string baseUrl, string? databaseKey = null)
-        => new SisClient(http.CreateClient(SisLinkDefaults.HttpClientName), baseUrl, databaseKey);
+        => new SisClient(http.CreateClient(SisLinkDefaults.HttpClientName), baseUrl, databaseKey, server.SameServer);
 }
 
 public sealed class SisClient : ISisClient
@@ -321,15 +323,19 @@ public sealed class SisClient : ISisClient
     private readonly HttpClient _http;
     private readonly Uri _base;
     private readonly string? _database;
+    private readonly bool _sameServer;
     private string? _token;
     private string? _refresh;                      // the session's refresh token: one refresh after a 401
     private readonly List<string> _sessions = [];   // the refresh token of every session: what SignOutAsync ends
 
-    public SisClient(HttpClient http, string baseUrl, string? databaseKey = null)
+    /// <param name="sameServer">The "sis" HTTP client pins SIS's name to 127.0.0.1 (<see cref="SisLinkDefaults.CreateHandler"/>):
+    /// a connection that fails is then said to have failed on this computer, where the person must look (nginx on 127.0.0.1).</param>
+    public SisClient(HttpClient http, string baseUrl, string? databaseKey = null, bool sameServer = false)
     {
         _http = http;
         _base = new Uri(baseUrl.TrimEnd('/') + "/", UriKind.Absolute);
         _database = SisDatabaseKey.Normalize(databaseKey).Key;
+        _sameServer = sameServer;
     }
 
     public SisSession? Session { get; private set; }
@@ -512,8 +518,39 @@ public sealed class SisClient : ISisClient
         }
         catch (HttpRequestException ex)
         {
-            throw new SisException($"SIS could not be reached at {Host}: {Short(ex.Message)}", "Unreachable");
+            throw Unreachable(ex);
         }
+    }
+
+    /// <summary>Where the connection went: with the same-server pin, this computer (127.0.0.1) under SIS's name.</summary>
+    private string Where => _sameServer ? $" on this computer (127.0.0.1:{_base.Port})" : string.Empty;
+
+    /// <summary>
+    /// A connection that failed, said plainly: a certificate refused (TLS) names the reason and the place to look - the
+    /// certificate served for SIS's name, on this computer with the same-server pin -, never .NET's "see inner exception";
+    /// anything else adds the inner reason when the outer one only points at it.
+    /// </summary>
+    private SisException Unreachable(HttpRequestException ex)
+    {
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is not AuthenticationException tls) continue;
+            var why = new List<string>();
+            if (tls.Message.Contains("RemoteCertificateNameMismatch", StringComparison.Ordinal)) why.Add($"it is made out to another name than {Host}");
+            if (tls.Message.Contains("RemoteCertificateChainErrors", StringComparison.Ordinal)) why.Add("it is not signed by an authority this computer trusts (self-signed, or expired)");
+            if (tls.Message.Contains("RemoteCertificateNotAvailable", StringComparison.Ordinal)) why.Add("the server sent none");
+            var reason = why.Count > 0 ? string.Join("; ", why) : Short(tls.Message);
+            return new SisException(
+                $"SIS's certificate is not valid for {Host} ({reason}). Nothing was sent. Check the SIS address, or the certificate nginx serves for {Host}{Where}.",
+                "Unreachable");
+        }
+        var text = Short(ex.Message);
+        if (ex.InnerException is { Message: { Length: > 0 } inner } && !text.Contains(inner, StringComparison.Ordinal)
+            && ex.Message.Contains("inner exception", StringComparison.OrdinalIgnoreCase))
+            text = $"{text.Replace(", see inner exception", string.Empty, StringComparison.OrdinalIgnoreCase).TrimEnd('.')}: {Short(inner)}";
+        return new SisException(
+            $"SIS could not be reached at {Host}{Where}: {text}{(_sameServer ? $" Check that nginx answers for {Host} on 127.0.0.1." : string.Empty)}",
+            "Unreachable");
     }
 
     private async Task<T> ReadAsync<T>(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -564,6 +601,12 @@ public sealed class SisClient : ISisClient
                 $"SIS refused the sign-in: {sentence ?? "wrong e-mail or password."} {PasswordRefusedAdvice}", "PasswordRefused", status),
             401 when signingIn => new SisException($"SIS refused {what}: {sentence ?? "not signed in."} Check the SIS address.", "SignIn", status),
             403 when signingIn => new SisException($"SIS refused the sign-in: {sentence ?? "no access to this company."}", "SignIn", status),
+            // 429 to the request that carried the password: SIS locked the SIS user after too many wrong passwords (its 5th
+            // wrong one is answered so, not with 401) - the saved one may be wrong, so it is not tried again either. SIS's
+            // limit of requests from one address ("Too many requests") passes by itself.
+            429 when passwordSent && !(detail ?? string.Empty).StartsWith(RateLimitWords, StringComparison.OrdinalIgnoreCase) => new SisException(
+                $"SIS has locked the SIS user for now: {sentence ?? "too many failed sign-in attempts."} The saved password may be wrong. {PasswordRefusedAdvice}",
+                "LockedOut", status),
             429 => new SisException($"SIS refused for now: {sentence ?? "too many attempts. Wait a few minutes and try again."}", "Locked", status),
             403 => new SisException($"The SIS user may not do this ({what}): {sentence ?? "no permission."} Give it the Expenses permissions in SIS.", "Forbidden", status),
             404 => new SisException($"SIS answered \"not found\" for {what}. Check the SIS address{(signingIn ? " and the company" : string.Empty)}.", "NotFound", status),
@@ -599,6 +642,9 @@ public sealed class SisClient : ISisClient
     }
 
     private static string Short(string text) => text.Length <= 300 ? text : text[..300] + "…";
+
+    /// <summary>The start of SIS's answer when too many requests come from one address (its per-address limit, not a lockout).</summary>
+    public const string RateLimitWords = "Too many requests";
 
     /// <summary>What follows a refused password, wherever it is said.</summary>
     public const string PasswordRefusedAdvice =

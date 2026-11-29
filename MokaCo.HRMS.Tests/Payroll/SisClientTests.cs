@@ -196,10 +196,16 @@ public class SisClientTests
                      + "the SIS link page: check its e-mail and password in SIS first (5 wrong passwords in a row lock the SIS account for 15 minutes).", wrong.Message);
         Assert.DoesNotContain(Password, wrong.Message);
 
+        // 429 to the sign-in itself: the SIS user is locked after too many wrong passwords (SIS answers the 5th so): the saved
+        // password may be wrong and is never tried again; SIS's limit of requests from one address passes by itself
         var locked = await Assert.ThrowsAsync<SisException>(() =>
             Client(new Recorded(((HttpStatusCode)429, Problem(429, "Too many failed sign-in attempts. Try again in 12 minute(s).")))).SignInAsync("2", "a@b.c", Password));
-        Assert.Equal("Locked", locked.Kind);
-        Assert.Equal("SIS refused for now: Too many failed sign-in attempts. Try again in 12 minute(s).", locked.Message);
+        Assert.Equal(("LockedOut", (int?)429), (locked.Kind, locked.StatusCode));
+        Assert.Equal("SIS has locked the SIS user for now: Too many failed sign-in attempts. Try again in 12 minute(s). The saved password may be wrong. "
+                     + SisClient.PasswordRefusedAdvice, locked.Message);
+        var busy = await Assert.ThrowsAsync<SisException>(() =>
+            Client(new Recorded(((HttpStatusCode)429, Problem(429, "Too many requests. Wait a minute and try again.")))).SignInAsync("2", "a@b.c", Password));
+        Assert.Equal(("Locked", "SIS refused for now: Too many requests. Wait a minute and try again."), (busy.Kind, busy.Message));
 
         var noAccess = await Assert.ThrowsAsync<SisException>(() =>
             Client(new Recorded((HttpStatusCode.Forbidden, Problem(403, "You do not have access to this company.")))).SignInAsync("2", "a@b.c", Password));
@@ -445,6 +451,87 @@ public class SisClientTests
         Assert.NotNull(seen);
         Assert.False(seen!.Value.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch));  // checked against the real name
         Assert.True(seen.Value.HasFlag(SslPolicyErrors.RemoteCertificateChainErrors));     // and still checked: self-signed is refused
+    }
+
+    /// <summary>A certificate SIS's name does not match, through the same-server pin: said plainly, with where to look.</summary>
+    [Fact]
+    public async Task A_certificate_refused_through_the_pin_says_why_and_that_it_is_on_this_computer()
+    {
+        using var key = RSA.Create(2048);
+        var other = new CertificateRequest("CN=other.invalid", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName("other.invalid");
+        other.CertificateExtensions.Add(names.Build());
+        using var made = other.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var certificate = X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pfx), null);
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var served = Task.Run(async () =>
+        {
+            using var tcp = await listener.AcceptTcpClientAsync();
+            await using var tls = new SslStream(tcp.GetStream());
+            try
+            {
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = certificate });
+            }
+            catch (Exception ex) when (ex is AuthenticationException or IOException)
+            {
+                // the client refuses it: expected
+            }
+        });
+
+        using var http = new HttpClient(SisLinkDefaults.CreateHandler(sameServer: true)) { Timeout = TimeSpan.FromSeconds(20) };
+        var client = new SisClient(http, $"https://sis.invalid:{port}", sameServer: true);
+        var refused = await Assert.ThrowsAsync<SisException>(() => client.SignInAsync("2", "a@b.c", Password));
+        await served;
+
+        Assert.Equal("Unreachable", refused.Kind);
+        Assert.StartsWith("SIS's certificate is not valid for sis.invalid (it is made out to another name than sis.invalid", refused.Message);
+        Assert.EndsWith($"Check the SIS address, or the certificate nginx serves for sis.invalid on this computer (127.0.0.1:{port}).", refused.Message);
+        Assert.DoesNotContain("inner exception", refused.Message);
+        Assert.DoesNotContain(Password, refused.Message);
+    }
+
+    /// <summary>Nothing listening where the pin connects: the message names this computer, not only SIS's public name.</summary>
+    [Fact]
+    public async Task A_refused_connection_through_the_pin_names_this_computer()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();                                                      // nothing listens there now
+
+        using var http = new HttpClient(SisLinkDefaults.CreateHandler(sameServer: true)) { Timeout = TimeSpan.FromSeconds(20) };
+        var pinned = await Assert.ThrowsAsync<SisException>(() => new SisClient(http, $"https://sis.invalid:{port}", sameServer: true)
+            .SignInAsync("2", "a@b.c", Password));
+
+        Assert.Equal("Unreachable", pinned.Kind);
+        Assert.StartsWith($"SIS could not be reached at sis.invalid on this computer (127.0.0.1:{port}): ", pinned.Message);
+        Assert.EndsWith("Check that nginx answers for sis.invalid on 127.0.0.1.", pinned.Message);
+    }
+
+    /// <summary>Without the pin, a TLS failure is still said plainly (never .NET's "see inner exception"), and names no computer.</summary>
+    [Fact]
+    public async Task A_certificate_refused_without_the_pin_is_said_plainly()
+    {
+        var failing = new Throwing(new HttpRequestException("The SSL connection could not be established, see inner exception.",
+            new AuthenticationException("The remote certificate is invalid according to the validation procedure: RemoteCertificateChainErrors")));
+        var refused = await Assert.ThrowsAsync<SisException>(() => new SisClient(new HttpClient(failing), Base).SignInAsync("2", "a@b.c", Password));
+
+        Assert.Equal("SIS's certificate is not valid for test.sis.example (it is not signed by an authority this computer trusts (self-signed, or expired)). "
+                     + "Nothing was sent. Check the SIS address, or the certificate nginx serves for test.sis.example.", refused.Message);
+
+        var other = new Throwing(new HttpRequestException("An error occurred while sending the request, see inner exception.",
+            new IOException("The response ended prematurely.")));
+        var cut = await Assert.ThrowsAsync<SisException>(() => new SisClient(new HttpClient(other), Base).SignInAsync("2", "a@b.c", Password));
+        Assert.Equal("SIS could not be reached at test.sis.example: An error occurred while sending the request: The response ended prematurely.", cut.Message);
+    }
+
+    private sealed class Throwing(Exception error) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => throw error;
     }
 
     [Fact]

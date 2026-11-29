@@ -31,6 +31,9 @@ public static class SisMessageCodes
     public const string LinkOff = "linkOff";
     public const string LinkOffAtApproval = "linkOffAtApproval";
     public const string StoppedHalfWay = "stoppedHalfWay";
+
+    /// <summary>The real import refused a day closed in SIS; the figures (SIS's words, the date) are in MessageArgs.</summary>
+    public const string ClosedDay = "closedDay";
 }
 
 public static class SisPostingStates
@@ -56,6 +59,9 @@ public sealed record SisPreview(IReadOnlyList<SisPlanRow> Rows, decimal TotalUsd
 /// <param name="RetryAfterUtc">SIS's answer to the last real import was lost: no new attempt before this (SIS may still be saving it).</param>
 /// <param name="SisAddress">Where a posting would go now (the link's address, or this server's default).</param>
 /// <param name="ApprovedOn">The day the run was approved, in Beirut (the confirmation of "Post to SIS" names it).</param>
+/// <param name="LinkProblem">What stops every sign-in to SIS right now (a refused password, no SIS user, ...), for a run that
+/// is not posted yet: "Post to SIS" is not offered while it lasts.</param>
+/// <param name="MessageArgs">The figures of a <paramref name="MessageCode"/> sentence that the page words itself (closedDay: sisText, date).</param>
 public sealed record SisRunView(
     int PayrollRunId,
     string RunStatus,
@@ -69,7 +75,9 @@ public sealed record SisRunView(
     string SisAddress,
     DateTime? ApprovedOn,
     SisPreview? Preview,
-    IReadOnlyList<SisPostingAttempt> Attempts);
+    IReadOnlyList<SisPostingAttempt> Attempts,
+    string? LinkProblem = null,
+    IReadOnlyDictionary<string, string>? MessageArgs = null);
 
 /// <summary>How a posting ended.</summary>
 /// <param name="Status">Posted | Failed | Skipped.</param>
@@ -153,7 +161,9 @@ public sealed class SisPostingService(
                 (posted.Message ?? string.Empty).StartsWith(AlreadyInSisStart, StringComparison.Ordinal) ? SisMessageCodes.AlreadyInSis : SisMessageCodes.Posted),
             SisPostingStates.Failed when latest is { Status: "Pending" } => (StoppedHalfWayMessage, SisMessageCodes.StoppedHalfWay),
             SisPostingStates.Failed or SisPostingStates.Skipped => (latest!.Message,
-                latest.Message == LinkOffAtApprovalMessage ? SisMessageCodes.LinkOffAtApproval : null),
+                latest.Message == LinkOffAtApprovalMessage ? SisMessageCodes.LinkOffAtApproval
+                : SisPostingPlanner.ClosedDayArgs(latest.Message, latest.ExpenseDate) is not null ? SisMessageCodes.ClosedDay
+                : null),
             SisPostingStates.NotSent => ("Not sent to SIS yet.", SisMessageCodes.NotSent),
             SisPostingStates.LinkOff => ("Not sent: the SIS link is off.", SisMessageCodes.LinkOff),
             _ => ((string?)null, (string?)null),
@@ -163,14 +173,19 @@ public sealed class SisPostingService(
         if (run.PayslipCount > 0 && (approved || string.Equals(run.Status, "Review", StringComparison.OrdinalIgnoreCase)
                                      || string.Equals(run.Status, "Draft", StringComparison.OrdinalIgnoreCase)))
         {
-            var date = SisPostingPlanner.ExpenseDate(run, state.Link.DateRule, null);
+            // never after today's working day in Beirut: a run locked before its month ends is posted dated the day it is sent
+            var date = SisPostingPlanner.PreviewDate(run, state.Link.DateRule, DateTimeOffset.UtcNow);
             var plan = SisPostingPlanner.Build(run, costs.Branches, state.PlanSettings, null, date);
             preview = new SisPreview(plan.Rows, plan.TotalUsd, date?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), plan.Problems, costs.Branches);
         }
 
-        var canPost = approved && posted is null && !sending && state.Link.Enabled && retryAfter is null;
+        // a problem that stops every sign-in (a refused password, no SIS user...) offers no Post / Retry: each click would
+        // only log one more failed attempt with the same sentence
+        var linkProblem = approved && posted is null && state.Link.Enabled ? state.Problem : null;
+        var canPost = approved && posted is null && !sending && state.Link.Enabled && retryAfter is null && state.Problem is null;
+        var args = code == SisMessageCodes.ClosedDay ? SisPostingPlanner.ClosedDayArgs(latest!.Message, latest.ExpenseDate) : null;
         return new SisRunView(payrollRunId, run.Status, state.Link.Enabled, view, message, code, posted?.ExpenseNumbers, canPost,
-            retryAfter, state.EffectiveUrl, run.ApprovedOn, preview, attempts);
+            retryAfter, state.EffectiveUrl, run.ApprovedOn, preview, attempts, linkProblem, args);
     }
 
     public async Task<SisPostOutcome> PostAsync(int payrollRunId, int? userId, string trigger, CancellationToken cancellationToken = default)
@@ -184,6 +199,11 @@ public sealed class SisPostingService(
         var state = await reader.ReadAsync();
         if (!state.Link.Enabled && manual)
             throw new WorkflowException(409, "The SIS link is off. Turn it on in Settings > SIS link first.");
+        // A person's post with a link that cannot sign in (a refused password, no SIS user...): refused before any attempt
+        // is claimed, so the log does not fill with failed attempts that sent nothing. The approval's own posting still
+        // records its attempt (Failed, with the reason), so the run page says why it was not sent.
+        if (manual && state.Problem is not null)
+            throw new WorkflowException(409, state.Problem);
 
         // 1. the claim: refused for a run already posted or being sent (a second click, the approval's own posting)
         SisPostingStarted started;
@@ -369,6 +389,9 @@ public sealed class SisPostingService(
     /// <param name="preview">The rows as the map reads now: they name the HRMS branches of each reference found, and the total.</param>
     private async Task<SisPostOutcome> FoundAsync(SisPostingStarted started, IReadOnlyList<SisExpenseRow> found, SisPlan preview)
     {
+        // in the order a direct posting lists them (the plan's rows), not SIS's list order (newest first)
+        int Order(SisExpenseRow f) => preview.Rows.FirstOrDefault(r => string.Equals(r.Reference, f.Reference, StringComparison.OrdinalIgnoreCase))?.RowNo ?? int.MaxValue;
+        found = found.OrderBy(Order).ThenBy(f => f.Number, StringComparer.Ordinal).ThenBy(f => f.Id).ToList();
         var numbers = string.Join(", ", found.Select(f => f.Number).Where(n => !string.IsNullOrWhiteSpace(n)));
         var total = found.Sum(f => f.Amount);
         var inUsd = found.All(f => f.CurrencyCode is null || string.Equals(f.CurrencyCode.Trim(), SisLinkDefaults.Currency, StringComparison.OrdinalIgnoreCase));
@@ -397,7 +420,11 @@ public sealed class SisPostingService(
             sisExpenseId = (int?)f.Id,
         }).ToList();
         var message = $"{AlreadyInSisStart}{(numbers.Length > 0 ? numbers : "the run's expenses")} (found by the run's reference; nothing new was sent).";
-        await FinishSafeAsync(started, "Posted", message, null, total, numbers, JsonSerializer.Serialize(rows, Json));
+        // the date the expenses carry in SIS (one posting dates them all alike; the first one's otherwise)
+        DateTime? date = found.Select(f => DateOnly.TryParseExact((f.ExpenseDate ?? string.Empty).Length >= 10 ? f.ExpenseDate![..10] : f.ExpenseDate,
+                                                                  "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d) ? d : (DateOnly?)null)
+                              .FirstOrDefault(d => d is not null)?.ToDateTime(TimeOnly.MinValue);
+        await FinishSafeAsync(started, "Posted", message, date, total, numbers, JsonSerializer.Serialize(rows, Json));
         return new SisPostOutcome("Posted", message, numbers);
     }
 

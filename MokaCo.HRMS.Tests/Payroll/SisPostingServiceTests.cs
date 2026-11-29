@@ -237,6 +237,24 @@ public class SisPostingServiceTests
     }
 
     [Fact]
+    public async Task A_run_found_in_SIS_keeps_the_plan_s_order_and_the_date_the_expenses_carry()
+    {
+        // SIS lists the newest first: the numbers are still given in the plan's order, as a direct posting gives them
+        var world = new World();
+        world.Sis.Existing.Add(new SisExpenseRow { Id = 42, Number = "EXP-2026-00013", Status = "Posted", BranchId = 4, BranchName = "Verdun", Amount = 1837.50m, CurrencyCode = "USD", Reference = "HRMS-RUN-12-202611-4", ExpenseDate = "2026-11-30" });
+        world.Sis.Existing.Add(new SisExpenseRow { Id = 41, Number = "EXP-2026-00012", Status = "Posted", BranchId = 3, BranchName = "Hamra", Amount = 4444.84m, CurrencyCode = "USD", Reference = "HRMS-RUN-12-202611-3", ExpenseDate = "2026-11-30T00:00:00" });
+
+        var outcome = await world.Service().PostAsync(12, 7, SisTriggers.Manual);
+
+        Assert.Equal(("Posted", "EXP-2026-00012, EXP-2026-00013"), (outcome.Status, outcome.ExpenseNumbers));
+        var done = Assert.Single(world.Finishes);
+        Assert.Equal(("EXP-2026-00012, EXP-2026-00013", (DateTime?)new DateTime(2026, 11, 30)), (done.Numbers, done.Date));
+        using var rows = JsonDocument.Parse(done.RowsJson!);
+        Assert.Equal(["EXP-2026-00012", "EXP-2026-00013"], rows.RootElement.EnumerateArray().Select(r => r.GetProperty("expenseNumber").GetString()));
+        Assert.Equal([1, 2], rows.RootElement.EnumerateArray().Select(r => r.GetProperty("rowNo").GetInt32()));
+    }
+
+    [Fact]
     public async Task Expenses_under_the_run_s_reference_that_do_not_add_up_to_the_run_are_never_taken_for_it()
     {
         // run ids come round again (a test reset, a renumbering, a test copy of the live data): SIS holds another run's
@@ -459,13 +477,20 @@ public class SisPostingServiceTests
         Assert.Single(world.Sis.Calls, c => c.StartsWith("signIn", StringComparison.Ordinal));
 
         world.Sis.Calls.Clear();
-        var retry = await world.Service().PostAsync(12, 7, SisTriggers.Manual);
+        // Retry is not offered, and a click that comes anyway is refused before any attempt is claimed (it would only log
+        // one more failed attempt that sent nothing); the next approval's own posting still records why it was not sent
+        var page = await world.Service().GetRunAsync(12);
+        Assert.False(page!.CanPost);
+        Assert.StartsWith("SIS refused the saved SIS user's password on 2026-12-02 09:00 UTC.", page.LinkProblem);
+        var retry = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
         var nextApproval = await world.Service().PostAsync(12, null, SisTriggers.Approve);
 
         Assert.Empty(world.Sis.Calls);                                         // no sign-in at all
-        Assert.Equal(("Failed", "Failed"), (retry.Status, nextApproval.Status));
+        Assert.Equal(409, retry.StatusCode);
         Assert.StartsWith("SIS refused the saved SIS user's password on 2026-12-02 09:00 UTC.", retry.Message);
-        Assert.Equal(3, world.Finishes.Count);                                 // each attempt still closed, with the sentence
+        Assert.Equal("Failed", nextApproval.Status);
+        Assert.Equal(2, world.Starts.Count);                                   // the click claimed no attempt
+        Assert.Equal(2, world.Finishes.Count);                                 // each attempt still closed, with the sentence
 
         // saved again (usp_SisLink_SaveCredentials / _Save clear the mark): SIS is asked again
         world.Link.SignInRefusedAtUtc = null;
@@ -500,6 +525,14 @@ public class SisPostingServiceTests
         Assert.Equal(["dry", "import"], world.Sis.Calls.Where(c => c is "dry" or "import"));     // one real import, no loop
         var done = Assert.Single(world.Finishes);
         Assert.Null(done.RetryAfter);                                          // a person may retry at once, once the day is open
+
+        // the run page words it itself (English or Arabic), with SIS's words and the date sent as its figures
+        world.Attempts.Add(new SisPostingAttempt { Attempt = 1, Status = "Failed", Message = done.Message, ExpenseDate = done.Date, StartedAtUtc = DateTime.UtcNow });
+        var page = await world.Service().GetRunAsync(12);
+        Assert.Equal((SisPostingStates.Failed, SisMessageCodes.ClosedDay, true), (page!.State, page.MessageCode, page.CanPost));
+        Assert.Equal("Monday 30 Nov 2026 is closed for Hamra. Ask a manager to reopen it.", page.MessageArgs!["sisText"]);
+        Assert.Equal("2026-11-30", page.MessageArgs["date"]);
+        Assert.Equal(done.Message, page.Message);                              // the English sentence stays the fallback
 
         // any other refusal of the real import keeps SIS's words as before
         var other = new World();
@@ -547,10 +580,11 @@ public class SisPostingServiceTests
     public async Task The_run_page_reads_the_state_the_rows_and_what_may_be_done()
     {
         var world = new World();
+        world.Run.PeriodEnd = new DateTime(2026, 10, 31);                     // a month long past: dated its last day
         var view = await world.Service().GetRunAsync(12);
         Assert.Equal((SisPostingStates.NotSent, true, true), (view!.State, view.CanPost, view.LinkEnabled));
         Assert.Equal(6282.34m, view.Preview!.TotalUsd);
-        Assert.Equal("2026-11-30", view.Preview.ExpenseDate);
+        Assert.Equal("2026-10-31", view.Preview.ExpenseDate);
         Assert.Equal(["Hamra", "Verdun"], view.Preview.Rows.Select(r => r.SisBranchName));
 
         world.Queue.Enqueue(12, 7);
@@ -571,6 +605,22 @@ public class SisPostingServiceTests
         var review = await off.Service().GetRunAsync(12);
         Assert.Equal(SisPostingStates.NotApproved, review!.State);
         Assert.NotNull(review.Preview);
+    }
+
+    [Fact]
+    public async Task A_run_locked_before_its_month_ends_previews_the_day_it_would_be_sent_not_a_day_still_ahead()
+    {
+        // SIS refuses a future date, so the posting is dated SIS's working day: the preview (and the Post / Retry
+        // confirmation built from it) says the same, not the month's last day
+        var world = new World();
+        world.Run.PeriodEnd = new DateTime(2099, 12, 31);
+        var today = SisPostingPlanner.BeirutWorkingDay(DateTimeOffset.UtcNow).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+
+        var view = await world.Service().GetRunAsync(12);
+
+        Assert.Equal(today, view!.Preview!.ExpenseDate);
+        world.Link.DateRule = "SendDay";
+        Assert.Null((await world.Service().GetRunAsync(12))!.Preview!.ExpenseDate);   // "dated the day it is sent"
     }
 
     [Fact]

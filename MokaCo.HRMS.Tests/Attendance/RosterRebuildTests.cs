@@ -684,10 +684,11 @@ public class RosterRebuildTests
     {
         await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
         var module = await db.QuerySingleOrDefaultAsync<string>("SELECT Module FROM security.PERMISSION WHERE Code = 'ROSTER_REBUILD'");
+        // What the roles grant (script 126): the Owner and Admin hold every code with no ticked row.
         var holders = (await db.QueryAsync<string>(
             """
             SELECT r.Name FROM security.[ROLE] r
-            JOIN security.ROLE_PERMISSION rp ON rp.RoleId = r.RoleId
+            JOIN security.vw_RolePermissionEffective rp ON rp.RoleId = r.RoleId
             JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
             WHERE p.Code = 'ROSTER_REBUILD'
             """)).ToList();
@@ -708,10 +709,11 @@ public class RosterRebuildTests
             SELECT COUNT(*) FROM sys.extended_properties
             WHERE class = 1 AND minor_id = 0 AND name = N'MokaCo125ViewGrants' AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK')
             """);
+        // Held as the roles grant them (script 126: the Owner and Admin need no ticked row, so none is required here).
         var held = (await db.QueryAsync<(string Role, string Code)>(
             """
             SELECT r.Name, p.Code FROM security.[ROLE] r
-            JOIN security.ROLE_PERMISSION rp ON rp.RoleId = r.RoleId
+            JOIN security.vw_RolePermissionEffective rp ON rp.RoleId = r.RoleId
             JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId
             WHERE r.Name IN (N'Owner', N'Admin') AND p.Code IN ('EMP_VIEW', 'ATTENDANCE_VIEW', 'REPORT_VIEW')
             """)).ToHashSet();

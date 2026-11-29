@@ -52,6 +52,27 @@ check_scripts() {
   echo "    missing, in apply order: $MISSING"
 }
 
+# Applies the scripts named in $1 (docs/ file names, in order); stops at the first that fails ($2: the backup, named then).
+apply_list() {
+  local f n=0 total
+  total=$(wc -w <<< "$1")
+  for f in $1; do
+    n=$((n + 1))
+    log "[$n/$total] docs/$f"
+    if ! sql -I -d "$DB" -i "$SRC/docs/$f" 2>&1 | tee -a "$SQLLOG"; then
+      die "docs/$f failed (the error is just above). Stopped there: the scripts after it were not applied and the API
+     was not deployed. The backup is $2. Send Claude the log: $LOG"
+    fi
+  done
+}
+
+# True when the two space-separated lists share a name.
+overlaps() {
+  local a b
+  for a in $1; do for b in $2; do [[ "$a" == "$b" ]] && return 0; done; done
+  return 1
+}
+
 # The API on $PORT once it answers (it takes a few seconds after a restart): its /health.
 api_health() {
   local health=""
@@ -115,18 +136,23 @@ main() {
   if [[ "$MISSING" == none ]]; then
     log "no script to apply"
   else
-    local f n=0 total
-    total=$(wc -w <<< "$MISSING")
-    for f in $MISSING; do
-      n=$((n + 1))
-      log "[$n/$total] docs/$f"
-      if ! sql -I -d "$DB" -i "$SRC/docs/$f" 2>&1 | tee -a "$SQLLOG"; then
-        die "docs/$f failed (the error is just above). Stopped there: the scripts after it were not applied and the API
-     was not deployed. The backup is $bak. Send Claude the log: $LOG"
-      fi
-    done
+    local applied
+    apply_list "$MISSING" "$bak"
+    applied="$MISSING"
     log "checking again"
     check_scripts
+    # A script applied above can undo an EARLIER one it does not list (a repair of 124 or 125 puts back the checks 126
+    # edited, MOKACO_HANDOFF.md trap 38): such a script, missing now but not applied in this run, is applied once more.
+    # One that was just applied and still reads missing did not take: stop.
+    if [[ "$MISSING" != none ]] && ! overlaps "$MISSING" "$applied"; then
+      for f in $MISSING; do
+        [[ -f "$SRC/docs/$f" ]] || die "docs/$f is not in $SRC (a script applied above undid it). The API was not deployed. The backup is $bak. Send Claude the log: $LOG"
+      done
+      log "applied above, a later script undid: $MISSING - applying it once more"
+      apply_list "$MISSING" "$bak"
+      log "checking again"
+      check_scripts
+    fi
     [[ "$MISSING" == none ]] || die "still missing after applying them: $MISSING. The API was not deployed. Send Claude the log: $LOG"
   fi
 

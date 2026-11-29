@@ -57,13 +57,14 @@ public static class FullAccessRoles
     }
 
     /// <summary>
-    /// Whether a new name is the same full-access name as the current one, as the rule reads it (spaces removed, the case
-    /// of the letters ignored): "Owner" -> "OWNER" is; "Owner" -> "Administrator" is not, although both hold every
-    /// permission, since payroll approval admits the role named Owner alone.
+    /// Whether a new name is the same full-access name as the current one: only the case of the letters (and spaces at
+    /// either end, which are not saved) may change. "Owner" -> "OWNER" is; "Owner" -> "Administrator" is not, although
+    /// both hold every permission, and neither is "Owner" -> "Ow ner": the database still reads both as the Owner role,
+    /// but payroll approval (and other rules) compare the exact name 'Owner', so the role would approve nothing.
     /// </summary>
     public static bool SameName(string? current, string? wanted)
         => IsFullAccess(current) && IsFullAccess(wanted?.Trim())
-           && string.Equals(current!.Replace(" ", string.Empty), wanted!.Replace(" ", string.Empty), StringComparison.OrdinalIgnoreCase);
+           && string.Equals(current!.Trim(), wanted!.Trim(), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Whether any of these roles always holds every permission.</summary>
     public static bool AnyFullAccess(IEnumerable<string>? roleNames)

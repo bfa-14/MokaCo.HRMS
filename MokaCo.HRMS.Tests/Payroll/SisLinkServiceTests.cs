@@ -208,11 +208,47 @@ public class SisLinkServiceTests
         Assert.Equal(409, refusedBranches.StatusCode);
         Assert.StartsWith("SIS refused the saved SIS user's password", (await service.GetAsync()).Problem);
 
-        // any other refusal of the sign-in marks nothing (a locked account, no access to the company)
+        // any other refusal of the sign-in marks nothing (SIS's limit of requests from one address, no access to the company)
         var (other, otherSis, otherRepo, _, _) = Make();
-        otherSis.SignInFails = new SisException("SIS refused for now: Too many failed sign-in attempts. Try again in 12 minute(s).", "Locked", 429);
+        otherSis.SignInFails = new SisException("SIS refused for now: Too many requests. Wait a minute.", "Locked", 429);
         await other.TestAsync();
         otherRepo.Verify(r => r.MarkSignInRefusedAsync(It.IsAny<byte[]>(), It.IsAny<DateTime?>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task The_settings_page_is_told_which_problem_stops_the_link()
+    {
+        // the page words some of them itself ("enter them below"): the server's sentence names the SIS link page
+        var (service, _, _, link, _) = Make();
+        Assert.Equal(((string?)null, (string?)null), ((await service.GetAsync()).Problem, (await service.GetAsync()).ProblemCode));
+
+        link.CompanyRef = " ";
+        Assert.Equal(SisProblemCodes.NoCompany, (await service.GetAsync()).ProblemCode);
+        link.CredentialsCipher = null;
+        var none = await service.GetAsync();
+        Assert.Equal((SisProblemCodes.NoUser, "The SIS user's e-mail and password are not saved. Enter them on the SIS link page."), (none.ProblemCode, none.Problem));
+        link.BaseUrl = "ftp://sis";
+        Assert.Equal(SisProblemCodes.Address, (await service.GetAsync()).ProblemCode);
+        link.BaseUrl = "https://sis.mokanco.com.lb";
+        Assert.Equal(SisProblemCodes.LiveFromTest, (await service.GetAsync()).ProblemCode);
+    }
+
+    [Fact]
+    public async Task A_sis_user_locked_for_wrong_passwords_is_marked_like_a_refused_password()
+    {
+        // SIS answers the 5th wrong password in a row with 429, not 401: the saved password may be wrong, so it is not
+        // tried again either (each try would be one more refused sign-in in SIS's log, and the page would never say why)
+        var (service, sis, repo, link, _) = Make();
+        sis.SignInFails = new SisException("SIS has locked the SIS user for now: Too many failed sign-in attempts. Try again in 15 minute(s). The saved password may be wrong. "
+                                           + SisClient.PasswordRefusedAdvice, "LockedOut", 429);
+
+        var first = await service.TestAsync();
+
+        Assert.False(first.Ok);
+        repo.Verify(r => r.MarkSignInRefusedAsync(link.CredentialsCipher!, Saved), Times.Once());
+        sis.Calls.Clear();
+        await service.TestAsync();
+        Assert.Empty(sis.Calls);
     }
 
     [Fact]

@@ -51,7 +51,8 @@
         Fixable = 1: one of the checks above holds its old fragment again (a later script redefined it from an older
           copy). deploy/check-scripts.sql then shows 126 MISSING, and the update scripts run it again, which fixes it.
         Fixable = 0: needs a person - a check above written in a way this script does not recognise, or ANY other
-          procedure or function that reads security.ROLE_PERMISSION (searched with the case of the letters), or compares
+          procedure or function that reads security.ROLE_PERMISSION (SQL Server's dependency list, in any case of the
+          letters; or the name in capitals in its text, for dynamic SQL), or compares
           role names ('HR', 'Admin') without both the Owner and the Admin (production holds procedures the repo never had, MOKACO_HANDOFF.md §11 trap 13).
           Printed as an OWNER CHECK, with the lines to change, here and by deploy/check-scripts.sql.
    8. security.usp_FullAccess_Align: edits the LIVE text of each check above, and only where it holds the fragment
@@ -235,7 +236,9 @@ RETURNS TABLE
 AS RETURN
     /* script 126: one row per edit. Kind: 'perm' reads permissions, 'role' tests role names, 'guard' adds the Owner-role
        check, 'message' only rewords a refusal (never pending). Old = the fragment as the repo wrote it, New = what
-       replaces it (a guard's New ends with its Old: it is inserted before it). Needs = parameters the object must have. */
+       replaces it (a guard's New ends with its Old: it is inserted before it). Needs = parameters the object must have.
+       A note inside New is a /* */ comment, never --: the live text may go on after Old on the same line, and a line
+       comment would swallow it (a refusal that still compiles). */
     SELECT p.Seq, p.Name, p.Kind, CAST(p.Old AS NVARCHAR(400)) AS Old, CAST(p.New AS NVARCHAR(800)) AS New, p.Purpose, p.Hint, p.Needs
     FROM (VALUES
         (1,  N'hr.fn_CallerScope',                    'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
@@ -260,7 +263,7 @@ AS RETURN
              N'(r.Name = N''HR'' OR r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f))',
              N'HR, the Owner or the Admin cancels a request for somebody', N'r.Name', NULL),
         (10, N'payroll.usp_PayrollRun_Create',        'role', N'AND payroll.fn_UserHasRole(@CreatedByUserId, N''Admin'') = 0',
-             N'AND security.fn_UserHasFullAccess(@CreatedByUserId) = 0  -- script 126: HR, the Owner or the Admin',
+             N'AND security.fn_UserHasFullAccess(@CreatedByUserId) = 0  /* script 126: HR, the Owner or the Admin */',
              N'HR, the Owner or the Admin prepares a payroll run', N'fn_UserHasRole', NULL),
         (11, N'security.usp_User_SetRoles',           'guard', N'/* never leave the system without an active administrator */',
              N'/* script 126: only the Owner gives or takes the Owner role (the last approval on the salaries is the Owner''s) */'
@@ -364,15 +367,17 @@ AS RETURN
     /* script 126. Fixable = 1: a check of fn_FullAccess_Patches holds its old fragment again - running 126 again fixes
        it (deploy/check-scripts.sql shows 126 MISSING while one is left). Fixable = 0: needs a person (an OWNER CHECK) -
        a check of the list written in a way 126 does not recognise, or another procedure or function that reads
-       security.ROLE_PERMISSION or compares role names without both the Owner and the Admin. Searched with CHARINDEX,
-       never LIKE (in LIKE the _ of ROLE_PERMISSION would match "Role permissions" in a comment), and with the case of
-       the letters (a lower-case "role_permission" in a comment is no OWNER CHECK). */
+       security.ROLE_PERMISSION or compares role names without both the Owner and the Admin. "Reads ROLE_PERMISSION":
+       SQL Server's own dependency list says so (sys.sql_expression_dependencies: a reference in any case of the letters,
+       never one in a comment), or the text holds the name in capitals (dynamic SQL has no dependency). Searched with
+       CHARINDEX, never LIKE (in LIKE the _ of ROLE_PERMISSION would match "Role permissions" in a comment), and with the
+       case of the letters (a lower-case "role_permission" in a comment is no OWNER CHECK). */
     WITH P AS (
         SELECT p.Name, p.Kind, p.Old, p.New, p.Purpose, p.Needs, OBJECT_DEFINITION(OBJECT_ID(p.Name)) AS T
         FROM security.fn_FullAccess_Patches() p
         WHERE p.Kind <> 'message'
     ), S AS (
-        SELECT P.Name, P.Kind, P.Purpose, P.T,
+        SELECT P.Name, P.Kind, P.Purpose, P.T, rt.ReadsTable,
                CASE WHEN CHARINDEX(P.New, P.T) > 0 AND (CHARINDEX(P.Old, P.New) > 0 OR CHARINDEX(P.Old, P.T) = 0)
                     THEN 1 ELSE 0 END AS Done,
                CASE WHEN CHARINDEX(P.Old, P.T) > 0
@@ -384,7 +389,7 @@ AS RETURN
                     THEN 1 ELSE 0 END AS CanFix,
                /* the rule is met in another way (changed by hand) */
                CASE P.Kind
-                    WHEN 'perm'  THEN CASE WHEN CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, P.T COLLATE Latin1_General_CS_AS) = 0
+                    WHEN 'perm'  THEN CASE WHEN rt.ReadsTable = 0
                                             AND (CHARINDEX(N'vw_RolePermissionEffective', P.T) > 0 OR CHARINDEX(N'fn_UserHasPermission', P.T) > 0)
                                            THEN 1 ELSE 0 END
                     WHEN 'role'  THEN CASE WHEN CHARINDEX(N'fn_FullAccessRoles', P.T) > 0 OR CHARINDEX(N'fn_UserHasFullAccess', P.T) > 0
@@ -392,6 +397,12 @@ AS RETURN
                     WHEN 'guard' THEN CASE WHEN CHARINDEX(N'usp_User_AssertOwnerRoleChange', P.T) > 0 THEN 1 ELSE 0 END
                     ELSE 0 END AS MetOtherwise
         FROM P
+        CROSS APPLY (SELECT CASE WHEN CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, P.T COLLATE Latin1_General_CS_AS) > 0
+                                   OR EXISTS (SELECT 1 FROM sys.sql_expression_dependencies d
+                                              WHERE d.referencing_id = OBJECT_ID(P.Name)
+                                                AND (d.referenced_id = OBJECT_ID(N'security.ROLE_PERMISSION')
+                                                     OR (d.referenced_schema_name = N'security' AND d.referenced_entity_name = N'ROLE_PERMISSION')))
+                                 THEN 1 ELSE 0 END AS ReadsTable) rt
         WHERE P.T IS NOT NULL
     )
     SELECT S.Name, S.Kind, CAST(1 AS BIT) AS Fixable,
@@ -416,14 +427,20 @@ AS RETURN
     FROM S
     WHERE NOT (S.Done = 0 AND S.CanFix = 1)
       AND ((S.Done = 0 AND S.MetOtherwise = 0)
-           OR (S.Kind = 'perm' AND CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, S.T COLLATE Latin1_General_CS_AS) > 0))
+           OR (S.Kind = 'perm' AND S.ReadsTable = 1))
     UNION ALL
     SELECT CONCAT(OBJECT_SCHEMA_NAME(m.object_id), N'.', OBJECT_NAME(m.object_id)), 'other', CAST(0 AS BIT),
-           CAST(CASE WHEN CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
+           CAST(CASE WHEN rd.ReadsTable = 1
                      THEN N'reads security.ROLE_PERMISSION directly, so the Owner and Admin (who have no ticked rows) do not pass it. Ask security.fn_UserHasPermission(@UserId, ''CODE''), or read security.vw_RolePermissionEffective.'
                      ELSE N'compares role names (''HR'' or ''Admin'') without both the Owner and the Admin. Check whether they should pass: security.fn_FullAccessRoles() beside the role name.'
                 END AS NVARCHAR(600))
     FROM sys.sql_modules m
+    CROSS APPLY (SELECT CASE WHEN CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
+                               OR EXISTS (SELECT 1 FROM sys.sql_expression_dependencies d
+                                          WHERE d.referencing_id = m.object_id
+                                            AND (d.referenced_id = OBJECT_ID(N'security.ROLE_PERMISSION')
+                                                 OR (d.referenced_schema_name = N'security' AND d.referenced_entity_name = N'ROLE_PERMISSION')))
+                             THEN 1 ELSE 0 END AS ReadsTable) rd
     WHERE m.object_id NOT IN (SELECT OBJECT_ID(x.Name)
                               FROM (VALUES (N'security.fn_FullAccessRoles'), (N'security.fn_UserHasFullAccess'), (N'security.vw_RolePermissionEffective'),
                                            (N'security.fn_UserHasPermission'), (N'security.usp_User_AssertOwnerRoleChange'),
@@ -433,7 +450,7 @@ AS RETURN
                               WHERE OBJECT_ID(x.Name) IS NOT NULL
                               UNION
                               SELECT OBJECT_ID(p.Name) FROM security.fn_FullAccess_Patches() p WHERE OBJECT_ID(p.Name) IS NOT NULL)
-      AND (CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
+      AND (rd.ReadsTable = 1
            OR ((CHARINDEX(N'''HR''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
                 OR CHARINDEX(N'''Admin''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0)
                AND NOT (CHARINDEX(N'''Owner''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
@@ -653,4 +670,22 @@ IF NOT EXISTS (SELECT 1 FROM security.fn_FullAccessRoles() WHERE UPPER(REPLACE(N
                  '. A role named Owner and one named Admin are expected - check the role names on Security, Roles.');
 ELSE
     PRINT CONCAT('126: every permission, now and later, is held by: ', @full, '.');
+
+/* the Owner role (as security.usp_User_AssertOwnerRoleChange reads it) with no active user: nobody can approve payroll,
+   and while NOBODY holds it, whoever manages users (the Admin holds USER_MANAGE for good) may give it to an account of
+   his choice - the "first Owner" rule */
+DECLARE @OwnerRoles TABLE (RoleId INT PRIMARY KEY);
+INSERT INTO @OwnerRoles (RoleId)
+SELECT r.RoleId FROM security.[ROLE] r WHERE r.Name = N'Owner'
+UNION
+SELECT f.RoleId FROM security.fn_FullAccessRoles() f WHERE UPPER(REPLACE(f.Name COLLATE Latin1_General_BIN2, N' ', N'')) = N'OWNER';
+IF EXISTS (SELECT 1 FROM @OwnerRoles)
+   AND NOT EXISTS (SELECT 1 FROM security.USER_ROLE ur JOIN @OwnerRoles o ON o.RoleId = ur.RoleId
+                   JOIN security.[USER] u ON u.UserId = ur.UserId WHERE u.IsActive = 1)
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM security.USER_ROLE ur JOIN @OwnerRoles o ON o.RoleId = ur.RoleId)
+        PRINT '126 OWNER CHECK: nobody holds the Owner role - whoever manages users can name the Owner (and so approve payroll). Give the Owner role to the owner now (Security, Users).';
+    ELSE
+        PRINT '126 OWNER CHECK: the Owner role is held only by disabled accounts - nobody can approve payroll. Enable the owner''s account (Security, Users).';
+END
 GO

@@ -544,10 +544,14 @@ EXEC (N'CREATE PROCEDURE dbo.qa3_fa_hr_only @u INT AS SELECT 1 FROM security.USE
 EXEC (N'CREATE PROCEDURE dbo.qa3_fa_admin_only @u INT AS SELECT payroll.fn_UserHasRole(@u, N''Admin'');');
 EXEC (N'CREATE PROCEDURE dbo.qa3_fa_all_named @u INT AS SELECT 1 FROM security.USER_ROLE ur JOIN security.[ROLE] r ON r.RoleId = ur.RoleId WHERE ur.UserId = @u AND r.Name IN (N''Owner'', N''Admin'', N''HR'');');
 EXEC (N'CREATE PROCEDURE dbo.qa3_fa_plain AS /* Role permissions are listed on the page */ SELECT name FROM sys.schemas WHERE name = ''hr'';');
+/* a real reference in another case of the letters (the collation accepts it) is found through SQL Server's dependency list;
+   the same words in a comment are not */
+EXEC (N'CREATE PROCEDURE dbo.qa3_fa_reads_lower @u INT AS SELECT 1 FROM security.USER_ROLE ur JOIN security.role_permission rp ON rp.RoleId = ur.RoleId WHERE ur.UserId = @u;');
+EXEC (N'CREATE PROCEDURE dbo.qa3_fa_comment_lower AS /* reads security.role_permission elsewhere */ SELECT 1;');
 IF (SELECT COUNT(*) FROM security.fn_FullAccess_Pending()
-    WHERE Kind = 'other' AND Fixable = 0 AND Name IN (N'dbo.qa3_fa_reads_rp', N'dbo.qa3_fa_hr_only', N'dbo.qa3_fa_admin_only')) <> 3
-    RAISERROR('full_access 15: a procedure that reads ROLE_PERMISSION, or names HR or Admin alone, must be named as an OWNER CHECK', 16, 1);
-IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name IN (N'dbo.qa3_fa_all_named', N'dbo.qa3_fa_plain'))
+    WHERE Kind = 'other' AND Fixable = 0 AND Name IN (N'dbo.qa3_fa_reads_rp', N'dbo.qa3_fa_hr_only', N'dbo.qa3_fa_admin_only', N'dbo.qa3_fa_reads_lower')) <> 4
+    RAISERROR('full_access 15: a procedure that reads ROLE_PERMISSION (in any case), or names HR or Admin alone, must be named as an OWNER CHECK', 16, 1);
+IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name IN (N'dbo.qa3_fa_all_named', N'dbo.qa3_fa_plain', N'dbo.qa3_fa_comment_lower'))
     RAISERROR('full_access 15: a check naming the Owner and the Admin, or a comment about role permissions, is not an OWNER CHECK', 16, 1);
 IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name LIKE N'security.%FullAccess%' OR Name = N'security.usp_Role_SavePermissions'
                                                              OR Name = N'core.usp_Dashboard_Get')

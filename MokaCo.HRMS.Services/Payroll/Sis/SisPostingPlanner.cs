@@ -103,6 +103,28 @@ public static class SisPostingPlanner
         return sisWorkingDay is { } today && wanted > today ? today : wanted;
     }
 
+    /// <summary>
+    /// SIS's working day as SIS works it out without asking it: today in Beirut, where the day starts at 04:00 (just
+    /// after midnight it is still yesterday there).
+    /// </summary>
+    public static DateOnly BeirutWorkingDay(DateTimeOffset now)
+        => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, MokaCo.HRMS.Services.Booking.BeirutTime.Zone).DateTime.AddHours(-4));
+
+    /// <summary>
+    /// The date the run page shows (and its Post / Retry confirmation names) before anything is sent: the date rule's day,
+    /// never after today's working day in Beirut - what SIS does with a day still ahead (a run locked before its month
+    /// ends is posted dated the day it is sent). Null = the day it is sent (the SendDay rule, or a supplemental not
+    /// approved yet).
+    /// </summary>
+    public static DateOnly? PreviewDate(SisRunHeader run, string dateRule, DateTimeOffset now)
+    {
+        if (string.Equals(dateRule, SisLinkDefaults.DateSendDay, StringComparison.OrdinalIgnoreCase)) return null;
+        var wanted = ExpenseDate(run, dateRule, null);
+        if (wanted is null) return null;
+        var today = BeirutWorkingDay(now);
+        return wanted > today ? today : wanted;
+    }
+
     public static SisPlan Build(SisRunHeader run, IReadOnlyList<SisBranchCost> costs, SisPlanSettings settings, SisLookups? sis, DateOnly? expenseDate)
     {
         var problems = new List<string>();
@@ -252,9 +274,29 @@ public static class SisPostingPlanner
             .ToList();
         if (closed.Count == 0) return null;
         var date = plan.ExpenseDate is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "the expense date";
-        return $"SIS did not save the expenses: the day is closed in SIS ({string.Join(" ", closed.Take(4))}). Nothing was saved in SIS, and nothing is "
+        return $"{ClosedDayStart}{string.Join(" ", closed.Take(4))}{ClosedDayEnd} Nothing was saved in SIS, and nothing is "
                + $"retried by itself. Ask the SIS manager (a SIS user with the Daily Closing \"Reopen\" permission) to reopen {date} for the branch named, "
                + "then press Retry; or choose \"the day it is sent\" on the SIS link page and press Retry.";
+    }
+
+    /// <summary>How <see cref="ClosedDayText"/> starts, and what closes SIS's own words in it.</summary>
+    public const string ClosedDayStart = "SIS did not save the expenses: the day is closed in SIS (";
+    public const string ClosedDayEnd = ").";
+
+    /// <summary>
+    /// The figures of a closed-day refusal, for the run page's own words (English or Arabic): SIS's words, and the date
+    /// that was sent. Null when the message is not one.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string>? ClosedDayArgs(string? message, DateTime? expenseDate)
+    {
+        if (message is null || !message.StartsWith(ClosedDayStart, StringComparison.Ordinal)) return null;
+        var end = message.IndexOf(ClosedDayEnd + " Nothing was saved in SIS", ClosedDayStart.Length, StringComparison.Ordinal);
+        if (end < 0) return null;
+        return new Dictionary<string, string>
+        {
+            ["sisText"] = message[ClosedDayStart.Length..end],
+            ["date"] = expenseDate is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : string.Empty,
+        };
     }
 
     private static string Count(int n, string one, string many) => n == 1 ? $"1 {one}" : $"{n} {many}";

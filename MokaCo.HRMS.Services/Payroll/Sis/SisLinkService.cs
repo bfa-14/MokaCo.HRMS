@@ -44,7 +44,8 @@ public sealed record SisLinkState(
     string DefaultUrl,
     (string Email, string Password)? Credentials,
     bool CredentialsUnreadable,
-    string? Problem)
+    string? Problem,
+    string? ProblemCode = null)
 {
     public SisPlanSettings PlanSettings => new(
         Link.CategoryName, Link.PaymentType, Link.DateRule, Link.DefaultSisBranchId, Link.DefaultSisBranchName,
@@ -65,7 +66,8 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
         $"SIS refused the saved SIS user's password on {refusedAtUtc:yyyy-MM-dd HH:mm} UTC. {SisClient.PasswordRefusedAdvice}");
 
     /// <summary>
-    /// Signs in with the saved SIS user, ONCE. A refused password (401) is marked at once (payroll.usp_SisLink_SignInRefused):
+    /// Signs in with the saved SIS user, ONCE. A refused password (401), or the SIS user locked for too many wrong ones
+    /// (429 to the sign-in itself), is marked at once (payroll.usp_SisLink_SignInRefused):
     /// from then on nothing signs in with it - neither the worker after an approval, nor Retry, nor Test connection - until
     /// the SIS user or the settings are saved again, since 5 wrong passwords in a row lock the SIS account for 15 minutes.
     /// </summary>
@@ -75,7 +77,7 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
         {
             await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
         }
-        catch (SisException ex) when (ex.Kind == "PasswordRefused")
+        catch (SisException ex) when (ex.Kind is "PasswordRefused" or "LockedOut")
         {
             if (state.Link.CredentialsCipher is { Length: > 0 } cipher)
             {
@@ -102,16 +104,30 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
         var credentials = SisCredentials.Open(protector, link.CredentialsCipher);
         var unreadable = link.CredentialsCipher is { Length: > 0 } && credentials is null;
 
-        var problem = addressProblem
-            ?? SisAddress.Guard(server.Production, effective)
-            ?? SisDatabaseKey.Normalize(link.DatabaseKey).Problem
-            ?? (link.CredentialsCipher is null or { Length: 0 } ? "The SIS user's e-mail and password are not saved. Enter them on the SIS link page."
-                : unreadable ? "The saved SIS user cannot be opened on this server (it was saved on another one). Enter the e-mail and password again."
-                : string.IsNullOrWhiteSpace(link.CompanyRef) ? "The SIS company is not set. Enter its id or code on the SIS link page."
-                : link.SignInRefusedAtUtc is { } refused ? SignInRefusedProblem(refused)
-                : null);
-        return new SisLinkState(link, store.Branches, effective, server.DefaultUrl, credentials, unreadable, problem);
+        var guard = SisAddress.Guard(server.Production, effective);
+        var keyProblem = SisDatabaseKey.Normalize(link.DatabaseKey).Problem;
+        var (problem, code) = addressProblem is not null ? (addressProblem, SisProblemCodes.Address)
+            : guard is not null ? (guard, SisProblemCodes.LiveFromTest)
+            : keyProblem is not null ? (keyProblem, SisProblemCodes.DatabaseKey)
+            : link.CredentialsCipher is null or { Length: 0 } ? ("The SIS user's e-mail and password are not saved. Enter them on the SIS link page.", SisProblemCodes.NoUser)
+            : unreadable ? ("The saved SIS user cannot be opened on this server (it was saved on another one). Enter the e-mail and password again.", SisProblemCodes.UserUnreadable)
+            : string.IsNullOrWhiteSpace(link.CompanyRef) ? ("The SIS company is not set. Enter its id or code on the SIS link page.", SisProblemCodes.NoCompany)
+            : link.SignInRefusedAtUtc is { } refused ? (SignInRefusedProblem(refused), SisProblemCodes.SignInRefused)
+            : ((string?)null, (string?)null);
+        return new SisLinkState(link, store.Branches, effective, server.DefaultUrl, credentials, unreadable, problem, code);
     }
+}
+
+/// <summary>Which problem stops the link (SisLinkState.Problem): the settings page words some of them itself ("below").</summary>
+public static class SisProblemCodes
+{
+    public const string Address = "address";
+    public const string LiveFromTest = "liveFromTest";
+    public const string DatabaseKey = "databaseKey";
+    public const string NoUser = "noUser";
+    public const string UserUnreadable = "userUnreadable";
+    public const string NoCompany = "noCompany";
+    public const string SignInRefused = "signInRefused";
 }
 
 /* ---- what the settings page is answered with --------------------------------------------------------------- */
@@ -120,6 +136,7 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
 /// <param name="DatabaseKey">One of SIS's testing-site databases (X-SIS-Database); null = none.</param>
 /// <param name="SameServer">SIS is reached on this computer (127.0.0.1) under its own name: the server's setting Sis:SameServer.</param>
 /// <param name="SignInRefusedAtUtc">SIS refused the saved password then: no sign-in until the SIS user or the settings are saved again.</param>
+/// <param name="ProblemCode">Which problem <paramref name="Problem"/> is (<see cref="SisProblemCodes"/>); null with none.</param>
 public sealed record SisLinkView(
     bool Enabled,
     string? BaseUrl,
@@ -142,7 +159,8 @@ public sealed record SisLinkView(
     IReadOnlyList<SisBranchMapRow> Branches,
     string? DatabaseKey,
     bool SameServer,
-    DateTime? SignInRefusedAtUtc);
+    DateTime? SignInRefusedAtUtc,
+    string? ProblemCode = null);
 
 public sealed record SisActionResult(bool Ok, string Message);
 
@@ -186,7 +204,7 @@ public sealed class SisLinkService(
             link.CategoryName, link.PaymentType, link.DateRule, link.DefaultSisBranchId, link.DefaultSisBranchName,
             link.CredentialsCipher is { Length: > 0 }, state.CredentialsUnreadable, link.CredentialsAtUtc, link.CredentialsBy,
             link.ModifiedAtUtc, link.ModifiedBy, reader.Production, state.Problem, state.Branches,
-            SisDatabaseKey.Normalize(link.DatabaseKey).Key ?? link.DatabaseKey, reader.SameServer, link.SignInRefusedAtUtc);
+            SisDatabaseKey.Normalize(link.DatabaseKey).Key ?? link.DatabaseKey, reader.SameServer, link.SignInRefusedAtUtc, state.ProblemCode);
     }
 
     public async Task<SisActionResult> SaveAsync(SisLinkSaveRequest request, int userId)

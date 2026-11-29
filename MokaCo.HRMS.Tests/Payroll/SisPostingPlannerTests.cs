@@ -170,6 +170,20 @@ public class SisPostingPlannerTests
     }
 
     [Fact]
+    public void The_preview_date_never_goes_past_today_s_working_day_in_Beirut_which_starts_at_four()
+    {
+        // 29 Nov 2026 22:30 UTC = 30 Nov 00:30 in Beirut (UTC+2): still the 29th for SIS (its day starts at 04:00)
+        var lateNight = new DateTimeOffset(2026, 11, 29, 22, 30, 0, TimeSpan.Zero);
+        Assert.Equal(new DateOnly(2026, 11, 29), SisPostingPlanner.BeirutWorkingDay(lateNight));
+        Assert.Equal(new DateOnly(2026, 11, 30), SisPostingPlanner.BeirutWorkingDay(new DateTimeOffset(2026, 11, 30, 2, 0, 0, TimeSpan.Zero)));
+
+        // an early lock: the month's last day is still ahead, so the day it would be sent
+        Assert.Equal(new DateOnly(2026, 11, 29), SisPostingPlanner.PreviewDate(Run(), "PeriodEnd", lateNight));
+        Assert.Equal(new DateOnly(2026, 11, 30), SisPostingPlanner.PreviewDate(Run(), "PeriodEnd", new DateTimeOffset(2026, 12, 3, 9, 0, 0, TimeSpan.Zero)));
+        Assert.Null(SisPostingPlanner.PreviewDate(Run(), "SendDay", lateNight));
+    }
+
+    [Fact]
     public void References_find_the_run_again_and_descriptions_name_the_month_and_the_branch_within_SIS_limits()
     {
         SisRunHeader R(int id, string period = "2026-11") { var r = Run(period: period); r.PayrollRunId = id; return r; }

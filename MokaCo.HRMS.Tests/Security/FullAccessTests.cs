@@ -342,6 +342,8 @@ public class FullAccessTests
     [InlineData(2, "Administrator")]     // Owner -> another full-access name: payroll approval admits the role named Owner
     [InlineData(1, "Owner")]             // ...and then Admin -> Owner would make the Admin's role the approver's
     [InlineData(1, "System Admin")]
+    [InlineData(2, "Ow ner")]            // still full access, but payroll approval compares the exact name 'Owner'
+    [InlineData(1, "Ad min")]
     public async Task A_full_access_role_is_not_renamed_to_the_other_ones_name(int roleId, string name)
     {
         var r = new Roles();
@@ -353,20 +355,22 @@ public class FullAccessTests
     }
 
     [Theory]
-    [InlineData(2, "OWNER")]
-    [InlineData(1, " admin ")]
-    public async Task A_full_access_role_may_change_only_the_case_or_the_spaces_of_its_name(int roleId, string name)
+    [InlineData(2, "OWNER", "OWNER")]
+    [InlineData(1, " admin ", "admin")]  // saved without the spaces at either end: SQL compares a leading space
+    public async Task A_full_access_role_may_change_only_the_case_of_its_name(int roleId, string name, string saved)
     {
         var r = new Roles();
 
         Assert.IsType<NoContentResult>(await r.Controller.Update(roleId, new RoleRequest { Name = name }));
 
-        r.Repo.Verify(x => x.UpdateAsync(roleId, name, 5), Times.Once());
+        r.Repo.Verify(x => x.UpdateAsync(roleId, saved, 5), Times.Once());
     }
 
     [Theory]
     [InlineData("Owner", "owner", true)]
-    [InlineData("System Admin", "SystemAdmin", true)]
+    [InlineData("System Admin", "SystemAdmin", false)]
+    [InlineData("Owner", "Ow ner", false)]
+    [InlineData("Owner", " OWNER ", true)]
     [InlineData("Owner", "Administrator", false)]
     [InlineData("Admin", "Owner", false)]
     [InlineData("Admin", "Administrator", false)]
@@ -673,5 +677,171 @@ public class FullAccessTests
             Assert.Equal(50000, ex.Number);
             Assert.Equal(FullAccessRoles.CannotChange, ex.Message);
         }
+    }
+
+    /* ---- scripts beside and after 126 (trap 38), the pending list, the closing line ---- */
+
+    /// <summary>
+    /// A numbered script other than 126 that installs one of the checks 126 edits from its own copy (124 and 125 do; a
+    /// later one may) runs security.usp_FullAccess_Align after it: applied again on a database that has 126 (a repair or a
+    /// newer copy), it would otherwise put the old check back, check-scripts would show 126 missing, and the update
+    /// scripts would stop with "still missing after applying them" with the database already changed.
+    /// </summary>
+    [Fact]
+    public void A_script_that_installs_one_of_126s_checks_aligns_them_again_after_it()
+    {
+        var docs = Path.Combine(RepoRoot(), "docs");
+        var text126 = Code(File.ReadAllText(Directory.GetFiles(docs, "126_*.sql").Single()), keepStrings: true);
+        var start = text126.IndexOf("FUNCTION security.fn_FullAccess_Patches", StringComparison.Ordinal);
+        var end = text126.IndexOf("CREATE OR ALTER FUNCTION security.fn_FullAccess_HeaderAt", StringComparison.Ordinal);
+        var names = System.Text.RegularExpressions.Regex.Matches(text126[start..end], @"\(\s*\d+\s*,\s*N'([a-z]+\.\w+)'")
+            .Select(m => m.Groups[1].Value).Distinct().ToList();
+        Assert.Contains("hr.usp_Employee_SetExempt", names);
+        Assert.Contains("attendance.fn_RosterRebuild_May", names);
+
+        var checkedScripts = new List<string>();
+        foreach (var file in Directory.GetFiles(docs, "*.sql"))
+        {
+            var fileName = Path.GetFileName(file);
+            var m = System.Text.RegularExpressions.Regex.Match(fileName, @"^(\d+)_");
+            if (!m.Success || int.Parse(m.Groups[1].Value) < 124 || fileName.StartsWith("126_", StringComparison.Ordinal)) continue;
+            var code = Code(File.ReadAllText(file), keepStrings: false);
+            var last = -1;
+            foreach (var name in names)
+            {
+                var (schema, obj) = (name.Split('.')[0], name.Split('.')[1]);
+                foreach (System.Text.RegularExpressions.Match c in System.Text.RegularExpressions.Regex.Matches(code,
+                             $@"CREATE\s+(OR\s+ALTER\s+)?(PROC|PROCEDURE|FUNCTION)\s+\[?{schema}\]?\.\[?{obj}\]?(?![A-Za-z0-9_])",
+                             System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    last = Math.Max(last, c.Index);
+            }
+            if (last < 0) continue;
+            checkedScripts.Add(fileName);
+            var align = code.LastIndexOf("EXEC security.usp_FullAccess_Align", StringComparison.OrdinalIgnoreCase);
+            Assert.True(align > last, $"{fileName} installs one of script 126's checks but does not run EXEC security.usp_FullAccess_Align after it (MOKACO_HANDOFF.md trap 38).");
+        }
+        Assert.Contains(checkedScripts, f => f.StartsWith("124_", StringComparison.Ordinal));
+        Assert.Contains(checkedScripts, f => f.StartsWith("125_", StringComparison.Ordinal));
+    }
+
+    /// <summary>A T-SQL text without its comments (-- and nested /* */), and without its strings unless kept.</summary>
+    private static string Code(string sql, bool keepStrings)
+    {
+        var sb = new System.Text.StringBuilder(sql.Length);
+        int i = 0, depth = 0;
+        while (i < sql.Length)
+        {
+            char c = sql[i], n = i + 1 < sql.Length ? sql[i + 1] : '\0';
+            if (depth > 0)
+            {
+                if (c == '/' && n == '*') { depth++; i += 2; continue; }
+                if (c == '*' && n == '/') { depth--; i += 2; sb.Append(' '); continue; }
+                i++; continue;
+            }
+            if (c == '-' && n == '-') { while (i < sql.Length && sql[i] != '\n') i++; continue; }
+            if (c == '/' && n == '*') { depth = 1; i += 2; continue; }
+            if (c == '\'')
+            {
+                var j = i + 1;
+                while (j < sql.Length && !(sql[j] == '\'' && (j + 1 >= sql.Length || sql[j + 1] != '\''))) j += sql[j] == '\'' ? 2 : 1;
+                sb.Append(keepStrings ? sql[i..Math.Min(j + 1, sql.Length)] : "''");
+                i = j + 1; continue;
+            }
+            sb.Append(c); i++;
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// "Reads ROLE_PERMISSION" is what SQL Server's own dependency list says, so a reference written in another case of
+    /// the letters (security.role_permission, which the database's collation accepts) is an OWNER CHECK too; the same
+    /// words in a comment are not.
+    /// </summary>
+    [DbFact]
+    public async Task A_procedure_that_reads_role_permission_in_lower_case_is_pending_and_a_comment_is_not()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        await db.ExecuteAsync(
+            "EXEC (N'CREATE PROCEDURE dbo.usp_QA126_Lower @U INT AS SELECT COUNT(*) FROM security.USER_ROLE ur JOIN security.role_permission rp ON rp.RoleId = ur.RoleId WHERE ur.UserId = @U;');" +
+            "EXEC (N'CREATE PROCEDURE dbo.usp_QA126_Comment AS /* the security.role_permission page */ SELECT 1;');", transaction: tx);
+
+        var pending = (await db.QueryAsync<(string Name, string Kind, bool Fixable, string Reason)>(
+            "SELECT Name, Kind, Fixable, Reason FROM security.fn_FullAccess_Pending()", transaction: tx)).ToList();
+
+        var lower = Assert.Single(pending, p => p.Name == "dbo.usp_QA126_Lower");
+        Assert.Equal("other", lower.Kind);
+        Assert.False(lower.Fixable);
+        Assert.StartsWith("reads security.ROLE_PERMISSION directly", lower.Reason);
+        Assert.DoesNotContain(pending, p => p.Name == "dbo.usp_QA126_Comment");
+    }
+
+    /// <summary>A replacement of 126's list never holds a line comment: the live text may go on after the old fragment on
+    /// the same line, and "--" would swallow it (the refusal after it gone, the procedure still compiling).</summary>
+    [DbFact]
+    public async Task No_replacement_of_126_carries_a_line_comment()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        var withComment = (await db.QueryAsync<int>(
+            "SELECT Seq FROM security.fn_FullAccess_Patches() WHERE CHARINDEX(N'--', New) > 0")).ToList();
+        Assert.Empty(withComment);
+    }
+
+    /// <summary>
+    /// 126's closing lines: with no active user in the Owner role, an OWNER CHECK (the update scripts show only those
+    /// lines). While nobody holds it, whoever manages users may name the Owner; held only by disabled accounts, nobody can
+    /// approve payroll.
+    /// </summary>
+    [DbFact]
+    public async Task The_closing_lines_of_126_warn_when_the_owner_role_has_no_active_user()
+    {
+        var script = File.ReadAllText(Directory.GetFiles(Path.Combine(RepoRoot(), "docs"), "126_*.sql").Single());
+        var batches = System.Text.RegularExpressions.Regex.Split(script, @"^\s*GO\s*$", System.Text.RegularExpressions.RegexOptions.Multiline)
+            .Where(b => b.Trim().Length > 0).ToList();
+        var closing = batches[^1];
+        Assert.Contains("OWNER CHECK", closing);
+
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+
+        async Task<List<string>> Run()
+        {
+            var lines = new List<string>();
+            void Collect(object _, SqlInfoMessageEventArgs e) => lines.AddRange(e.Errors.Cast<SqlError>().Select(x => x.Message));
+            db.InfoMessage += Collect;
+            try
+            {
+                await using var cmd = new SqlCommand(closing, db, (SqlTransaction)tx);
+                await cmd.ExecuteNonQueryAsync();
+            }
+            finally
+            {
+                db.InfoMessage -= Collect;
+            }
+            return lines;
+        }
+
+        // the stand-in: an active Owner - no warning about the Owner role
+        await db.ExecuteAsync(
+            @"IF NOT EXISTS (SELECT 1 FROM security.USER_ROLE ur JOIN security.[ROLE] r ON r.RoleId = ur.RoleId JOIN security.[USER] u ON u.UserId = ur.UserId
+                             WHERE r.Name = N'Owner' AND u.IsActive = 1)
+              BEGIN
+                  INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA126 active owner', N'x', 1);
+                  INSERT INTO security.USER_ROLE (UserId, RoleId) SELECT SCOPE_IDENTITY(), RoleId FROM security.[ROLE] WHERE Name = N'Owner';
+              END", transaction: tx);
+        Assert.DoesNotContain(await Run(), l => l.Contains("the Owner role", StringComparison.Ordinal) && l.Contains("OWNER CHECK", StringComparison.Ordinal));
+
+        // held only by disabled accounts
+        await db.ExecuteAsync(
+            @"UPDATE u SET IsActive = 0 FROM security.[USER] u
+              WHERE u.UserId IN (SELECT ur.UserId FROM security.USER_ROLE ur JOIN security.[ROLE] r ON r.RoleId = ur.RoleId WHERE r.Name = N'Owner')", transaction: tx);
+        Assert.Contains(await Run(), l => l.StartsWith("126 OWNER CHECK: the Owner role is held only by disabled accounts", StringComparison.Ordinal));
+
+        // held by nobody
+        await db.ExecuteAsync(
+            "DELETE ur FROM security.USER_ROLE ur JOIN security.[ROLE] r ON r.RoleId = ur.RoleId WHERE r.Name = N'Owner'", transaction: tx);
+        Assert.Contains(await Run(), l => l.StartsWith("126 OWNER CHECK: nobody holds the Owner role - whoever manages users can name the Owner", StringComparison.Ordinal));
     }
 }
