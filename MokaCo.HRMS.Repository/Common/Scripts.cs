@@ -60,6 +60,14 @@ public static class Scripts
     public const string RosterLeaders123 = "docs/123_roster_leaders.sql";
 
     /// <summary>
+    /// The Owner and Admin roles always hold every permission: the checks in the database read
+    /// security.vw_RolePermissionEffective, and what a role grants is saved by security.usp_Role_SavePermissions, which
+    /// refuses the two. Without it the API still gives the two every permission (the token's full-access claim) and
+    /// saves a role's permissions with the replace from before it.
+    /// </summary>
+    public const string OwnerAdminFullAccess126 = "docs/126_owner_admin_full_access.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -107,5 +115,8 @@ public static class Scripts
         // The last procedure the script creates: a run that stopped half-way, or an earlier copy of the script (before
         // the picker's candidates), still reads as missing.
         new(RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates"),
+        // The last procedure the script creates, after it has aligned the live permission checks: a run that stopped
+        // half-way still reads as missing. check-scripts.sql also reads hr.fn_CallerScope's own text.
+        new(OwnerAdminFullAccess126, "security.usp_Role_SavePermissions"),
     ];
 }

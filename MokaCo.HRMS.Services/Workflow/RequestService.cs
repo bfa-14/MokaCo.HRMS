@@ -1,3 +1,4 @@
+using MokaCo.HRMS.Model.Security;
 using MokaCo.HRMS.Model.Workflow;
 using MokaCo.HRMS.Repository.Security;
 using MokaCo.HRMS.Repository.Workflow;
@@ -331,7 +332,8 @@ public class RequestService : IRequestService
     /// <summary>
     /// The subject is matched on EMPLOYEE id rather than user id — the header carries the employee the
     /// request is about, and the caller's own employee record is what the controller already resolved.
-    /// The role names are read from the database, not the token: only permissions are in the claims.
+    /// The role names are read from the database, not the token: only permissions are in the claims. HR, and the Owner
+    /// and Admin, who hold everything (script 126) - the procedure admits the same three.
     /// </summary>
     private async Task<bool> MayCancelAsync(RequestHeader header, RequestCaller caller)
     {
@@ -341,9 +343,8 @@ public class RequestService : IRequestService
         if (caller.EmployeeId is int me && header.EmployeeId == me)
             return true;
 
-        var roles = await _users.GetRoleNamesAsync(caller.UserId);
-        return roles.Any(r => r.Equals("HR", StringComparison.OrdinalIgnoreCase)
-                           || r.Equals("Admin", StringComparison.OrdinalIgnoreCase));
+        var roles = (await _users.GetRoleNamesAsync(caller.UserId) ?? []).ToList();
+        return roles.Any(r => r.Equals("HR", StringComparison.OrdinalIgnoreCase)) || FullAccessRoles.AnyFullAccess(roles);
     }
 
     /// <summary>

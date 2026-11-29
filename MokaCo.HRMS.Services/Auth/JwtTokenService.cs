@@ -35,6 +35,9 @@ public class JwtTokenService : IJwtTokenService
         };
         if (user.SessionStamp is Guid stamp)
             claims.Add(new Claim(SessionStampClaim, stamp.ToString("N")));
+        // the Owner and Admin (script 126): every permission, including a code added after this token was issued
+        if (user.FullAccess)
+            claims.Add(new Claim(FullAccessRoles.ClaimType, "true"));
         // one "perm" claim per permission -> checked by the authorization policy
         foreach (var p in permissions)
             claims.Add(new Claim("perm", p));

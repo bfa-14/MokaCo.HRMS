@@ -75,7 +75,10 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'fn_ShiftHoursOn', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_DayReport_Create')), N'')) > 0
                                                        AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID('attendance.usp_Shift_RederiveDays') AND name = N'@Failed'), 1, 0),
        N'usp_Shift_GetChanges, the change log trigger, usp_Correction_Create and usp_DayReport_Create call fn_ShiftHoursOn, usp_Shift_RederiveDays has @Failed'),
- (123, N'123_roster_leaders.sql',                  IIF(OBJECT_ID('attendance.usp_AutoRoster_GetLeaderCandidates') IS NOT NULL, 1, 0), N'attendance.usp_AutoRoster_GetLeaderCandidates');
+ (123, N'123_roster_leaders.sql',                  IIF(OBJECT_ID('attendance.usp_AutoRoster_GetLeaderCandidates') IS NOT NULL, 1, 0), N'attendance.usp_AutoRoster_GetLeaderCandidates'),
+ (126, N'126_owner_admin_full_access.sql',         IIF(OBJECT_ID('security.usp_Role_SavePermissions') IS NOT NULL
+                                                       AND CHARINDEX(N'vw_RolePermissionEffective', ISNULL(OBJECT_DEFINITION(OBJECT_ID('hr.fn_CallerScope')), N'')) > 0, 1, 0),
+       N'security.usp_Role_SavePermissions, and hr.fn_CallerScope reads vw_RolePermissionEffective (re-running 105 undoes it: run 126 again)');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

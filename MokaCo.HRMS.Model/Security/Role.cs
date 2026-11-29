@@ -10,4 +10,8 @@ public class Role
     public int? CreatedBy { get; set; }
     public DateTime? ModifiedAt { get; set; }
     public int? ModifiedBy { get; set; }
+
+    /// <summary>The Owner or the Admin: holds every permission, always (script 126, <see cref="FullAccessRoles"/>).
+    /// Read from the name, never stored; the Roles &amp; permissions page shows such a role ticked and locked.</summary>
+    public bool FullAccess => FullAccessRoles.IsFullAccess(Name);
 }

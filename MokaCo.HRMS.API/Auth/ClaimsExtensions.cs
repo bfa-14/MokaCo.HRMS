@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using MokaCo.HRMS.Model.Security;
 
 namespace MokaCo.HRMS.Api.Auth;
 
@@ -15,9 +16,17 @@ public static class ClaimsExtensions
     public static int UserId(this ClaimsPrincipal user)
         => int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.FindFirstValue("sub")!);
 
-    /// <summary>Whether the caller holds a permission code, read from the "perm" claims.</summary>
+    /// <summary>
+    /// Whether the caller holds a permission code: read from the "perm" claims, and ALWAYS true for the Owner and the
+    /// Admin (script 126: the token's full-access claim), even for a code the token was issued before. Every
+    /// [HasPermission] policy and every check in the controllers comes through here.
+    /// </summary>
     public static bool HasPermission(this ClaimsPrincipal user, string code)
-        => user.HasClaim("perm", code);
+        => user.HasFullAccess() || user.HasClaim("perm", code);
+
+    /// <summary>The Owner or the Admin: the token carries <see cref="FullAccessRoles.ClaimType"/> (script 126).</summary>
+    public static bool HasFullAccess(this ClaimsPrincipal user)
+        => user.HasClaim(FullAccessRoles.ClaimType, "true");
 
     /// <summary>
     /// REFERENCE LISTS (shift times, branch, department and position names, pay components, currencies, leave
