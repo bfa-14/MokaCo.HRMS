@@ -382,7 +382,7 @@ public class MissingScriptFallbackTests
     {
         var day = new DateTime(2026, 8, 3);
         var import = new Mock<IImportService>();
-        import.Setup(s => s.GetPunchesByDateAsync(day, null, false)).ReturnsAsync(new[] { new RawPunch { RawLogId = 1, EmployeeId = 99, BranchId = 2 } });
+        import.Setup(s => s.GetPunchesAsync(day, day, null, false)).ReturnsAsync(new[] { new RawPunch { RawLogId = 1, EmployeeId = 99, BranchId = 2 } });
         var reports = new Mock<IReportService>();
         reports.Setup(r => r.GetMonthlyAttendanceAsync("2026-08", null)).ReturnsAsync(new ReportResult<MonthlyAttendanceHeader, MonthlyAttendanceRow>
         {

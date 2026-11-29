@@ -433,6 +433,70 @@ public class RosterRebuildTests
     }
 
     [DbFact]
+    public async Task Somebody_set_to_no_roster_is_never_in_the_preview_and_the_commit_rebuilds_the_others_inside_a_transaction_rolled_back()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var today = await db.QuerySingleAsync<DateTime>("SELECT CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE)", transaction: tx);
+        var month = new DateTime(today.Year, today.Month, 1).AddMonths(-1);
+        // A branch with one shift and two people who both punched on the 2nd; the owner is then set to "No salary,
+        // attendance or roster" (script 124): his punches stay, and the roster trigger would refuse a row of his.
+        var (branch, owner, worker) = await db.QuerySingleAsync<(int Branch, int Owner, int Worker)>(
+            """
+            DECLARE @Dep INT = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+            DECLARE @Pos INT = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+            INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild Api Exempt', 1); DECLARE @B INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+            VALUES (N'QA3 Rebuild Api 08-16', '08:00', '16:00', NULL, 0, 0, 1); DECLARE @S INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.STAFFING_REQUIREMENT (BranchId, DayOfWeek, ShiftId, MinOnDuty, IsActive) VALUES (@B, NULL, @S, 1, 1);
+            INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Rebuild Api Owner', '2020-01-01');
+            DECLARE @O INT = SCOPE_IDENTITY();
+            INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 Rebuild Api Worker', '2020-01-01');
+            DECLARE @W INT = SCOPE_IDENTITY();
+            DECLARE @Dev INT = (SELECT TOP 1 DeviceId FROM attendance.DEVICE ORDER BY DeviceId);
+            IF @Dev IS NULL BEGIN INSERT INTO attendance.DEVICE (SerialNumber, BranchId) VALUES ('QA3-RB-API-X', @B); SET @Dev = SCOPE_IDENTITY(); END
+            DECLARE @d2 DATETIME2 = DATEADD(DAY, 1, CAST(@Month AS DATETIME2));
+            INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+            SELECT @Dev, CONCAT('QA3API', e.Id), e.Id, DATEADD(MINUTE, m.M, @d2), 0, 'Device', CONCAT('QA3-RB-API-', NEWID()), 0
+            FROM (VALUES (@O), (@W)) e(Id) CROSS JOIN (VALUES (8 * 60), (16 * 60)) m(M);
+            SELECT @B AS Branch, @O AS Owner, @W AS Worker;
+            """, new { Month = month }, tx);
+        await db.ExecuteAsync("hr.usp_Employee_SetExempt", new { EmployeeId = owner, IsExempt = true, CallerUserId = (int?)null, Note = "QA3 rebuild" },
+            tx, commandType: System.Data.CommandType.StoredProcedure);
+
+        RosterRebuildSummary summary;
+        List<RosterRebuildEmployee> employees;
+        List<RosterRebuildDay> days;
+        using (var grid = await db.QueryMultipleAsync("attendance.usp_RosterRebuild_Preview",
+                   new { MonthDate = month, BranchId = branch, CallerUserId = (int?)null }, tx, commandType: System.Data.CommandType.StoredProcedure))
+        {
+            summary = await grid.ReadSingleAsync<RosterRebuildSummary>();
+            await grid.ReadAsync<RosterRebuildBranch>();
+            employees = (await grid.ReadAsync<RosterRebuildEmployee>()).ToList();
+            days = (await grid.ReadAsync<RosterRebuildDay>()).ToList();
+            await grid.ReadAsync<RosterRebuildShift>();
+        }
+
+        var inMonth = DateTime.DaysInMonth(month.Year, month.Month);
+        Assert.Equal(1, summary.Employees);
+        Assert.Equal(worker, Assert.Single(employees).EmployeeId);
+        Assert.DoesNotContain(days, d => d.EmployeeId == owner);
+        Assert.Equal(inMonth, days.Count);
+
+        var committed = await db.QuerySingleAsync<RosterRebuildCommitted>("attendance.usp_RosterRebuild_Commit",
+            new { MonthDate = month, BranchId = branch, PlanHash = summary.PlanHash, ChoicesJson = (string?)null, ExcuseLateEarly = false, CallerUserId = (int?)null },
+            tx, commandType: System.Data.CommandType.StoredProcedure);
+
+        Assert.Equal((inMonth, 1), (committed.DaysChanged, committed.BranchesApproved));
+        Assert.Equal(0, await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @owner", new { owner }, tx));
+        Assert.Equal(inMonth, await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @worker", new { worker }, tx));
+        Assert.Equal(1, await db.QuerySingleAsync<int>(
+            "SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @worker AND IsRestDay = 0", new { worker }, tx));
+        await tx.RollbackAsync();
+    }
+
+    [DbFact]
     public async Task The_nightly_net_finishes_a_run_left_unfinished_inside_a_transaction_rolled_back()
     {
         await using var db = new SqlConnection(DbFactAttribute.ConnectionString);

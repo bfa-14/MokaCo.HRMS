@@ -7,7 +7,8 @@
    started (the days from the 1st to yesterday, Beirut), approved or not.
 
    WHAT EACH EMPLOYEE-DAY BECOMES (the people employed that day in that branch, branch of the day =
-   hr.fn_EmployeeBranchOn; removed employees are left out):
+   hr.fn_EmployeeBranchOn; removed employees are left out, and so is anybody set to "No salary, attendance or roster",
+   script 124 - see below):
      2 or more punches       a WORKING row on the branch's shift whose start (its hours in force that day,
                              attendance.fn_ShiftHoursOn) is nearest the first punch. A rest day that was worked, a
                              day with no row and a worked public holiday become working days the same way.
@@ -101,11 +102,15 @@
      (the month no longer points at it).
 
    The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_FinishPending, the LAST object this script creates.
-   The exemption of script 124 (hr.EMPLOYEE.IsExempt) is a one-line addition in fn_RosterRebuild_Plan, marked there.
+   PEOPLE SET TO "NO SALARY, ATTENDANCE OR ROSTER" (script 124, hr.EMPLOYEE.IsExempt) ARE NEVER REBUILT: the plan leaves
+   them out, so the preview never lists them (their punches stay in RAW_DEVICE_LOG), a choice for one of their days is
+   refused like any day that is not a one-punch day of the plan, the commit writes and logs nothing for them, and the
+   attribution check never reads them. It has to: script 124's trigger attendance.trg_ShiftAssignment_NoExempt refuses
+   a whole statement that adds a roster row for such a person, so one row of theirs would refuse the month.
    A later script that redefines one of the three edited procedures must keep its "script 125 (rebuild approval)"
    block (deploy/check-scripts.sql reads it; applying 125 again only re-inserts the block, it never replaces a body).
 
-   Needs 96 (ROSTER_CELL), 101, 102, 108 (fn_UnrosteredDays), 117 (fn_ShiftHoursOn). Idempotent.
+   Needs 96 (ROSTER_CELL), 101, 102, 108 (fn_UnrosteredDays), 117 (fn_ShiftHoursOn), 124 (IsExempt). Idempotent.
    Apply: sqlcmd -C -I -b -d <database> -i docs/125_roster_rebuild_from_attendance.sql
    ============================================================================ */
 SET NOCOUNT ON;
@@ -119,8 +124,9 @@ IF OBJECT_ID('attendance.ROSTER_CELL') IS NULL OR OBJECT_ID('attendance.fn_Unros
    OR OBJECT_ID('attendance.usp_Roster_RederiveMonth') IS NULL OR OBJECT_ID('attendance.usp_Anomaly_DecideAll') IS NULL
    OR OBJECT_ID('hr.fn_CallerScope') IS NULL OR OBJECT_ID('payroll.fn_IsPeriodPaid') IS NULL
    OR OBJECT_ID('workflow.usp_Reversal_UndoEffects') IS NULL OR OBJECT_ID('attendance.fn_AttributedWorkDate') IS NULL
+   OR COL_LENGTH('hr.EMPLOYEE', 'IsExempt') IS NULL OR OBJECT_ID('attendance.trg_ShiftAssignment_NoExempt') IS NULL
 BEGIN
-    RAISERROR('125_roster_rebuild_from_attendance.sql: an earlier numbered script is missing here (96, 101, 102, 108 or 117). Apply them first. Nothing was applied.', 16, 1);
+    RAISERROR('125_roster_rebuild_from_attendance.sql: an earlier numbered script is missing here (96, 101, 102, 108, 117 or 124). Apply them first. Nothing was applied.', 16, 1);
     SET NOEXEC ON;
 END
 GO
@@ -445,15 +451,16 @@ BEGIN
     DECLARE @Cal DATE = @From;
     WHILE @Cal <= @To BEGIN INSERT INTO @days (D) VALUES (@Cal); SET @Cal = DATEADD(DAY, 1, @Cal); END
 
-    /* the employee-days: employed that day, not removed, in a branch of the plan that day */
+    /* the employee-days: employed that day, not removed, not set to "No salary, attendance or roster" (script 124: no
+       roster at all - the preview, the commit and the attribution check all read this plan, and the roster trigger
+       would refuse the whole commit for one row of theirs), in a branch of the plan that day */
     INSERT INTO @plan (EmployeeId, WorkDate, BranchId)
     SELECT e.EmployeeId, d.D, x.BranchId
     FROM hr.EMPLOYEE e
     JOIN @days d ON d.D >= e.HireDate AND d.D <= ISNULL(e.TerminationDate, '99991231')
     CROSS APPLY (SELECT hr.fn_EmployeeBranchOn(e.EmployeeId, d.D) AS BranchId) x
     WHERE e.IsDeleted = 0
-      -- script 124 (owner exemption): add the next line once hr.EMPLOYEE.IsExempt exists - exempt people are never rebuilt
-      -- AND ISNULL(e.IsExempt, 0) = 0
+      AND ISNULL(e.IsExempt, 0) = 0                                    -- script 124: exempt people are never rebuilt
       AND x.BranchId IN (SELECT BranchId FROM @br);
     IF NOT EXISTS (SELECT 1 FROM @plan) RETURN;
 
@@ -1021,7 +1028,8 @@ BEGIN
     FROM attendance.SHIFT_ASSIGNMENT sa
     JOIN #rb125_plan p ON p.EmployeeId = sa.EmployeeId AND p.WorkDate = sa.WorkDate
     WHERE p.Changed = 1 AND p.CurExists = 1
-      AND sa.IsRestDay = p.CurIsRestDay AND (p.CurIsRestDay = 1 OR sa.ShiftId = p.CurShiftId);
+      AND ISNULL(sa.IsRestDay, 0) = ISNULL(p.CurIsRestDay, 0)          -- NULL-safe: a working row without a shift matches itself
+      AND (ISNULL(p.CurIsRestDay, 0) = 1 OR ISNULL(sa.ShiftId, -1) = ISNULL(p.CurShiftId, -1));
     SET @Upd = @@ROWCOUNT;
 
     INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay, ModifiedUtc)
@@ -1281,7 +1289,7 @@ BEGIN
            @MissingLeft   = SUM(CASE WHEN an.[Type] = 'MissingPunch' THEN 1 ELSE 0 END)
     FROM attendance.ATTENDANCE_ANOMALY an
     JOIN attendance.ATTENDANCE_RECORD a ON a.AttendanceId = an.AttendanceId
-    JOIN hr.EMPLOYEE e ON e.EmployeeId = a.EmployeeId
+    JOIN hr.EMPLOYEE e ON e.EmployeeId = a.EmployeeId AND e.IsExempt = 0     -- script 124: nothing of theirs is to decide
     WHERE an.WorkDate BETWEEN @Month AND @MonthEnd AND an.Decision IS NULL
       AND ISNULL(a.BranchId, e.BranchId) IN (SELECT BranchId FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId);
 

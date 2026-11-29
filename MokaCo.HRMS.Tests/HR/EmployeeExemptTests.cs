@@ -8,6 +8,7 @@ using Moq;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Api.Controllers;
 using MokaCo.HRMS.Api.Hubs;
+using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Model.HR;
 using MokaCo.HRMS.Repository.Attendance;
 using MokaCo.HRMS.Repository.Common;
@@ -106,6 +107,26 @@ public class EmployeeExemptTests
 
         Assert.Equal([3, 1, 2], ExemptEmployees.Without(rows, new HashSet<int> { 9, 40 }, r => r.EmployeeId).Select(r => r.EmployeeId));
         Assert.Equal([3, 1, 9, 2], ExemptEmployees.Without(rows, new HashSet<int>(), r => r.EmployeeId).Select(r => r.EmployeeId));
+    }
+
+    [Fact]
+    public void The_punches_of_exempt_people_and_the_unresolved_punches_of_their_pins_are_dropped()
+    {
+        static RawPunch P(long id, int? employee, int device, string pin) => new() { RawLogId = id, EmployeeId = employee, DeviceId = device, EnrollPin = pin };
+        var rows = new[]
+        {
+            P(1, 3, 1, "0003"), P(2, 9, 1, "0009"),             // a worker, the owner
+            P(3, null, 1, "0009"),                               // the owner's PIN on device 1, reaching nobody
+            P(4, null, 2, "0009"),                               // the same PIN on another device: somebody else's
+            P(5, null, 1, "9"),                                  // '9' is not '0009'
+            P(6, null, 1, "0777"),                               // a PIN nobody is enrolled on
+            P(7, null, 1, "0009 "),                              // the owner's PIN with a trailing blank, as SQL Server compares it
+        };
+        var exempt = new HashSet<int> { 9 };
+        var pins = new HashSet<(int DeviceId, string Pin)> { (1, "0009") };
+
+        Assert.Equal([1L, 4, 5, 6], ExemptEmployees.WithoutPunches(rows, exempt, pins).Select(r => r.RawLogId));
+        Assert.Equal([1L, 2, 3, 4, 5, 6, 7], ExemptEmployees.WithoutPunches(rows, new HashSet<int>(), new HashSet<(int, string)>()).Select(r => r.RawLogId));
     }
 
     [Fact]
@@ -375,6 +396,55 @@ public class EmployeeExemptTests
             new { o = s.Owner }, s.Tx));
     }
 
+    /// <summary>
+    /// Production's supplemental generator replaced, inside the test's transaction (rolled back), by one that answers
+    /// 41 payslips and 7 warnings, and that pays the exempt owner too when <paramref name="paysOwner"/> is set.
+    /// </summary>
+    private static async Task StubGeneratorAsync(Seed s, bool paysOwner)
+    {
+        await s.Db.ExecuteAsync("EXEC sp_rename N'payroll.usp_PayrollRun_GenerateSupplemental', N'usp_PayrollRun_GenerateSupplemental_ZZ';",
+            transaction: s.Tx);
+        var pay = paysOwner
+            ? $"INSERT INTO payroll.PAYSLIP (PayrollRunId, EmployeeId, EmployeeName) VALUES (@PayrollRunId, {s.Owner}, N'ZZ Exempt Owner');"
+            : "";
+        await s.Db.ExecuteAsync(
+            $"""
+            CREATE PROCEDURE payroll.usp_PayrollRun_GenerateSupplemental @PayrollRunId INT, @ActedByUserId INT
+            AS BEGIN
+                SET NOCOUNT ON;
+                {pay}
+                SELECT @PayrollRunId AS PayrollRunId, 41 AS PayslipCount, 7 AS PayslipsWithWarnings;
+            END
+            """, transaction: s.Tx);
+    }
+
+    [DbFact]
+    public async Task The_generators_own_answer_stands_when_nobody_exempt_was_taken_out()
+    {
+        await using var s = await Seed.OpenAsync();
+        var (run, hr) = await SupplementalAsync(s);
+        await StubGeneratorAsync(s, paysOwner: false);
+
+        var result = await PayrollRepository.GenerateSupplementalAsync(s.Db, s.Tx, run, hr);
+
+        Assert.NotNull(result);
+        Assert.Equal((run, 41, 7), (result.PayrollRunId, result.PayslipCount, result.PayslipsWithWarnings));
+    }
+
+    [DbFact]
+    public async Task The_clean_ups_answer_replaces_the_generators_when_it_took_a_payslip_out()
+    {
+        await using var s = await Seed.OpenAsync();
+        var (run, hr) = await SupplementalAsync(s);
+        await StubGeneratorAsync(s, paysOwner: true);
+
+        var result = await PayrollRepository.GenerateSupplementalAsync(s.Db, s.Tx, run, hr);
+
+        Assert.NotNull(result);
+        Assert.Equal((run, 0, 0), (result.PayrollRunId, result.PayslipCount, result.PayslipsWithWarnings));
+        Assert.Equal(0, await s.Db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM payroll.PAYSLIP WHERE PayrollRunId = @run", new { run }, s.Tx));
+    }
+
     [DbFact]
     public async Task A_run_that_still_pays_somebody_exempt_is_never_approved()
     {
@@ -421,15 +491,19 @@ public class EmployeeExemptTests
               AND NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE_BRANCH_HISTORY h WHERE h.EmployeeId = e.EmployeeId);
             INSERT INTO attendance.DEVICE (SerialNumber, BranchId, [Name]) VALUES (CONCAT('ZZ-EX-', @b), @b, N'ZZ exempt device');
             DECLARE @Dev INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.EMPLOYEE_DEVICE (EmployeeId, DeviceId, EnrollPin) VALUES (@o, @Dev, 'ZZEX1');
             INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
             VALUES (@Dev, 'ZZEX1', @o, '2099-08-11T08:00:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 1),
                    (@Dev, 'ZZEX2', @w, '2099-08-11T08:05:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 1),
-                   (@Dev, 'ZZEX9', NULL, '2099-08-11T08:10:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 0);
+                   (@Dev, 'ZZEX9', NULL, '2099-08-11T08:10:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 0),
+                   (@Dev, 'ZZEX1', NULL, '2099-08-12T08:15:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 0);
             """, new { o = s.Owner, w = s.Worker, b = s.Branch }, s.Tx);
 
         // before the setting both are listed (the procedures themselves are not filtered)
         var leaveBefore = (await RosterRepository.ReadLeaveDaysAsync(s.Db, s.Tx, new DateTime(2099, 8, 10), new DateTime(2099, 8, 10), s.Branch, null)).ToList();
         Assert.Contains(leaveBefore, l => l.EmployeeId == s.Owner);
+        Assert.Contains(await IngestionRepository.ReadPunchesAsync(s.Db, s.Tx, new DateTime(2099, 8, 12), new DateTime(2099, 8, 12), null, true),
+            p => p.EmployeeId is null && p.EnrollPin == "ZZEX1");
 
         await s.SetAsync(s.Owner, true);
 
@@ -437,10 +511,13 @@ public class EmployeeExemptTests
         Assert.Contains(leave, l => l.EmployeeId == s.Worker);
         Assert.DoesNotContain(leave, l => l.EmployeeId == s.Owner);
 
-        var punches = (await IngestionRepository.ReadPunchesByDateAsync(s.Db, s.Tx, new DateTime(2099, 8, 11), null, false)).ToList();
+        var punches = (await IngestionRepository.ReadPunchesAsync(s.Db, s.Tx, new DateTime(2099, 8, 11), new DateTime(2099, 8, 12), null, false)).ToList();
         Assert.Contains(punches, p => p.EmployeeId == s.Worker);
         Assert.Contains(punches, p => p.EmployeeId is null && p.EnrollPin == "ZZEX9");       // a PIN nobody is enrolled on stays listed
         Assert.DoesNotContain(punches, p => p.EmployeeId == s.Owner);
+        Assert.DoesNotContain(punches, p => p.EnrollPin == "ZZEX1");                          // nor one on his PIN that reached nobody
+        Assert.DoesNotContain(await IngestionRepository.ReadPunchesAsync(s.Db, s.Tx, new DateTime(2099, 8, 12), new DateTime(2099, 8, 12), null, true),
+            p => p.EnrollPin == "ZZEX1");
         // the punch is still stored, for audit
         Assert.Equal(1, await s.Db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @o", new { o = s.Owner }, s.Tx));
     }

@@ -125,9 +125,10 @@ public class PayrollRepository : IPayrollRepository
     /// The supplemental generator and, in the SAME transaction, script 124's clean-up. The generator is production's own
     /// procedure (no numbered script defines it, so it is not redefined: trap 13) and pays whoever has an unpaid
     /// adjustment for the period - somebody set to "No salary, attendance or roster" too. Right after it,
-    /// payroll.usp_PayrollRun_DropExemptPayslips takes their payslips out and answers the run's counts as they now are,
-    /// which replaces the generator's answer. Without script 124 the generator's answer stands. Public so a test can
-    /// run both inside its own transaction and roll them back.
+    /// payroll.usp_PayrollRun_DropExemptPayslips takes their payslips out and answers the run's counts as they now are.
+    /// That answer replaces the generator's only when it removed a payslip (its warning count follows script 117's rule,
+    /// which production's generator may not share); otherwise, and without script 124, the generator's answer stands.
+    /// Public so a test can run both inside its own transaction and roll them back.
     /// </summary>
     public static async Task<PayrollRunGenerateResult?> GenerateSupplementalAsync(IDbConnection db, IDbTransaction tx, int payrollRunId, int actedByUserId)
     {
@@ -141,11 +142,28 @@ public class PayrollRepository : IPayrollRepository
             "SELECT OBJECT_ID(@name)", new { name = DropExemptPayslipsProcedure }, tx) is not null;
         if (!hasCleanUp)
             return generated;
-        return await db.QuerySingleAsync<PayrollRunGenerateResult>(
+        var cleaned = await db.QuerySingleAsync<DropExemptPayslipsAnswer>(
             DropExemptPayslipsProcedure,
             new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId },
             tx,
             commandType: CommandType.StoredProcedure);
+        if (cleaned.PayslipsRemoved == 0 && generated is not null)
+            return generated;
+        return new PayrollRunGenerateResult
+        {
+            PayrollRunId = cleaned.PayrollRunId,
+            PayslipCount = cleaned.PayslipCount,
+            PayslipsWithWarnings = cleaned.PayslipsWithWarnings,
+        };
+    }
+
+    /// <summary>payroll.usp_PayrollRun_DropExemptPayslips's one row: the run's counts as they now are, and what it removed.</summary>
+    private sealed class DropExemptPayslipsAnswer
+    {
+        public int PayrollRunId { get; set; }
+        public int PayslipCount { get; set; }
+        public int PayslipsWithWarnings { get; set; }
+        public int PayslipsRemoved { get; set; }
     }
 
     public async Task<PayrollRunStatusResult?> SendToReviewAsync(int payrollRunId, int actedByUserId)

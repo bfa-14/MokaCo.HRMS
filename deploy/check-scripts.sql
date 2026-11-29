@@ -88,8 +88,9 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'IsExempt', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Create')), N'')) > 0
                                                        AND OBJECT_ID('attendance.trg_ShiftAssignment_NoExempt') IS NOT NULL
                                                        AND OBJECT_ID('payroll.usp_PayrollRun_DropExemptPayslips') IS NOT NULL
+                                                       AND OBJECT_ID('hr.usp_Employee_GetExemptPins') IS NOT NULL
                                                        AND COL_LENGTH('hr.EMPLOYEE_EXEMPT_LOG', 'RequestsClosed') IS NOT NULL, 1, 0),
-       N'hr.usp_Employee_SetExempt, IsExempt, the roster trigger, usp_PayrollRun_DropExemptPayslips, and 10 redefined procedures read IsExempt'),
+       N'hr.usp_Employee_SetExempt, IsExempt, the roster trigger, usp_PayrollRun_DropExemptPayslips, usp_Employee_GetExemptPins, and 10 redefined procedures read IsExempt'),
  (125, N'125_roster_rebuild_from_attendance.sql',  IIF(OBJECT_ID('attendance.usp_RosterRebuild_FinishPending') IS NOT NULL
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterMonth_Get')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_RosterApproval_Create')), N'')) > 0

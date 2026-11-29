@@ -1,12 +1,13 @@
 /* Script 124 (docs/124_owner_exemption.sql) - "NO SALARY, ATTENDANCE OR ROSTER" (hr.EMPLOYEE.IsExempt).
-   1  Turning it on removes what is not paid, in one transaction: roster rows, EVERY attendance day with its anomalies
-      (a day with a correction request goes too - pending or long closed - with its corrections; an open "wrong day"
-      report is closed), the payslip of a Draft run (the run reads out of date until it is regenerated); raw punches
-      stay, marked processed; the roster month stays "not changed since approval". Readiness then ignores everything
-      of the person: punches, the quarantined punches of their PIN, anomalies, corrections, exit variances, rostered
-      days with no record, days not on the roster. A regenerate makes no payslip; a new punch makes no attendance day;
-      a stale non-manual day is removed by the day rule; the generators skip the person; the one-cell roster writer
-      and the manual writer refuse by name.
+   1  Turning it on removes what is not paid, in one transaction: roster rows, EVERY attendance day with its
+      anomalies (a day with a correction request goes too - pending or long closed - with its corrections; an open
+      "wrong day" report is closed, an answered one no longer points at the removed correction), the payslip of a
+      Draft run (the run reads out of date until it is regenerated); raw punches stay, marked processed; the roster
+      month stays "not changed since approval". Readiness then ignores everything of the person: punches, the
+      quarantined punches of their PIN, anomalies, corrections, exit variances, rostered days with no record, days
+      not on the roster. A regenerate makes no payslip; a new punch makes no attendance day; a stale non-manual day
+      is removed by the day rule; the generators skip the person; the one-cell roster writer and the manual writer
+      refuse by name.
    2  The roster table: a stray row of the person (written before the setting) can still be removed through the
       Roster page's delete; a writer that skips the guard is refused by name by the table's trigger, an INSERT or an
       UPDATE that moves a row to the person or changes theirs; a touch that changes nothing passes; a manager of another
@@ -31,7 +32,8 @@ SET QUOTED_IDENTIFIER ON;
 /* ======================================== 1. turning it on cleans what is not paid ======================================== */
 BEGIN TRAN;
 DECLARE @fails INT = 0, @err NVARCHAR(2000), @m NVARCHAR(2000), @n INT, @n2 INT, @Hr INT, @B INT, @S INT, @Dev INT, @Basic INT,
-        @O INT, @W INT, @Run INT, @d DATE, @UAllowed INT, @RAllowed INT, @lc0 DATETIME2, @raw0 INT, @Att2 BIGINT, @Att4 BIGINT, @Rep INT;
+        @O INT, @W INT, @Run INT, @d DATE, @UAllowed INT, @RAllowed INT, @lc0 DATETIME2, @raw0 INT, @Att2 BIGINT, @Att4 BIGINT, @Rep INT,
+        @Corr4 INT, @Rep4 INT;
 DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
 DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
 DECLARE @x TABLE (EmployeeId INT, IsExempt BIT, Changed BIT, RosterDaysRemoved INT, AttendanceDaysRemoved INT, RequestsClosed INT,
@@ -118,8 +120,13 @@ SET @Att2 = (SELECT AttendanceId FROM attendance.ATTENDANCE_RECORD WHERE Employe
 SET @Att4 = (SELECT AttendanceId FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @O AND WorkDate = '2099-08-04');
 INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus) VALUES (@Att2, @Hr, N'QA3 exempt correction', 'Pending');
 INSERT INTO attendance.ATTENDANCE_CORRECTION (AttendanceId, RequestedBy, Reason, ApprovalStatus) VALUES (@Att4, @Hr, N'QA3 exempt old correction', 'Rejected');
+SET @Corr4 = SCOPE_IDENTITY();
 INSERT INTO attendance.DAY_REPORT (EmployeeId, WorkDate, [Message], ReportedByUserId) VALUES (@O, '2099-08-05', N'QA3 exempt wrong day', @Hr);
 SET @Rep = SCOPE_IDENTITY();
+/* a "wrong day" report answered long ago by the old correction of the 4th: it must not point at a removed correction */
+INSERT INTO attendance.DAY_REPORT (EmployeeId, WorkDate, [Message], ReportedByUserId, [Status], DecidedByUserId, DecidedAtUtc, CorrectionId)
+VALUES (@O, '2099-08-04', N'QA3 exempt wrong day answered', @Hr, 'Accepted', @Hr, SYSUTCDATETIME(), @Corr4);
+SET @Rep4 = SCOPE_IDENTITY();
 INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@O, @S, '2099-08-09', 0);
 INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
 VALUES (@Dev, 'QA3EX1', @O,   '2099-08-06T08:01:00', 0, 'Device', CONVERT(VARCHAR(64), NEWID()), 1),
@@ -160,6 +167,8 @@ IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_CORRECTION WHERE AttendanceId IN 
 IF NOT EXISTS (SELECT 1 FROM attendance.DAY_REPORT WHERE ReportId = @Rep AND [Status] = 'Rejected' AND DecidedAtUtc IS NOT NULL
                  AND DecisionNote = N'Closed: the employee is set to "No salary, attendance or roster".')
     BEGIN SET @fails += 1; RAISERROR('13: the owner''s open "wrong day" report should be closed, with a note.', 16, 1); END
+IF NOT EXISTS (SELECT 1 FROM attendance.DAY_REPORT WHERE ReportId = @Rep4 AND [Status] = 'Accepted' AND CorrectionId IS NULL)
+    BEGIN SET @fails += 1; RAISERROR('13: the answered "wrong day" report should stay Accepted and stop pointing at the removed correction.', 16, 1); END
 IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @O)
     BEGIN SET @fails += 1; RAISERROR('13: an anomaly of the owner is still there.', 16, 1); END
 IF (SELECT COUNT(*) FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @W) <> 5 OR (SELECT COUNT(*) FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @W) <> 5

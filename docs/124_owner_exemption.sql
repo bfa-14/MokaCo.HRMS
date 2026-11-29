@@ -15,7 +15,8 @@
    2  TURNING IT ON CLEANS WHAT IS NOT PAID, in the same transaction: the person's roster rows (and auto-roster cells)
       on days not in a paid period, ALL their attendance days of unpaid periods (anomalies and punch pairs go with
       them; so do the correction requests on those days, pending or closed - the day they are about is gone - and the
-      person's open "wrong day" reports of those periods are closed), the exit-permission leave posted for those days,
+      person's open "wrong day" reports of those periods are closed; an answered one stops pointing at a removed
+      correction), the exit-permission leave posted for those days,
       and their payslip in any Draft or Review run - a primary run then reads "out of date" and cannot be approved
       until it is regenerated. The punches stay in attendance.RAW_DEVICE_LOG (marked processed). A roster month stays
       "approved, not changed" (the header's LastChangedUtc is put back): the person simply has no roster. It takes the
@@ -48,8 +49,10 @@
         - procedures that exist in the repository only as stale unnumbered copies (trap 13, CON-7):
           attendance.usp_Attendance_MonthlySummary_All / _MonthlyByBranch, report.usp_Report_MonthlyAttendance /
           _DailyAttendance;
-        - production's own raw punch list (attendance.usp_RawLog_GetByDate: Daily attendance's Punches view, the Today
-          board's last punch, the punch pipeline) - the punches stay stored, no page lists them;
+        - production's own raw punch list (attendance.usp_RawLog_GetByDate, read only by GET api/attendance/punches:
+          Daily attendance's Punches view, the Today board's last punch, the punch pipeline card) - the punches stay
+          stored, no page lists them; an unresolved punch on a PIN enrolled for them goes too
+          (hr.usp_Employee_GetExemptPins);
         - the markers of other scripts (trap 19): report.usp_Report_WorkedTime_Days (113),
           attendance.usp_AutoRoster_GetLeaderCandidates (123) and attendance.usp_Roster_GetLeaveDays (102: the roster's
           leave overlay, the Today board's "on leave").
@@ -62,7 +65,7 @@
    STALE-COPY GUARDS. Sixteen procedures and functions are redefined from the numbered scripts that last defined them
    (87, 99, 102, 103, 108, 117). The first batches stop the whole script (nothing applied) when a live copy
    has a parameter this script does not know or lacks the text the repo copy holds: it is then newer than the repo and
-   is merged by hand. A new name (the table, its two triggers, the four new procedures) that already exists must be
+   is merged by hand. A new name (the table, its two triggers, the five new procedures) that already exists must be
    this script's own. A later script that redefines one of the sixteen must start from THIS script's body
    (deploy/check-scripts.sql reads IsExempt in the main ones and shows 124 as missing when it is lost).
 
@@ -92,8 +95,8 @@ GO
 DECLARE @foreign NVARCHAR(MAX) = NULL;
 SELECT @foreign = STRING_AGG(n.Name, N', ')
 FROM (VALUES (N'hr.EMPLOYEE_EXEMPT_LOG'), (N'hr.tr_EMPLOYEE_EXEMPT_LOG_KeepForever'), (N'hr.usp_Employee_GetExemptIds'),
-             (N'hr.usp_Employee_GetExemptHistory'), (N'hr.usp_Employee_SetExempt'), (N'attendance.trg_ShiftAssignment_NoExempt'),
-             (N'payroll.usp_PayrollRun_DropExemptPayslips')) n(Name)
+             (N'hr.usp_Employee_GetExemptPins'), (N'hr.usp_Employee_GetExemptHistory'), (N'hr.usp_Employee_SetExempt'),
+             (N'attendance.trg_ShiftAssignment_NoExempt'), (N'payroll.usp_PayrollRun_DropExemptPayslips')) n(Name)
 WHERE OBJECT_ID(n.Name) IS NOT NULL
   AND CASE WHEN n.Name = N'hr.EMPLOYEE_EXEMPT_LOG'
                THEN IIF(OBJECTPROPERTY(OBJECT_ID(n.Name), 'IsUserTable') = 1 AND COL_LENGTH(n.Name, N'AttendanceDaysRemoved') IS NOT NULL
@@ -2124,6 +2127,20 @@ BEGIN
 END;
 GO
 
+/* The device PINs enrolled for the exempt people: a punch on one of them that reached no employee is still theirs, so
+   the API leaves it out of production's raw punch list too (the unresolved punches of Daily attendance's Punches view). */
+CREATE OR ALTER PROCEDURE hr.usp_Employee_GetExemptPins
+AS
+BEGIN
+    SET NOCOUNT ON;
+    /* script 124 */
+    SELECT ed.DeviceId, ed.EnrollPin
+    FROM attendance.EMPLOYEE_DEVICE ed
+    JOIN hr.EMPLOYEE e ON e.EmployeeId = ed.EmployeeId AND e.IsExempt = 1
+    ORDER BY ed.DeviceId, ed.EnrollPin;
+END;
+GO
+
 /* Every change of the setting for one employee, newest first: who, when, on or off, the note, what was removed. */
 CREATE OR ALTER PROCEDURE hr.usp_Employee_GetExemptHistory
     @EmployeeId INT
@@ -2279,8 +2296,14 @@ BEGIN
         WHERE a.EmployeeId = @EmployeeId AND payroll.fn_IsPeriodPaid(a.EmployeeId, a.WorkDate) = 0;
 
         /* the correction requests on those days go first (they point at the day): a pending one can no longer be
-           approved - the person has no attendance - and a closed one is the history of a day that is gone. Counted. */
-        DELETE c FROM attendance.ATTENDANCE_CORRECTION c JOIN @dayRows d ON d.AttendanceId = c.AttendanceId;
+           approved - the person has no attendance - and a closed one is the history of a day that is gone. Counted.
+           A "wrong day" report answered by one of them no longer points at it (there is no foreign key to say so). */
+        DECLARE @corr TABLE (CorrectionId INT NOT NULL PRIMARY KEY);
+        INSERT INTO @corr (CorrectionId)
+        SELECT c.CorrectionId FROM attendance.ATTENDANCE_CORRECTION c JOIN @dayRows d ON d.AttendanceId = c.AttendanceId;
+        UPDATE r SET CorrectionId = NULL
+        FROM attendance.DAY_REPORT r JOIN @corr x ON x.CorrectionId = r.CorrectionId;
+        DELETE c FROM attendance.ATTENDANCE_CORRECTION c JOIN @corr x ON x.CorrectionId = c.CorrectionId;
         SET @Requests = @@ROWCOUNT;
         /* the person's open "wrong day" reports of unpaid periods are answered (nothing is left to correct) */
         UPDATE attendance.DAY_REPORT

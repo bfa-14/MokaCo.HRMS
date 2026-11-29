@@ -168,9 +168,9 @@ public class AttendanceIngestionController : ControllerBase
         else
             return BadRequest(new { error = "A date is required." });
 
-        var punches = new List<RawPunch>();
-        foreach (var day in DayRange.Days(first, last))
-            punches.AddRange(await _import.GetPunchesByDateAsync(day, deviceId, unresolvedOnly));
+        // One call for the period: the raw log is read one day at a time on one connection, and the people set to
+        // "No salary, attendance or roster" (script 124) are read once and left out.
+        var punches = await _import.GetPunchesAsync(first, last, deviceId, unresolvedOnly);
         var scope = await scopes.ForCallerAsync(HttpContext, first, last);
         // Newest first over the whole period, as a single day has always been.
         return Ok(punches.Where(p => scope.SeesPunch(p.EmployeeId, p.BranchId)).OrderByDescending(p => p.PunchTimeUtc));
