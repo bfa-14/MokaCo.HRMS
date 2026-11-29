@@ -50,6 +50,7 @@ check_scripts() {
   grep -q "^Database: $DB\." <<< "$out" || { echo "$out" | tail -n 5; die "the check did not run in $DB. Nothing was changed."; }
   MISSING=$(sed -n 's/^Missing, in apply order: //p' <<< "$out")
   [[ -n "$MISSING" ]] || { echo "$out"; die "could not read the list of missing scripts (above)"; }
+  grep -E 'OWNER CHECK' <<< "$out" | sed 's/^/    /' || true
   echo "    missing, in apply order: $MISSING"
 }
 

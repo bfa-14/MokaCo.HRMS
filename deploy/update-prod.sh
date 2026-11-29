@@ -48,7 +48,7 @@ check_scripts() {
   MISSING=$(sed -n 's/^Missing, in apply order: //p' <<< "$out")
   BOOKING=$(sed -n 's/.*Booking tables of the base: //p' <<< "$out")
   [[ -n "$MISSING" ]] || { echo "$out"; die "could not read the list of missing scripts (above)"; }
-  grep -E 'MISSING' <<< "$out" | grep -v '^Database:' | sed 's/^/    /' || true
+  grep -E 'MISSING|OWNER CHECK' <<< "$out" | grep -v '^Database:' | sed 's/^/    /' || true
   echo "    missing, in apply order: $MISSING"
 }
 

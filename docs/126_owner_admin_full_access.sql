@@ -13,31 +13,52 @@
 
    WHAT THIS SCRIPT ADDS
    1. security.fn_FullAccessRoles()  -> RoleId, Name: THE ONE LIST of the roles that always hold every permission -
-      the Owner and the Admin, case and spaces ignored, with the spellings "Administrator" and "System Admin". The API
-      keeps the same list (FullAccessRoles, MokaCo.HRMS.Model); a database test holds the two together.
+      the Owner and the Admin, with the spellings "Administrator" and "System Admin". Spaces and the case of the letters
+      are ignored; any other character (an accented or full-width letter, another kind of space) makes it another role.
+      The API keeps the same rule (FullAccessRoles, MokaCo.HRMS.Model) and so does the web (src/auth/fullAccess.ts); a
+      database test holds the API and the database together.
    2. security.fn_UserHasFullAccess(@UserId) -> 1 when the user holds such a role.
-   3. security.vw_RolePermissionEffective (RoleId, PermissionId): what a role grants - its ticked rows, and EVERY
-      permission for the Owner and Admin roles, codes added later included. No row of ROLE_PERMISSION is needed for
-      them (none is added or removed here).
+   3. security.vw_RolePermissionEffective (RoleId, PermissionId, and AssignedAt / AssignedBy where the table has them):
+      what a role grants - its ticked rows, and EVERY permission for the Owner and Admin roles, codes added later
+      included. No row of ROLE_PERMISSION is needed for them (none is added or removed here).
    4. security.fn_UserHasPermission(@UserId, @Code) -> 1 when the user holds the code (the Owner and Admin: always,
-      even a code not in security.PERMISSION yet). NULL user = the system itself: 1, as every @CallerUserId here.
+      even a code not in security.PERMISSION yet). NULL user = the system itself (jobs, procedure-to-procedure calls):
+      1, as every @CallerUserId here. A public or anonymous path must never pass NULL for "nobody".
       A new procedure checks a permission with this, never by joining ROLE_PERMISSION.
-   5. security.usp_FullAccess_Align: edits the LIVE text of the checks that read permissions or role names, and only
-      where each holds the fragment exactly as the repo wrote it. The rest of each object is left exactly as it is
-      live (production holds procedures newer than the repo: CON-7, MOKACO_HANDOFF.md §11 trap 13). Anything else is
-      left alone and printed as an OWNER CHECK with the lines to change by hand. Idempotent; a later script that
-      redefines one of these objects from a copy runs EXEC security.usp_FullAccess_Align at its end.
+   5. security.usp_User_AssertOwnerRoleChange @UserId (NULL = a new account), @RoleIds, @ActedBy: only the Owner gives
+      or takes the Owner role (the owner's rule "the last approval on the salaries must be by the owner": the Admin
+      holds USER_MANAGE for good, so he could otherwise make himself the Owner and approve payroll). Nobody gives it to
+      himself. While NOBODY holds the Owner role yet, whoever manages users may give it to somebody else (setting a
+      system up). NULL caller = the system itself. The API calls it before every change of a user's roles, and
+      security.usp_User_SetRoles calls it too.
+   6. security.fn_FullAccess_Patches(): THE LIST of the live checks this script edits, with the fragment as the repo
+      wrote it and its replacement:
         reads permissions (ROLE_PERMISSION -> vw_RolePermissionEffective):
           hr.fn_CallerScope (EMP_VIEW_ALL: every branch), attendance.fn_MayDecideUnrostered (OFFROSTER_TODAY / _PAST),
           hr.usp_Employee_GetSwapCounterparts (REQUEST_RAISE_OTHERS), hr.usp_Employee_ApplyDueTerminations (the last
           active account that can manage users), security.usp_Permission_Holders (who holds a code),
           security.usp_User_GetPermissions (the codes in the sign-in token);
-        tests role names (now HR, or the Owner / Admin):
+        tests role names (now HR, or the Owner / Admin), and its refusal now says so:
           hr.usp_SalaryComponent_Set and _End (change a salary), workflow.usp_Request_Cancel (cancel a pending request
-          for somebody), payroll.usp_PayrollRun_Create (prepare a payroll run).
-   6. security.usp_Role_SavePermissions @RoleId, @PermissionIds ('3,5,8'), @AssignedBy -> the role's PermissionIds:
-      replaces what a role grants (rows kept keep who ticked them). Refuses the Owner and Admin roles: "Owner and Admin
-      always have every permission. Their permissions cannot be changed." The API calls it (Roles & permissions page).
+          for somebody), payroll.usp_PayrollRun_Create (prepare a payroll run);
+        security.usp_User_SetRoles: calls usp_User_AssertOwnerRoleChange (point 5).
+   7. security.fn_FullAccess_Pending() -> Name, Kind, Fixable, Reason: what still does not follow the rule.
+        Fixable = 1: one of the checks above holds its old fragment again (a later script redefined it from an older
+          copy). deploy/check-scripts.sql then shows 126 MISSING, and the update scripts run it again, which fixes it.
+        Fixable = 0: needs a person - a check above written in a way this script does not recognise, or ANY other
+          procedure or function that reads security.ROLE_PERMISSION, or compares role names ('HR', 'Admin') without both
+          the Owner and the Admin (production holds procedures the repo never had, MOKACO_HANDOFF.md §11 trap 13).
+          Printed as an OWNER CHECK, with the lines to change, here and by deploy/check-scripts.sql.
+   8. security.usp_FullAccess_Align: edits the LIVE text of each check above, and only where it holds the fragment
+      exactly as the repo wrote it (the object's header is found outside comments and strings, under its own name);
+      the rest of each object stays exactly as it is live (CON-7). All edits in one transaction: one that fails to
+      compile undoes them all and stops the script. Then it prints an OWNER CHECK for every row of point 7.
+      Idempotent; a later script that redefines one of these objects from a copy runs EXEC security.usp_FullAccess_Align
+      at its end (and if it forgets, check-scripts shows 126 missing again).
+   9. security.usp_Role_SavePermissions @RoleId, @PermissionIds ('3,5,8'), @AssignedBy -> the role's PermissionIds:
+      replaces what a role grants (rows kept keep who ticked them), one save of a role at a time. Refuses the Owner and
+      Admin roles: "Owner and Admin always have every permission. Their permissions cannot be changed." The API calls it
+      (Roles & permissions page).
 
    LEFT AS THEY ARE, ON PURPOSE
    - payroll.usp_PayrollRun_Approve: approving and locking a run stays the Owner's alone ("the last approval on the
@@ -49,7 +70,8 @@
    - core.usp_Dashboard_Get already counts the Owner and the Admin as managerial.
 
    MARKER for the deploy guard: security.usp_Role_SavePermissions - the LAST object the script creates, after the
-   live texts were aligned, so a run that stopped half-way still reads as missing.
+   live texts were aligned, so a run that stopped half-way still reads as missing. deploy/check-scripts.sql also asks
+   security.fn_FullAccess_Pending() for Fixable rows.
 
    Idempotent. Apply: sqlcmd -C -I -b -d <database> -i docs/126_owner_admin_full_access.sql
    ============================================================================ */
@@ -73,7 +95,9 @@ GO
 DECLARE @foreign NVARCHAR(MAX) = NULL;
 SELECT @foreign = STRING_AGG(o.Name, N', ')
 FROM (VALUES (N'security.fn_FullAccessRoles'), (N'security.fn_UserHasFullAccess'), (N'security.vw_RolePermissionEffective'),
-             (N'security.fn_UserHasPermission'), (N'security.usp_FullAccess_Align'), (N'security.usp_Role_SavePermissions')) o (Name)
+             (N'security.fn_UserHasPermission'), (N'security.usp_User_AssertOwnerRoleChange'), (N'security.fn_FullAccess_Patches'),
+             (N'security.fn_FullAccess_HeaderAt'), (N'security.fn_FullAccess_Pending'), (N'security.usp_FullAccess_Align'),
+             (N'security.usp_Role_SavePermissions')) o (Name)
 WHERE OBJECT_ID(o.Name) IS NOT NULL
   AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(o.Name)), N'') NOT LIKE N'%script 126%';
 
@@ -88,11 +112,16 @@ GO
 CREATE OR ALTER FUNCTION security.fn_FullAccessRoles ()
 RETURNS TABLE
 AS RETURN
-    /* script 126: the Owner and the Admin, under the spellings in use (case and spaces ignored). The API's
-       FullAccessRoles (MokaCo.HRMS.Model/Security) is the same list: change both or neither. */
+    /* script 126: the Owner and the Admin, under the spellings in use. Spaces and the case of the letters are ignored,
+       nothing else: compared in a binary collation, and only plain letters A-Z count, so a full-width or accented
+       letter, or another kind of space, is another role (the database's own collation would treat "ＡＤＭＩＮ" or
+       "Owner" + an ideographic space as the same). The API's FullAccessRoles (MokaCo.HRMS.Model/Security) and the
+       web's src/auth/fullAccess.ts apply the same rule: change all three or none. */
     SELECT r.RoleId, r.Name
     FROM security.[ROLE] r
-    WHERE UPPER(REPLACE(r.Name, N' ', N'')) IN (N'OWNER', N'ADMIN', N'ADMINISTRATOR', N'SYSTEMADMIN');
+    CROSS APPLY (SELECT REPLACE(r.Name COLLATE Latin1_General_BIN2, N' ', N'') AS [Key]) k
+    WHERE k.[Key] NOT LIKE N'%[^A-Za-z]%'
+      AND UPPER(k.[Key]) IN (N'OWNER', N'ADMIN', N'ADMINISTRATOR', N'SYSTEMADMIN');
 GO
 
 /* ==================================== 2. does this user hold one of them? ==================================== */
@@ -109,17 +138,25 @@ END;
 GO
 
 /* ==================================== 3. what a role grants ==================================== */
-CREATE OR ALTER VIEW security.vw_RolePermissionEffective
+/* AssignedAt / AssignedBy only where this database's table has them (a production procedure that reads one of them
+   still compiles against the view); NULL for the rows given to the Owner and Admin. */
+DECLARE @cols NVARCHAR(200) = N'', @nulls NVARCHAR(200) = N'', @sql NVARCHAR(MAX);
+IF COL_LENGTH('security.ROLE_PERMISSION', 'AssignedAt') IS NOT NULL
+    SELECT @cols += N', rp.AssignedAt', @nulls += N', CAST(NULL AS DATETIME2) AS AssignedAt';
+IF COL_LENGTH('security.ROLE_PERMISSION', 'AssignedBy') IS NOT NULL
+    SELECT @cols += N', rp.AssignedBy', @nulls += N', CAST(NULL AS INT) AS AssignedBy';
+SET @sql = N'CREATE OR ALTER VIEW security.vw_RolePermissionEffective
 AS
-/* script 126: a role's ticked rows, and every permission for the Owner and Admin roles - one row per role and code.
+/* script 126: a role''s ticked rows, and every permission for the Owner and Admin roles - one row per role and code.
    The permission checks read this, never ROLE_PERMISSION, so a code added later is held by the two at once. */
-SELECT rp.RoleId, rp.PermissionId
+SELECT rp.RoleId, rp.PermissionId' + @cols + N'
 FROM security.ROLE_PERMISSION rp
 WHERE NOT EXISTS (SELECT 1 FROM security.fn_FullAccessRoles() f WHERE f.RoleId = rp.RoleId)
 UNION ALL
-SELECT f.RoleId, p.PermissionId
+SELECT f.RoleId, p.PermissionId' + @nulls + N'
 FROM security.fn_FullAccessRoles() f
-CROSS JOIN security.PERMISSION p;
+CROSS JOIN security.PERMISSION p;';
+EXEC (@sql);
 GO
 
 /* ==================================== 4. does this user hold this permission? ==================================== */
@@ -128,7 +165,8 @@ RETURNS BIT
 AS
 BEGIN
     /* script 126: the Owner and Admin roles hold every code, even one not in security.PERMISSION yet; anybody else
-       through the ticked rows of their roles. NULL = the system itself (jobs, procedure-to-procedure calls): yes. */
+       through the ticked rows of their roles. NULL = the system itself (jobs, procedure-to-procedure calls): yes - so a
+       public or anonymous path must never pass NULL for "nobody". */
     IF @UserId IS NULL RETURN 1;
     IF security.fn_UserHasFullAccess(@UserId) = 1 RETURN 1;
     RETURN CASE WHEN EXISTS (SELECT 1
@@ -139,139 +177,381 @@ BEGIN
 END;
 GO
 
-/* ==================================== 5. the live checks read the full access ==================================== */
+/* ==================================== 5. only the Owner gives or takes the Owner role ==================================== */
+CREATE OR ALTER PROCEDURE security.usp_User_AssertOwnerRoleChange
+    @UserId  INT = NULL,              -- whose roles change; NULL = an account being created
+    @RoleIds NVARCHAR(MAX) = NULL,    -- the roles they will hold ('3,5,8'), as security.usp_User_SetRoles takes them
+    @ActedBy INT = NULL               -- who asks; NULL = the system itself (a script)
+AS
+BEGIN
+    /* script 126. The owner's rule: "the last approval on the salaries must be by the owner" (payroll.usp_PayrollRun_Approve
+       admits the Owner role alone). The Admin holds USER_MANAGE for good, so without this he could give himself the
+       Owner role, or give it to an account he made, and approve payroll. Refuses with THROW, so a calling procedure
+       stops too. Nothing to say when the Owner role is neither added nor removed. */
+    SET NOCOUNT ON;
+    IF @ActedBy IS NULL RETURN 0;
+
+    /* the Owner role: what the approval tests (r.Name = 'Owner', the database's collation), and the full-access rule's
+       spelling */
+    DECLARE @Owner TABLE (RoleId INT PRIMARY KEY);
+    INSERT INTO @Owner (RoleId)
+    SELECT r.RoleId FROM security.[ROLE] r WHERE r.Name = N'Owner'
+    UNION
+    SELECT f.RoleId FROM security.fn_FullAccessRoles() f WHERE UPPER(REPLACE(f.Name COLLATE Latin1_General_BIN2, N' ', N'')) = N'OWNER';
+    IF NOT EXISTS (SELECT 1 FROM @Owner) RETURN 0;
+
+    DECLARE @Wanted TABLE (RoleId INT PRIMARY KEY);
+    INSERT INTO @Wanted (RoleId)
+    SELECT DISTINCT TRY_CAST(LTRIM(RTRIM(value)) AS INT)
+    FROM STRING_SPLIT(ISNULL(@RoleIds, N''), ',')
+    WHERE LTRIM(RTRIM(value)) <> N'' AND TRY_CAST(LTRIM(RTRIM(value)) AS INT) IS NOT NULL;
+
+    DECLARE @Adds BIT = CASE WHEN EXISTS (SELECT 1 FROM @Wanted w JOIN @Owner o ON o.RoleId = w.RoleId
+                                          WHERE NOT EXISTS (SELECT 1 FROM security.USER_ROLE ur
+                                                            WHERE ur.UserId = @UserId AND ur.RoleId = w.RoleId)) THEN 1 ELSE 0 END,
+            @Removes BIT = CASE WHEN EXISTS (SELECT 1 FROM security.USER_ROLE ur JOIN @Owner o ON o.RoleId = ur.RoleId
+                                             WHERE ur.UserId = @UserId
+                                               AND NOT EXISTS (SELECT 1 FROM @Wanted w WHERE w.RoleId = ur.RoleId)) THEN 1 ELSE 0 END;
+    IF @Adds = 0 AND @Removes = 0 RETURN 0;
+
+    IF EXISTS (SELECT 1 FROM security.USER_ROLE ur JOIN @Owner o ON o.RoleId = ur.RoleId WHERE ur.UserId = @ActedBy)
+        RETURN 0;                                                       -- the Owner
+    IF @Adds = 1 AND @UserId = @ActedBy
+        THROW 50000, 'You cannot give yourself the Owner role.', 1;
+    IF EXISTS (SELECT 1 FROM security.USER_ROLE ur JOIN @Owner o ON o.RoleId = ur.RoleId)
+        THROW 50000, 'Only the Owner can give or take the Owner role.', 1;
+    RETURN 0;                                                           -- nobody is the Owner yet: setting the system up
+END;
+GO
+
+/* ==================================== 6. the live checks this script edits ==================================== */
+CREATE OR ALTER FUNCTION security.fn_FullAccess_Patches ()
+RETURNS TABLE
+AS RETURN
+    /* script 126: one row per edit. Kind: 'perm' reads permissions, 'role' tests role names, 'guard' adds the Owner-role
+       check, 'message' only rewords a refusal (never pending). Old = the fragment as the repo wrote it, New = what
+       replaces it (a guard's New ends with its Old: it is inserted before it). Needs = parameters the object must have. */
+    SELECT p.Seq, p.Name, p.Kind, CAST(p.Old AS NVARCHAR(400)) AS Old, CAST(p.New AS NVARCHAR(800)) AS New, p.Purpose, p.Hint, p.Needs
+    FROM (VALUES
+        (1,  N'hr.fn_CallerScope',                    'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'EMP_VIEW_ALL sees every branch', N'ROLE_PERMISSION', CAST(NULL AS NVARCHAR(200))),
+        (2,  N'attendance.fn_MayDecideUnrostered',    'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'OFFROSTER_TODAY / OFFROSTER_PAST', N'ROLE_PERMISSION', NULL),
+        (3,  N'hr.usp_Employee_GetSwapCounterparts',  'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'REQUEST_RAISE_OTHERS', N'ROLE_PERMISSION', NULL),
+        (4,  N'hr.usp_Employee_ApplyDueTerminations', 'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'the last active account that can manage users', N'ROLE_PERMISSION', NULL),
+        (5,  N'security.usp_Permission_Holders',      'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'who holds a permission', N'ROLE_PERMISSION', NULL),
+        (6,  N'security.usp_User_GetPermissions',     'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'the permissions in the sign-in token', N'ROLE_PERMISSION', NULL),
+        (7,  N'hr.usp_SalaryComponent_Set',           'role', N'r.Name IN (N''HR'', N''Admin'')',
+             N'(r.Name = N''HR'' OR r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f))',
+             N'HR, the Owner or the Admin changes a salary', N'r.Name', NULL),
+        (8,  N'hr.usp_SalaryComponent_End',           'role', N'r.Name IN (N''HR'', N''Admin'')',
+             N'(r.Name = N''HR'' OR r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f))',
+             N'HR, the Owner or the Admin changes a salary', N'r.Name', NULL),
+        (9,  N'workflow.usp_Request_Cancel',          'role', N'r.Name IN (N''HR'', N''Admin'')',
+             N'(r.Name = N''HR'' OR r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f))',
+             N'HR, the Owner or the Admin cancels a request for somebody', N'r.Name', NULL),
+        (10, N'payroll.usp_PayrollRun_Create',        'role', N'AND payroll.fn_UserHasRole(@CreatedByUserId, N''Admin'') = 0',
+             N'AND security.fn_UserHasFullAccess(@CreatedByUserId) = 0  -- script 126: HR, the Owner or the Admin',
+             N'HR, the Owner or the Admin prepares a payroll run', N'fn_UserHasRole', NULL),
+        (11, N'security.usp_User_SetRoles',           'guard', N'/* never leave the system without an active administrator */',
+             N'/* script 126: only the Owner gives or takes the Owner role (the last approval on the salaries is the Owner''s) */'
+               + NCHAR(10) + N'    EXEC security.usp_User_AssertOwnerRoleChange @UserId = @UserId, @RoleIds = @RoleIds, @ActedBy = @AssignedBy;'
+               + NCHAR(10) + NCHAR(10) + N'    /* never leave the system without an active administrator */',
+             N'only the Owner gives or takes the Owner role', N'USER_ROLE', N'@UserId,@RoleIds,@AssignedBy'),
+        (12, N'hr.usp_SalaryComponent_Set',           'message', N'''Only HR can change a salary.''', N'''Only HR, the Owner or the Admin can change a salary.''',
+             N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL),
+        (13, N'hr.usp_SalaryComponent_End',           'message', N'''Only HR can change a salary.''', N'''Only HR, the Owner or the Admin can change a salary.''',
+             N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL),
+        (14, N'payroll.usp_PayrollRun_Create',        'message', N'''Payroll runs are prepared by HR.''', N'''Payroll runs are prepared by HR, the Owner or the Admin.''',
+             N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL),
+        (15, N'workflow.usp_Request_Cancel',          'message', N'the employee it concerns, or HR may cancel it.''',
+             N'the employee it concerns, HR, the Owner or the Admin may cancel it.''',
+             N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL)
+    ) p (Seq, Name, Kind, Old, New, Purpose, Hint, Needs);
+GO
+
+/* ==================================== 7a. where an object's own header starts ==================================== */
+CREATE OR ALTER FUNCTION security.fn_FullAccess_HeaderAt (@Text NVARCHAR(MAX), @Name NVARCHAR(300))
+RETURNS INT
+AS
+BEGIN
+    /* script 126: the position of "CREATE" in the object's own header, "CREATE <spaces> PROC|FUNCTION <its name>", or 0.
+       Comments (--, and /* */ which nest) and strings are skipped, and the name after the keyword must be the object's
+       own (schema.name, [schema].[name] or a mix), so a comment that mentions it, or another procedure's header, is
+       never taken for it. */
+    DECLARE @S SYSNAME = PARSENAME(@Name, 2), @O SYSNAME = PARSENAME(@Name, 1);
+    DECLARE @Len INT = DATALENGTH(@Text) / 2, @i INT = 1, @c NCHAR(1), @n NCHAR(1), @Depth INT = 0, @InLine BIT = 0, @InStr BIT = 0,
+            @K INT, @J INT, @M INT;
+    IF @S IS NULL OR @O IS NULL OR @Text IS NULL RETURN 0;
+
+    WHILE @i <= @Len
+    BEGIN
+        SET @c = SUBSTRING(@Text, @i, 1);
+        SET @n = SUBSTRING(@Text, @i + 1, 1);
+        IF @InLine = 1
+        BEGIN
+            IF @c = NCHAR(10) SET @InLine = 0;
+            SET @i += 1; CONTINUE;
+        END
+        IF @Depth > 0
+        BEGIN
+            IF @c = N'/' AND @n = N'*' BEGIN SET @Depth += 1; SET @i += 2; CONTINUE; END
+            IF @c = N'*' AND @n = N'/' BEGIN SET @Depth -= 1; SET @i += 2; CONTINUE; END
+            SET @i += 1; CONTINUE;
+        END
+        IF @InStr = 1
+        BEGIN
+            IF @c = N'''' SET @InStr = 0;                               -- '' inside a string closes and opens again
+            SET @i += 1; CONTINUE;
+        END
+        IF @c = N'-' AND @n = N'-' BEGIN SET @InLine = 1; SET @i += 2; CONTINUE; END
+        IF @c = N'/' AND @n = N'*' BEGIN SET @Depth = 1; SET @i += 2; CONTINUE; END
+        IF @c = N'''' BEGIN SET @InStr = 1; SET @i += 1; CONTINUE; END
+
+        IF @c IN (N'C', N'c') AND SUBSTRING(@Text, @i, 6) = N'CREATE'
+           AND (@i = 1 OR SUBSTRING(@Text, @i - 1, 1) NOT LIKE N'[A-Za-z0-9_@#$]')
+        BEGIN
+            SET @K = @i + 6;
+            WHILE @K <= @Len AND SUBSTRING(@Text, @K, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @K += 1;
+            IF @K > @i + 6 AND SUBSTRING(@Text, @K, 4) IN (N'PROC', N'FUNC')
+            BEGIN
+                SET @J = @K;
+                WHILE @J <= @Len AND SUBSTRING(@Text, @J, 1) LIKE N'[A-Za-z]' SET @J += 1;
+                WHILE @J <= @Len AND SUBSTRING(@Text, @J, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @J += 1;
+                SET @M = CASE
+                    WHEN SUBSTRING(@Text, @J, LEN(@S) + LEN(@O) + 1) = @S + N'.' + @O THEN LEN(@S) + LEN(@O) + 1
+                    WHEN SUBSTRING(@Text, @J, LEN(@S) + LEN(@O) + 5) = N'[' + @S + N'].[' + @O + N']' THEN LEN(@S) + LEN(@O) + 5
+                    WHEN SUBSTRING(@Text, @J, LEN(@S) + LEN(@O) + 3) = N'[' + @S + N'].' + @O THEN LEN(@S) + LEN(@O) + 3
+                    WHEN SUBSTRING(@Text, @J, LEN(@S) + LEN(@O) + 3) = @S + N'.[' + @O + N']' THEN LEN(@S) + LEN(@O) + 3
+                    ELSE 0 END;
+                IF @M > 0 AND (@J + @M > @Len OR SUBSTRING(@Text, @J + @M, 1) NOT LIKE N'[A-Za-z0-9_@#$]')
+                    RETURN @i;
+            END
+        END
+        SET @i += 1;
+    END
+    RETURN 0;
+END;
+GO
+
+/* ==================================== 7b. what still does not follow the rule ==================================== */
+CREATE OR ALTER FUNCTION security.fn_FullAccess_Pending ()
+RETURNS TABLE
+AS RETURN
+    /* script 126. Fixable = 1: a check of fn_FullAccess_Patches holds its old fragment again - running 126 again fixes
+       it (deploy/check-scripts.sql shows 126 MISSING while one is left). Fixable = 0: needs a person (an OWNER CHECK) -
+       a check of the list written in a way 126 does not recognise, or another procedure or function that reads
+       security.ROLE_PERMISSION or compares role names without both the Owner and the Admin. Searched with CHARINDEX,
+       never LIKE: in LIKE the _ of ROLE_PERMISSION would match "Role permissions" in a comment. */
+    WITH P AS (
+        SELECT p.Name, p.Kind, p.Old, p.New, p.Purpose, p.Needs, OBJECT_DEFINITION(OBJECT_ID(p.Name)) AS T
+        FROM security.fn_FullAccess_Patches() p
+        WHERE p.Kind <> 'message'
+    ), S AS (
+        SELECT P.Name, P.Kind, P.Purpose, P.T,
+               CASE WHEN CHARINDEX(P.New, P.T) > 0 AND (CHARINDEX(P.Old, P.New) > 0 OR CHARINDEX(P.Old, P.T) = 0)
+                    THEN 1 ELSE 0 END AS Done,
+               CASE WHEN CHARINDEX(P.Old, P.T) > 0
+                     AND (P.Kind <> 'guard' OR (DATALENGTH(P.T) - DATALENGTH(REPLACE(P.T, P.Old, N''))) / DATALENGTH(P.Old) = 1)
+                     AND (P.Needs IS NULL OR NOT EXISTS (SELECT 1 FROM STRING_SPLIT(P.Needs, ',') s
+                                                         WHERE NOT EXISTS (SELECT 1 FROM sys.parameters sp
+                                                                           WHERE sp.object_id = OBJECT_ID(P.Name) AND sp.name = s.value)))
+                     AND security.fn_FullAccess_HeaderAt(P.T, P.Name) > 0
+                    THEN 1 ELSE 0 END AS CanFix,
+               /* the rule is met in another way (changed by hand) */
+               CASE P.Kind
+                    WHEN 'perm'  THEN CASE WHEN CHARINDEX(N'ROLE_PERMISSION', P.T) = 0
+                                            AND (CHARINDEX(N'vw_RolePermissionEffective', P.T) > 0 OR CHARINDEX(N'fn_UserHasPermission', P.T) > 0)
+                                           THEN 1 ELSE 0 END
+                    WHEN 'role'  THEN CASE WHEN CHARINDEX(N'fn_FullAccessRoles', P.T) > 0 OR CHARINDEX(N'fn_UserHasFullAccess', P.T) > 0
+                                           THEN 1 ELSE 0 END
+                    WHEN 'guard' THEN CASE WHEN CHARINDEX(N'usp_User_AssertOwnerRoleChange', P.T) > 0 THEN 1 ELSE 0 END
+                    ELSE 0 END AS MetOtherwise
+        FROM P
+        WHERE P.T IS NOT NULL
+    )
+    SELECT S.Name, S.Kind, CAST(1 AS BIT) AS Fixable,
+           CAST(CONCAT(N'holds its old text again (', S.Purpose, N'), so the Owner and Admin do not pass it: a later script put back an older copy. ',
+                       N'Run docs/126_owner_admin_full_access.sql again.') AS NVARCHAR(600)) AS Reason
+    FROM S
+    WHERE S.Done = 0 AND S.CanFix = 1
+    UNION ALL
+    SELECT S.Name, S.Kind, CAST(0 AS BIT),
+           CAST(CASE WHEN S.Kind = 'perm' AND S.Done = 1
+                     THEN CONCAT(N'still reads security.ROLE_PERMISSION in another place (', S.Purpose, N'). Make that place read ',
+                                 N'security.vw_RolePermissionEffective (or ask security.fn_UserHasPermission) by hand.')
+                     WHEN S.Kind = 'perm'
+                     THEN CONCAT(N'reads permissions in a way 126 does not recognise (', S.Purpose, N'), so the Owner and Admin may not pass it. ',
+                                 N'Make it read security.vw_RolePermissionEffective (or ask security.fn_UserHasPermission) by hand.')
+                     WHEN S.Kind = 'role'
+                     THEN CONCAT(N'names roles in a way 126 does not recognise (', S.Purpose, N'). ',
+                                 N'Let the Owner and Admin pass by hand: security.fn_FullAccessRoles() beside the role name.')
+                     ELSE CONCAT(N'was not given the Owner-role check (', S.Purpose, N'): its text does not hold the line 126 looks for. ',
+                                 N'Add EXEC security.usp_User_AssertOwnerRoleChange before it changes the roles; the API checks it either way.')
+                END AS NVARCHAR(600))
+    FROM S
+    WHERE NOT (S.Done = 0 AND S.CanFix = 1)
+      AND ((S.Done = 0 AND S.MetOtherwise = 0)
+           OR (S.Kind = 'perm' AND CHARINDEX(N'ROLE_PERMISSION', S.T) > 0))
+    UNION ALL
+    SELECT CONCAT(OBJECT_SCHEMA_NAME(m.object_id), N'.', OBJECT_NAME(m.object_id)), 'other', CAST(0 AS BIT),
+           CAST(CASE WHEN CHARINDEX(N'ROLE_PERMISSION', m.definition) > 0
+                     THEN N'reads security.ROLE_PERMISSION directly, so the Owner and Admin (who have no ticked rows) do not pass it. Ask security.fn_UserHasPermission(@UserId, ''CODE''), or read security.vw_RolePermissionEffective.'
+                     ELSE N'compares role names (''HR'' or ''Admin'') without both the Owner and the Admin. Check whether they should pass: security.fn_FullAccessRoles() beside the role name.'
+                END AS NVARCHAR(600))
+    FROM sys.sql_modules m
+    WHERE m.object_id NOT IN (SELECT OBJECT_ID(x.Name)
+                              FROM (VALUES (N'security.fn_FullAccessRoles'), (N'security.fn_UserHasFullAccess'), (N'security.vw_RolePermissionEffective'),
+                                           (N'security.fn_UserHasPermission'), (N'security.usp_User_AssertOwnerRoleChange'),
+                                           (N'security.fn_FullAccess_Patches'), (N'security.fn_FullAccess_HeaderAt'), (N'security.fn_FullAccess_Pending'),
+                                           (N'security.usp_FullAccess_Align'), (N'security.usp_Role_SavePermissions'),
+                                           (N'core.usp_Dashboard_Get')) x (Name)          -- already counts the Owner and the Admin
+                              WHERE OBJECT_ID(x.Name) IS NOT NULL
+                              UNION
+                              SELECT OBJECT_ID(p.Name) FROM security.fn_FullAccess_Patches() p WHERE OBJECT_ID(p.Name) IS NOT NULL)
+      AND (CHARINDEX(N'ROLE_PERMISSION', m.definition) > 0
+           OR ((CHARINDEX(N'''HR''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
+                OR CHARINDEX(N'''Admin''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0)
+               AND NOT (CHARINDEX(N'''Owner''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
+                        AND CHARINDEX(N'''Admin''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0)));
+GO
+
+/* ==================================== 8. the live checks read the full access ==================================== */
 CREATE OR ALTER PROCEDURE security.usp_FullAccess_Align
 AS
 BEGIN
-    /* script 126. Edits the LIVE text of each object below, and only where it holds the old fragment as the repo wrote
-       it; the rest of the object stays exactly as it is live. Done already (the new fragment, no old one left): nothing.
-       Missing from this database: nothing. Neither: an OWNER CHECK with the lines to change by hand. All edits in one
-       transaction: one that fails to compile undoes them all and stops the caller. */
+    /* script 126. Edits the LIVE text of each object of security.fn_FullAccess_Patches(), and only where it holds the
+       old fragment as the repo wrote it; the rest of the object stays exactly as it is live. Done already: nothing.
+       Missing from this database: nothing. All edits in one transaction: one that fails to compile undoes them all and
+       stops the caller. Then an OWNER CHECK, with the lines to change, for every row of security.fn_FullAccess_Pending(). */
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
-    DECLARE @Perm  NVARCHAR(100) = N'security.ROLE_PERMISSION rp ON rp.RoleId',
-            @PermN NVARCHAR(100) = N'security.vw_RolePermissionEffective rp ON rp.RoleId',
-            @Hr    NVARCHAR(100) = N'r.Name IN (N''HR'', N''Admin'')',
-            @HrN   NVARCHAR(200) = N'(r.Name = N''HR'' OR r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f))';
+    DECLARE @Edits TABLE (Name SYSNAME PRIMARY KEY, NewText NVARCHAR(MAX) NOT NULL);
+    DECLARE @Said TABLE (Seq INT PRIMARY KEY, Name SYSNAME NOT NULL, Msg NVARCHAR(600) NOT NULL);
+    DECLARE @Name SYSNAME, @Text NVARCHAR(MAX), @Orig NVARCHAR(MAX), @Seq INT, @Kind VARCHAR(10), @Old NVARCHAR(400),
+            @New NVARCHAR(800), @Purpose NVARCHAR(200), @Needs NVARCHAR(200), @nOld INT, @Head INT, @K INT, @Len INT;
 
-    DECLARE @Patch TABLE (Seq INT IDENTITY PRIMARY KEY, Name SYSNAME NOT NULL, Old NVARCHAR(200) NOT NULL,
-                          New NVARCHAR(200) NOT NULL, Purpose NVARCHAR(200) NOT NULL, Hint NVARCHAR(60) NOT NULL);
-    INSERT INTO @Patch (Name, Old, New, Purpose, Hint) VALUES
-        (N'hr.fn_CallerScope',                     @Perm, @PermN, N'EMP_VIEW_ALL sees every branch', N'ROLE_PERMISSION'),
-        (N'attendance.fn_MayDecideUnrostered',     @Perm, @PermN, N'OFFROSTER_TODAY / OFFROSTER_PAST', N'ROLE_PERMISSION'),
-        (N'hr.usp_Employee_GetSwapCounterparts',   @Perm, @PermN, N'REQUEST_RAISE_OTHERS', N'ROLE_PERMISSION'),
-        (N'hr.usp_Employee_ApplyDueTerminations',  @Perm, @PermN, N'the last active account that can manage users', N'ROLE_PERMISSION'),
-        (N'security.usp_Permission_Holders',       @Perm, @PermN, N'who holds a permission', N'ROLE_PERMISSION'),
-        (N'security.usp_User_GetPermissions',      @Perm, @PermN, N'the permissions in the sign-in token', N'ROLE_PERMISSION'),
-        (N'hr.usp_SalaryComponent_Set',            @Hr, @HrN, N'HR, the Owner or the Admin changes a salary', N'r.Name'),
-        (N'hr.usp_SalaryComponent_End',            @Hr, @HrN, N'HR, the Owner or the Admin changes a salary', N'r.Name'),
-        (N'workflow.usp_Request_Cancel',           @Hr, @HrN, N'HR, the Owner or the Admin cancels a request for somebody', N'r.Name'),
-        (N'payroll.usp_PayrollRun_Create',
-            N'AND payroll.fn_UserHasRole(@CreatedByUserId, N''Admin'') = 0',
-            N'AND security.fn_UserHasFullAccess(@CreatedByUserId) = 0  -- script 126: HR, the Owner or the Admin',
-            N'HR, the Owner or the Admin prepares a payroll run', N'fn_UserHasRole');
-
-    DECLARE @Edits TABLE (Name SYSNAME PRIMARY KEY, NewText NVARCHAR(MAX) NOT NULL, Msg NVARCHAR(400) NOT NULL);
-    DECLARE @Seq INT = 0, @Name SYSNAME, @Old NVARCHAR(200), @New NVARCHAR(200), @Rule NVARCHAR(200), @Hint NVARCHAR(60),
-            @Text NVARCHAR(MAX), @Len INT, @nOld INT, @Pos INT, @K INT, @J INT, @Head INT, @HeadEnd INT, @Schema SYSNAME,
-            @Line NVARCHAR(MAX), @Rest NVARCHAR(MAX), @Nl INT;
-
-    WHILE 1 = 1
-    BEGIN
-        SELECT TOP (1) @Seq = Seq, @Name = Name, @Old = Old, @New = New, @Rule = Purpose, @Hint = Hint
-        FROM @Patch WHERE Seq > @Seq ORDER BY Seq;
-        IF @@ROWCOUNT = 0 BREAK;
-
-        SET @Text = OBJECT_DEFINITION(OBJECT_ID(@Name));
-        IF @Text IS NULL
-        BEGIN
-            PRINT CONCAT('126: ', @Name, ' is not in this database - nothing to change.');
-            CONTINUE;
-        END
-        SET @nOld = (DATALENGTH(@Text) - DATALENGTH(REPLACE(@Text, @Old, N''))) / DATALENGTH(@Old);
-        IF @nOld = 0 AND CHARINDEX(@New, @Text) > 0
-            CONTINUE;                                                   -- aligned already
-
-        /* the header: "CREATE <spaces> PROC|FUNCTION <schema>." (CREATE OR ALTER is stored as "CREATE   PROCEDURE");
-           the object's own schema after the keyword, so a comment that mentions a procedure is never taken for it */
-        SET @Schema = PARSENAME(@Name, 2);
-        SET @Len = DATALENGTH(@Text) / 2;
-        SET @Head = 0; SET @Pos = 1;
-        WHILE @Head = 0
-        BEGIN
-            SET @Pos = CHARINDEX(N'CREATE', @Text, @Pos);
-            IF @Pos = 0 BREAK;
-            SET @K = @Pos + 6;
-            WHILE @K <= @Len AND SUBSTRING(@Text, @K, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @K += 1;
-            IF @K > @Pos + 6 AND SUBSTRING(@Text, @K, 4) IN (N'PROC', N'FUNC')
-            BEGIN
-                SET @J = @K;
-                WHILE @J <= @Len AND SUBSTRING(@Text, @J, 1) LIKE N'[A-Z]' SET @J += 1;
-                WHILE @J <= @Len AND SUBSTRING(@Text, @J, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @J += 1;
-                IF SUBSTRING(@Text, @J, LEN(@Schema) + 1) = @Schema + N'.' OR SUBSTRING(@Text, @J, LEN(@Schema) + 2) = N'[' + @Schema + N']'
-                BEGIN
-                    SET @Head = @Pos; SET @HeadEnd = @K;
-                END
-            END
-            SET @Pos += 6;
-        END
-
-        IF @nOld > 0 AND @Head > 0
-        BEGIN
-            SET @Text = STUFF(@Text, @Head, @HeadEnd - @Head, N'CREATE OR ALTER ');
-            INSERT INTO @Edits (Name, NewText, Msg)
-            VALUES (@Name, REPLACE(@Text, @Old, @New),
-                    CONCAT('126: ', @Name, ' - ', @Rule, ': the Owner and Admin always pass (', @nOld, ' place', IIF(@nOld = 1, '', 's'), ').'));
-        END
-        ELSE
-        BEGIN
-            PRINT CONCAT('126 OWNER CHECK: ', @Name, ' was NOT changed - its text does not hold "', @Old, '" as the repo wrote it',
-                         IIF(@Head = 0, ' (or its header was not found)', ''), '. Rule: ', @Rule,
-                         '. Make the Owner and Admin pass it by hand (security.vw_RolePermissionEffective in place of ',
-                         'ROLE_PERMISSION, security.fn_FullAccessRoles() beside a role name). Its lines that mention ', @Hint, ':');
-            SET @Rest = @Text;
-            WHILE LEN(@Rest) > 0
-            BEGIN
-                SET @Nl = CHARINDEX(NCHAR(10), @Rest);
-                SET @Line = CASE WHEN @Nl = 0 THEN @Rest ELSE LEFT(@Rest, @Nl - 1) END;
-                SET @Rest = CASE WHEN @Nl = 0 THEN N'' ELSE SUBSTRING(@Rest, @Nl + 1, LEN(@Rest)) END;
-                IF CHARINDEX(@Hint, @Line) > 0
-                    PRINT CONCAT(N'    ', LTRIM(RTRIM(REPLACE(@Line, NCHAR(13), N''))));
-            END
-        END
-    END
-
-    IF NOT EXISTS (SELECT 1 FROM @Edits)
-        RETURN 0;
-
-    BEGIN TRAN;
-    BEGIN TRY
-        DECLARE e CURSOR LOCAL FAST_FORWARD FOR SELECT Name, NewText FROM @Edits ORDER BY Name;
-        OPEN e; FETCH NEXT FROM e INTO @Name, @Text;
-        WHILE @@FETCH_STATUS = 0
-        BEGIN
-            EXEC (@Text);
-            FETCH NEXT FROM e INTO @Name, @Text;
-        END
-        CLOSE e; DEALLOCATE e;
-        COMMIT;
-    END TRY
-    BEGIN CATCH
-        IF @@TRANCOUNT > 0 ROLLBACK;
-        DECLARE @Err NVARCHAR(2000) = CONCAT(N'126: changing ', @Name, N' failed, so no object was changed: ', ERROR_MESSAGE());
-        THROW 50000, @Err, 1;
-    END CATCH
-
-    DECLARE @Msg NVARCHAR(400);
-    DECLARE m CURSOR LOCAL FAST_FORWARD FOR SELECT Msg FROM @Edits ORDER BY Name;
-    OPEN m; FETCH NEXT FROM m INTO @Msg;
+    DECLARE o CURSOR LOCAL FAST_FORWARD FOR SELECT DISTINCT Name FROM security.fn_FullAccess_Patches() ORDER BY Name;
+    OPEN o; FETCH NEXT FROM o INTO @Name;
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        PRINT @Msg;
-        FETCH NEXT FROM m INTO @Msg;
+        SET @Orig = OBJECT_DEFINITION(OBJECT_ID(@Name));
+        SET @Text = @Orig;
+        IF @Text IS NULL
+            PRINT CONCAT('126: ', @Name, ' is not in this database - nothing to change.');
+        ELSE
+        BEGIN
+            DECLARE p CURSOR LOCAL FAST_FORWARD FOR
+                SELECT Seq, Kind, Old, New, Purpose, Needs FROM security.fn_FullAccess_Patches() WHERE Name = @Name ORDER BY Seq;
+            OPEN p; FETCH NEXT FROM p INTO @Seq, @Kind, @Old, @New, @Purpose, @Needs;
+            WHILE @@FETCH_STATUS = 0
+            BEGIN
+                SET @nOld = (DATALENGTH(@Text) - DATALENGTH(REPLACE(@Text, @Old, N''))) / DATALENGTH(@Old);
+                IF NOT (CHARINDEX(@New, @Text) > 0 AND (CHARINDEX(@Old, @New) > 0 OR @nOld = 0))         -- not done already
+                   AND @nOld > 0
+                   AND (@Kind <> 'guard' OR @nOld = 1)
+                   AND (@Needs IS NULL OR NOT EXISTS (SELECT 1 FROM STRING_SPLIT(@Needs, ',') s
+                                                      WHERE NOT EXISTS (SELECT 1 FROM sys.parameters sp
+                                                                        WHERE sp.object_id = OBJECT_ID(@Name) AND sp.name = s.value)))
+                BEGIN
+                    SET @Text = REPLACE(@Text, @Old, @New);
+                    INSERT INTO @Said (Seq, Name, Msg)
+                    VALUES (@Seq, @Name, CONCAT('126: ', @Name, ' - ', @Purpose,
+                                                CASE @Kind WHEN 'message' THEN N''
+                                                           WHEN 'guard' THEN N': added'
+                                                           ELSE CONCAT(N': the Owner and Admin always pass (', @nOld, N' place', IIF(@nOld = 1, N'', N's'), N')') END,
+                                                '.'));
+                END
+                FETCH NEXT FROM p INTO @Seq, @Kind, @Old, @New, @Purpose, @Needs;
+            END
+            CLOSE p; DEALLOCATE p;
+
+            IF @Text COLLATE Latin1_General_BIN2 <> @Orig COLLATE Latin1_General_BIN2
+            BEGIN
+                SET @Head = security.fn_FullAccess_HeaderAt(@Text, @Name);
+                IF @Head = 0
+                BEGIN
+                    DELETE FROM @Said WHERE Name = @Name;
+                    PRINT CONCAT('126 OWNER CHECK: ', @Name, ' was NOT changed - its header ("CREATE PROCEDURE / FUNCTION ', @Name,
+                                 '") was not found outside its comments.');
+                END
+                ELSE
+                BEGIN
+                    SET @Len = DATALENGTH(@Text) / 2;
+                    SET @K = @Head + 6;
+                    WHILE @K <= @Len AND SUBSTRING(@Text, @K, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @K += 1;
+                    INSERT INTO @Edits (Name, NewText) VALUES (@Name, STUFF(@Text, @Head, @K - @Head, N'CREATE OR ALTER '));
+                END
+            END
+        END
+        FETCH NEXT FROM o INTO @Name;
     END
-    CLOSE m; DEALLOCATE m;
+    CLOSE o; DEALLOCATE o;
+
+    IF EXISTS (SELECT 1 FROM @Edits)
+    BEGIN
+        BEGIN TRAN;
+        BEGIN TRY
+            DECLARE e CURSOR LOCAL FAST_FORWARD FOR SELECT Name, NewText FROM @Edits ORDER BY Name;
+            OPEN e; FETCH NEXT FROM e INTO @Name, @Text;
+            WHILE @@FETCH_STATUS = 0
+            BEGIN
+                EXEC (@Text);
+                FETCH NEXT FROM e INTO @Name, @Text;
+            END
+            CLOSE e; DEALLOCATE e;
+            COMMIT;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK;
+            DECLARE @Err NVARCHAR(2000) = CONCAT(N'126: changing ', @Name, N' failed, so no object was changed: ', ERROR_MESSAGE());
+            THROW 50000, @Err, 1;
+        END CATCH
+
+        DECLARE @Msg NVARCHAR(600);
+        DECLARE m CURSOR LOCAL FAST_FORWARD FOR SELECT Msg FROM @Said ORDER BY Seq;
+        OPEN m; FETCH NEXT FROM m INTO @Msg;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            PRINT @Msg;
+            FETCH NEXT FROM m INTO @Msg;
+        END
+        CLOSE m; DEALLOCATE m;
+    END
+
+    /* what still does not follow the rule, with the lines to look at (at most 8 an object) */
+    DECLARE @PName NVARCHAR(300), @PKind VARCHAR(10), @PFix BIT, @Reason NVARCHAR(600), @Hints NVARCHAR(200),
+            @Rest NVARCHAR(MAX), @Line NVARCHAR(MAX), @Nl INT, @Shown INT;
+    DECLARE r CURSOR LOCAL FAST_FORWARD FOR
+        SELECT Name, Kind, Fixable, Reason FROM security.fn_FullAccess_Pending()
+        ORDER BY Fixable DESC, CASE Kind WHEN 'other' THEN 1 ELSE 0 END, Name;
+    OPEN r; FETCH NEXT FROM r INTO @PName, @PKind, @PFix, @Reason;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        PRINT CONCAT('126 OWNER CHECK: ', @PName, ' ', @Reason, ' Its lines:');
+        SET @Hints = CASE @PKind WHEN 'other' THEN N'ROLE_PERMISSION|''HR''|''Admin'''
+                                 ELSE (SELECT TOP (1) Hint FROM security.fn_FullAccess_Patches() WHERE Name = @PName AND Kind <> 'message') END;
+        SET @Rest = OBJECT_DEFINITION(OBJECT_ID(@PName));
+        SET @Shown = 0;
+        WHILE LEN(@Rest) > 0 AND @Shown < 8
+        BEGIN
+            SET @Nl = CHARINDEX(NCHAR(10), @Rest);
+            SET @Line = CASE WHEN @Nl = 0 THEN @Rest ELSE LEFT(@Rest, @Nl - 1) END;
+            SET @Rest = CASE WHEN @Nl = 0 THEN N'' ELSE SUBSTRING(@Rest, @Nl + 1, DATALENGTH(@Rest) / 2) END;
+            IF EXISTS (SELECT 1 FROM STRING_SPLIT(@Hints, '|') h WHERE h.value <> N'' AND CHARINDEX(h.value, @Line) > 0)
+            BEGIN
+                PRINT CONCAT(N'    ', LTRIM(RTRIM(REPLACE(@Line, NCHAR(13), N''))));
+                SET @Shown += 1;
+            END
+        END
+        FETCH NEXT FROM r INTO @PName, @PKind, @PFix, @Reason;
+    END
+    CLOSE r; DEALLOCATE r;
     RETURN 0;
 END;
 GO
@@ -279,13 +559,14 @@ GO
 EXEC security.usp_FullAccess_Align;
 GO
 
-/* ==================================== 6. save what a role grants (the MARKER) ==================================== */
+/* ==================================== 9. save what a role grants (the MARKER) ==================================== */
 CREATE OR ALTER PROCEDURE security.usp_Role_SavePermissions
     @RoleId INT, @PermissionIds NVARCHAR(MAX), @AssignedBy INT = NULL
 AS
 BEGIN
     /* script 126: replaces the permissions a role grants with @PermissionIds ('3,5,8'; empty = none). A row the role
-       keeps keeps who ticked it and when. The Owner and Admin roles always hold every permission: refused. */
+       keeps keeps who ticked it and when. One save of a role at a time (two at the same moment would both insert the
+       same row). The Owner and Admin roles always hold every permission: refused. */
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
@@ -306,7 +587,16 @@ BEGIN
     IF @Unknown IS NOT NULL
     BEGIN RAISERROR('Permission #%d does not exist. Reload the page.', 16, 1, @Unknown); RETURN 1; END
 
+    DECLARE @Lock NVARCHAR(255) = CONCAT(N'role-permissions:', @RoleId), @Got INT;
     BEGIN TRAN;
+        EXEC @Got = sp_getapplock @Resource = @Lock, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;
+        IF @Got < 0
+        BEGIN
+            ROLLBACK;
+            RAISERROR('Someone else is saving this role right now. Try again in a moment.', 16, 1);
+            RETURN 1;
+        END
+
         DELETE rp FROM security.ROLE_PERMISSION rp
         WHERE rp.RoleId = @RoleId AND NOT EXISTS (SELECT 1 FROM @Wanted w WHERE w.PermissionId = rp.PermissionId);
 
@@ -329,8 +619,8 @@ DECLARE @full NVARCHAR(MAX) = (
           LEFT JOIN security.USER_ROLE ur ON ur.RoleId = f.RoleId
           LEFT JOIN security.[USER] u ON u.UserId = ur.UserId AND u.IsActive = 1
           GROUP BY f.RoleId, f.Name) x);
-IF NOT EXISTS (SELECT 1 FROM security.fn_FullAccessRoles() WHERE UPPER(REPLACE(Name, N' ', N'')) = N'OWNER')
-   OR NOT EXISTS (SELECT 1 FROM security.fn_FullAccessRoles() WHERE UPPER(REPLACE(Name, N' ', N'')) <> N'OWNER')
+IF NOT EXISTS (SELECT 1 FROM security.fn_FullAccessRoles() WHERE UPPER(REPLACE(Name COLLATE Latin1_General_BIN2, N' ', N'')) = N'OWNER')
+   OR NOT EXISTS (SELECT 1 FROM security.fn_FullAccessRoles() WHERE UPPER(REPLACE(Name COLLATE Latin1_General_BIN2, N' ', N'')) <> N'OWNER')
     PRINT CONCAT('126 OWNER CHECK: the roles that hold every permission are: ', ISNULL(@full, N'(none)'),
                  '. A role named Owner and one named Admin are expected - check the role names on Security, Roles.');
 ELSE

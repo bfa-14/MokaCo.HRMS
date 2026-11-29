@@ -5,8 +5,10 @@ namespace MokaCo.HRMS.Model.Security;
 /// and every code added later - without a ticked row on the Roles &amp; permissions page.
 ///
 /// The database keeps the same list in security.fn_FullAccessRoles(); the two must name the same roles, which a
-/// database test checks (FullAccessTests). Case and spaces are ignored on both sides, so "Owner", "admin",
-/// "Administrator" and "System Admin" all count.
+/// database test checks (FullAccessTests). Spaces and the case of the letters are ignored on both sides, so "Owner",
+/// "admin", "Administrator" and "System Admin" all count - and nothing else is: a name with any character other than
+/// the plain letters A-Z and spaces (a full-width or accented letter, a dotless i, another kind of space) is another
+/// role. The database's own collation would otherwise call "ＡＤＭＩＮ" the same as "ADMIN" while this list did not.
 ///
 /// How the API applies it: the sign-in token of a user holding such a role carries the <see cref="ClaimType"/> claim,
 /// and the permission check (ClaimsExtensions.HasPermission, used by every [HasPermission] policy) passes it for any
@@ -31,7 +33,16 @@ public static class FullAccessRoles
     /// <summary>The refusal when somebody renames the Owner or Admin role (it would lose every permission).</summary>
     public const string KeepName = "The Owner and Admin roles keep their names.";
 
-    // Spaces removed, compared without case: the same as UPPER(REPLACE(Name, ' ', '')) in security.fn_FullAccessRoles().
+    /// <summary>security.usp_User_AssertOwnerRoleChange: somebody who is not the Owner adds or removes the Owner role
+    /// while there is an Owner. The owner's rule: the last approval on the salaries is the Owner's, and the Admin, who
+    /// manages users for good, must not be able to make himself (or an account he made) the Owner.</summary>
+    public const string OwnerRoleOnly = "Only the Owner can give or take the Owner role.";
+
+    /// <summary>security.usp_User_AssertOwnerRoleChange: nobody gives himself the Owner role.</summary>
+    public const string NotYourselfOwner = "You cannot give yourself the Owner role.";
+
+    // Spaces removed, plain letters A-Z only, compared without case: the same as security.fn_FullAccessRoles()
+    // (REPLACE in a binary collation, NOT LIKE '%[^A-Za-z]%', UPPER).
     private static readonly HashSet<string> Names = new(StringComparer.OrdinalIgnoreCase)
     {
         "Owner", "Admin", "Administrator", "SystemAdmin",
@@ -39,7 +50,11 @@ public static class FullAccessRoles
 
     /// <summary>Whether a role of this name always holds every permission.</summary>
     public static bool IsFullAccess(string? roleName)
-        => roleName is not null && Names.Contains(roleName.Replace(" ", string.Empty));
+    {
+        if (roleName is null) return false;
+        var key = roleName.Replace(" ", string.Empty);
+        return key.Length > 0 && key.All(char.IsAsciiLetter) && Names.Contains(key);
+    }
 
     /// <summary>Whether any of these roles always holds every permission.</summary>
     public static bool AnyFullAccess(IEnumerable<string>? roleNames)

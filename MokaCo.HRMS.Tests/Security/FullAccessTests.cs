@@ -53,6 +53,12 @@ public class FullAccessTests
     [InlineData("Admin assistant", false)]
     [InlineData("", false)]
     [InlineData(null, false)]
+    [InlineData("system admin", true)]
+    [InlineData("\uFF21\uFF24\uFF2D\uFF29\uFF2E", false)]        // full-width ADMIN: the database's collation calls it ADMIN
+    [InlineData("adm\u0131n\u0131strator", false)]                 // dotless i: upper-cases to I
+    [InlineData("System\u3000Admin", false)]                        // an ideographic space: REPLACE(' ') removed it in the old rule
+    [InlineData("Owner\u00A0", false)]                              // a no-break space
+    [InlineData("Ówner", false)]
     public void The_owner_and_admin_under_their_spellings_and_nobody_else(string? role, bool full)
         => Assert.Equal(full, FullAccessRoles.IsFullAccess(role));
 
@@ -302,6 +308,69 @@ public class FullAccessTests
         r.Repo.Verify(x => x.UpdateAsync(It.IsAny<int>(), It.IsIn("Partner", "Administrator"), It.IsAny<int>()), Times.Never());
     }
 
+    /* ---- only the Owner gives or takes the Owner role; losing full access ends the sessions ---- */
+
+    private static (UserService Service, Mock<IUserRepository> Users, Mock<ISessionGuard> Sessions) UserAdmin(string? refusal = null)
+    {
+        var users = new Mock<IUserRepository>();
+        users.Setup(u => u.CheckOwnerRoleChangeAsync(It.IsAny<int?>(), It.IsAny<IEnumerable<int>>(), It.IsAny<int>())).ReturnsAsync(refusal);
+        var hasher = new Mock<IPasswordHasher>();
+        hasher.Setup(h => h.Hash(It.IsAny<string>())).Returns("h");
+        var sessions = new Mock<ISessionGuard>();
+        return (new UserService(users.Object, hasher.Object, sessions.Object), users, sessions);
+    }
+
+    [Fact]
+    public async Task Somebody_who_is_not_the_owner_is_refused_the_owner_role_and_nothing_is_written()
+    {
+        var (service, users, _) = UserAdmin(FullAccessRoles.OwnerRoleOnly);
+
+        var set = await Assert.ThrowsAsync<WorkflowException>(() => service.SetRolesAsync(9, [2, 3], actedBy: 1));
+        var create = await Assert.ThrowsAsync<WorkflowException>(() =>
+            service.CreateAsync(new CreateUserRequest { Username = "new.owner", Password = "x", RoleIds = [2] }, createdBy: 1));
+
+        Assert.Equal((403, FullAccessRoles.OwnerRoleOnly), (set.StatusCode, set.Message));
+        Assert.Equal(403, create.StatusCode);
+        users.Verify(u => u.CheckOwnerRoleChangeAsync(9, It.Is<IEnumerable<int>>(r => r.SequenceEqual(new[] { 2, 3 })), 1), Times.Once());
+        users.Verify(u => u.CheckOwnerRoleChangeAsync(null, It.Is<IEnumerable<int>>(r => r.SequenceEqual(new[] { 2 })), 1), Times.Once());
+        users.Verify(u => u.SetRolesAsync(It.IsAny<int>(), It.IsAny<IEnumerable<int>>(), It.IsAny<int?>()), Times.Never());
+        users.Verify(u => u.CreateAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<int?>()), Times.Never());
+        users.Verify(u => u.AssignRoleAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int?>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task Roles_are_saved_when_the_owner_role_check_says_yes_or_script_126_is_missing()
+    {
+        var (service, users, _) = UserAdmin(refusal: null);
+        users.Setup(u => u.SetRolesAsync(9, It.IsAny<IEnumerable<int>>(), 1)).ReturnsAsync([new UserRoleItem { RoleId = 3, Name = "HR" }]);
+        Assert.Single(await service.SetRolesAsync(9, [3], actedBy: 1));
+
+        var (missing, missingUsers, _) = UserAdmin();
+        missingUsers.Setup(u => u.CheckOwnerRoleChangeAsync(It.IsAny<int?>(), It.IsAny<IEnumerable<int>>(), It.IsAny<int>()))
+                    .ThrowsAsync(new MissingScriptException(Scripts.OwnerAdminFullAccess126, "security.usp_User_AssertOwnerRoleChange", 2812));
+        missingUsers.Setup(u => u.SetRolesAsync(9, It.IsAny<IEnumerable<int>>(), 1)).ReturnsAsync([new UserRoleItem { RoleId = 2, Name = "Owner" }]);
+        Assert.Single(await missing.SetRolesAsync(9, [2], actedBy: 1));
+    }
+
+    [Theory]
+    [InlineData(true, new[] { "Admin" }, new[] { "HR" })]
+    [InlineData(true, new[] { "Owner", "HR" }, new string[0])]
+    [InlineData(false, new[] { "Owner" }, new[] { "Admin" })]           // still full access
+    [InlineData(false, new[] { "HR" }, new[] { "Employee" })]           // never had it: the token's codes run out as before
+    [InlineData(false, new[] { "HR" }, new[] { "Admin" })]
+    public async Task Taking_the_owner_or_admin_role_away_ends_the_accounts_sessions(bool ends, string[] before, string[] after)
+    {
+        var (service, users, sessions) = UserAdmin();
+        users.Setup(u => u.GetRoleNamesAsync(9)).ReturnsAsync(before);
+        users.Setup(u => u.SetRolesAsync(9, It.IsAny<IEnumerable<int>>(), 1))
+             .ReturnsAsync(after.Select((n, i) => new UserRoleItem { RoleId = i + 1, Name = n }).ToList());
+
+        await service.SetRolesAsync(9, [1], actedBy: 1);
+
+        users.Verify(u => u.EndSessionsAsync(9), ends ? Times.Once() : Times.Never());
+        sessions.Verify(s => s.Forget(9), ends ? Times.Once() : Times.Never());
+    }
+
     /* ---- a rule that named "HR or Admin" ---- */
 
     [Theory]
@@ -354,6 +423,111 @@ public class FullAccessTests
         Assert.Contains(rows, r => r.Name == "Admin" && r.Full);
         Assert.All(rows, r => Assert.True(FullAccessRoles.IsFullAccess(r.Name) == r.Full,
             $"role '{r.Name}': the database says {(r.Full ? "full access" : "not")}, the API {(FullAccessRoles.IsFullAccess(r.Name) ? "full access" : "not")}"));
+    }
+
+    [DbFact]
+    public async Task Names_that_only_look_like_the_owner_or_admin_are_not_full_access_in_the_database_either()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        // Inserted with no ordinary spelling beside them: the role names are unique in the database's collation, which
+        // calls the full-width name the same as "Administrator".
+        var names = new[] { "\uFF21\uFF24\uFF2D\uFF29\uFF2E\uFF29\uFF33\uFF34\uFF32\uFF21\uFF34\uFF2F\uFF32", "adm\u0131n\u0131strator", "System\u3000Admin" };
+        foreach (var name in names)
+            await db.ExecuteAsync("INSERT INTO security.[ROLE] (Name) VALUES (@Name);", new { Name = name }, tx);
+
+        var full = (await db.QueryAsync<string>(
+            "SELECT f.Name FROM security.fn_FullAccessRoles() f", transaction: tx)).ToList();
+
+        Assert.All(names, n => Assert.DoesNotContain(n, full, StringComparer.Ordinal));
+        Assert.All(names, n => Assert.False(FullAccessRoles.IsFullAccess(n)));
+    }
+
+    [DbFact]
+    public async Task The_owner_role_refusals_of_the_database_are_the_apis_sentences()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var (admin, owner, other, ownerRole) = await db.QuerySingleAsync<(int, int, int, int)>(
+            @"DECLARE @a INT, @o INT, @x INT, @r INT = (SELECT RoleId FROM security.[ROLE] WHERE Name = N'Owner');
+              INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA126 admin', N'x', 1); SET @a = SCOPE_IDENTITY();
+              INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA126 owner', N'x', 1); SET @o = SCOPE_IDENTITY();
+              INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA126 other', N'x', 1); SET @x = SCOPE_IDENTITY();
+              INSERT INTO security.USER_ROLE (UserId, RoleId) SELECT @a, RoleId FROM security.[ROLE] WHERE Name = N'Admin';
+              INSERT INTO security.USER_ROLE (UserId, RoleId) VALUES (@o, @r);
+              SELECT @a, @o, @x, @r;", transaction: tx);
+
+        async Task<string?> Ask(int? userId, int actedBy)
+        {
+            try
+            {
+                await db.ExecuteAsync("security.usp_User_AssertOwnerRoleChange",
+                    new { UserId = userId, RoleIds = ownerRole.ToString(), ActedBy = actedBy }, tx, commandType: CommandType.StoredProcedure);
+                return null;
+            }
+            catch (SqlException ex) when (ex.Number == 50000)
+            {
+                return ex.Message;
+            }
+        }
+
+        Assert.Equal(FullAccessRoles.NotYourselfOwner, await Ask(admin, admin));
+        Assert.Equal(FullAccessRoles.OwnerRoleOnly, await Ask(other, admin));
+        Assert.Equal(FullAccessRoles.OwnerRoleOnly, await Ask(null, admin));
+        Assert.Null(await Ask(other, owner));
+    }
+
+    [DbFact]
+    public async Task Check_scripts_shows_126_missing_while_a_later_script_has_put_an_old_check_back()
+    {
+        var script = File.ReadAllText(Path.Combine(RepoRoot(), "deploy", "check-scripts.sql"));
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+
+        async Task<string> Missing()
+        {
+            var lines = new List<string>();
+            void Collect(object _, SqlInfoMessageEventArgs e) => lines.AddRange(e.Errors.Cast<SqlError>().Select(x => x.Message));
+            db.InfoMessage += Collect;
+            try
+            {
+                await using var cmd = new SqlCommand(script, db, (SqlTransaction)tx);
+                await cmd.ExecuteNonQueryAsync();
+            }
+            finally
+            {
+                db.InfoMessage -= Collect;
+            }
+            return lines.Single(l => l.StartsWith("Missing, in apply order: ", StringComparison.Ordinal));
+        }
+
+        Assert.DoesNotContain("126_owner_admin_full_access.sql", await Missing());
+
+        // what a later script copying the repo's text of the salary check would leave: every edit of 126 undone
+        await db.ExecuteAsync(
+            @"DECLARE @t NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID('hr.usp_SalaryComponent_Set')), @Old NVARCHAR(400), @New NVARCHAR(800), @h INT, @k INT;
+              DECLARE u CURSOR LOCAL FAST_FORWARD FOR SELECT Old, New FROM security.fn_FullAccess_Patches() WHERE Name = N'hr.usp_SalaryComponent_Set';
+              OPEN u; FETCH NEXT FROM u INTO @Old, @New;
+              WHILE @@FETCH_STATUS = 0 BEGIN SET @t = REPLACE(@t, @New, @Old); FETCH NEXT FROM u INTO @Old, @New; END
+              CLOSE u; DEALLOCATE u;
+              SET @h = security.fn_FullAccess_HeaderAt(@t, N'hr.usp_SalaryComponent_Set'); SET @k = @h + 6;
+              WHILE SUBSTRING(@t, @k, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @k += 1;
+              SET @t = STUFF(@t, @h, @k - @h, N'CREATE OR ALTER ');
+              EXEC (@t);", transaction: tx);
+        Assert.Contains("126_owner_admin_full_access.sql", await Missing());
+
+        await db.ExecuteAsync("security.usp_FullAccess_Align", transaction: tx, commandType: CommandType.StoredProcedure);
+        Assert.DoesNotContain("126_owner_admin_full_access.sql", await Missing());
+    }
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "MokaCo.HRMS.slnx"))) dir = dir.Parent;
+        return dir?.FullName ?? throw new InvalidOperationException("MokaCo.HRMS.slnx not found above the test folder.");
     }
 
     [DbFact]

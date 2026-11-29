@@ -62,8 +62,9 @@ public static class Scripts
     /// <summary>
     /// The Owner and Admin roles always hold every permission: the checks in the database read
     /// security.vw_RolePermissionEffective, and what a role grants is saved by security.usp_Role_SavePermissions, which
-    /// refuses the two. Without it the API still gives the two every permission (the token's full-access claim) and
-    /// saves a role's permissions with the replace from before it.
+    /// refuses the two; only the Owner gives or takes the Owner role (security.usp_User_AssertOwnerRoleChange). Without
+    /// it the API still gives the two every permission (the token's full-access claim), saves a role's permissions with
+    /// the replace from before it, and lets whoever manages users give the Owner role, as before.
     /// </summary>
     public const string OwnerAdminFullAccess126 = "docs/126_owner_admin_full_access.sql";
 
@@ -116,7 +117,8 @@ public static class Scripts
         // the picker's candidates), still reads as missing.
         new(RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates"),
         // The last procedure the script creates, after it has aligned the live permission checks: a run that stopped
-        // half-way still reads as missing. check-scripts.sql also reads hr.fn_CallerScope's own text.
+        // half-way still reads as missing. check-scripts.sql also asks security.fn_FullAccess_Pending() whether a later
+        // script put an old check back (a function: the API's login may not see it, so it is not the marker).
         new(OwnerAdminFullAccess126, "security.usp_Role_SavePermissions"),
     ];
 }

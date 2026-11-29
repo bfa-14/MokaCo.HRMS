@@ -324,7 +324,7 @@ public class RequestService : IRequestService
 
         if (!await MayCancelAsync(detail.Header, caller))
             throw new WorkflowException(403,
-                "Only the person who raised this request, the employee it concerns, or HR may cancel it.");
+                "Only the person who raised this request, the employee it concerns, HR, the Owner or the Admin may cancel it.");
 
         return await WorkflowSqlErrors.MapAsync(() => _repo.CancelAsync(requestInstanceId, caller.UserId, reason));
     }
