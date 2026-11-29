@@ -28,6 +28,10 @@ public class CurrentUser
     public string Username { get; set; } = string.Empty;
     public List<string> Roles { get; set; } = new();
     public List<string> Permissions { get; set; } = new();
+
+    /// <summary>The Owner or the Admin (script 126): every permission, including any not listed in
+    /// <see cref="Permissions"/> yet. The web treats every permission check as passed.</summary>
+    public bool FullAccess { get; set; }
 }
 
 /// <summary>Admin creates a user (no public registration).</summary>

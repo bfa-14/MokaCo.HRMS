@@ -10,7 +10,9 @@
        stops them (MachinePullService);
      * accept website bookings: a MISSING BookingWebsiteEnabled row means ON (PublicBookingGate);
      * carry production's payment keys (script 119). The test server has its own signing key, so it cannot
-       open them - and a saved key it cannot open hides the test keys of its own server file.
+       open them - and a saved key it cannot open hides the test keys of its own server file;
+     * carry production's SIS link (script 127): switched on, with a SIS user encrypted by production's key, so
+       every test approval would record a failed posting to SIS.
    It also turns the copy's Google sign-in gate off (docs/97_google_signin_gate.sql): production's
    switch would otherwise come along, and the test copy's gate is turned on by hand when it is tried.
 
@@ -93,6 +95,27 @@ IF OBJECT_ID(N'booking.GATEWAY', N'U') IS NOT NULL
                              WHERE ActiveMode = ''live'' AND (ModifiedAtUtc IS NULL OR ModifiedAtUtc < @At);',
          N'@At DATETIME2(0)', @At = @RestoredUtc;
 
+/* 6. The SIS link (script 127; a backup older than it has no such table). What was saved before the restore is
+      production's: the link is switched off (a test approval then records "the link was off", nothing else), an
+      address typed in production is cleared (blank = the test SIS on a test server), and production's SIS user is
+      removed (this server could not open it anyway). Same rule as step 5: what was typed on the test side after the
+      restore is newer and is kept, so running this again does not undo it. The company, category, branch map and
+      the posting log stay: the test SIS is a copy of the live one. On the test side, type the test SIS user on
+      Settings > SIS link, press Test connection, then switch the link on. Production's database key (none is used
+      there) and the mark of a password SIS refused go too: both belong to what was cleared. */
+IF COL_LENGTH(N'payroll.SIS_LINK', N'DatabaseKey') IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE payroll.SIS_LINK SET DatabaseKey = NULL WHERE ModifiedAtUtc < @At AND DatabaseKey IS NOT NULL;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
+IF COL_LENGTH(N'payroll.SIS_LINK', N'SignInRefusedAtUtc') IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE payroll.SIS_LINK SET SignInRefusedAtUtc = NULL
+                             WHERE (ModifiedAtUtc < @At OR CredentialsAtUtc < @At) AND SignInRefusedAtUtc IS NOT NULL;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
+IF OBJECT_ID(N'payroll.SIS_LINK', N'U') IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE payroll.SIS_LINK SET [Enabled] = 0, BaseUrl = NULL, ModifiedAtUtc = SYSUTCDATETIME()
+                             WHERE ModifiedAtUtc < @At;
+                             UPDATE payroll.SIS_LINK SET CredentialsCipher = NULL WHERE CredentialsAtUtc < @At AND CredentialsCipher IS NOT NULL;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
+
 COMMIT;
 
 /* What it left, for the operator to read. */
@@ -112,4 +135,10 @@ IF OBJECT_ID(N'booking.GATEWAY_CONFIG', N'U') IS NOT NULL
        (SELECT COUNT(*) FROM booking.GATEWAY WHERE ActiveMode = ''live''
                                                AND (ModifiedAtUtc IS NULL OR ModifiedAtUtc < @At)) AS CopiedGatewaysOnLive,
        (SELECT COUNT(*) FROM booking.GATEWAY_CONFIG)                                              AS KeysTypedHere;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
+
+IF OBJECT_ID(N'payroll.SIS_LINK', N'U') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT
+       (SELECT COUNT(*) FROM payroll.SIS_LINK WHERE [Enabled] = 1 AND ModifiedAtUtc < @At)                      AS CopiedSisLinkOn,
+       (SELECT COUNT(*) FROM payroll.SIS_LINK WHERE CredentialsCipher IS NOT NULL AND CredentialsAtUtc < @At)   AS CopiedSisUser;',
          N'@At DATETIME2(0)', @At = @RestoredUtc;

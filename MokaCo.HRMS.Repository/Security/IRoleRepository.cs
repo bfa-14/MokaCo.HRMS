@@ -1,4 +1,5 @@
 using MokaCo.HRMS.Model.Security;
+using MokaCo.HRMS.Repository.Common;
 
 namespace MokaCo.HRMS.Repository.Security;
 
@@ -9,6 +10,15 @@ public interface IRoleRepository
     Task<int> CreateAsync(string name, int? createdBy);
     Task UpdateAsync(int roleId, string name, int modifiedBy);
     Task<IEnumerable<int>> GetPermissionIdsAsync(int roleId);
+
+    /// <summary>
+    /// Replaces what a role grants (security.usp_Role_SavePermissions, script 126): the Owner and Admin roles are
+    /// refused (SqlException 50000), a permission the role keeps keeps who ticked it. <see cref="MissingScriptException"/>
+    /// while script 126 is not applied: the caller falls back to <see cref="SetPermissionsAsync"/>.
+    /// </summary>
+    Task SavePermissionsAsync(int roleId, IEnumerable<int> permissionIds, int? assignedBy);
+
+    /// <summary>The replace from before script 126 (every row deleted and inserted again): its fallback only.</summary>
     Task SetPermissionsAsync(int roleId, IEnumerable<int> permissionIds, int? assignedBy);
 
     /// <summary>Roles the chain builder may offer as an approver or deputy, each with its active-member count.</summary>

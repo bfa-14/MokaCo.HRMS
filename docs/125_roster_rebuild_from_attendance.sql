@@ -2069,9 +2069,20 @@ BEGIN
 END;
 GO
 
-DECLARE @who NVARCHAR(MAX) = (SELECT STRING_AGG(r.Name, N', ') FROM security.[ROLE] r
-                              JOIN security.ROLE_PERMISSION rp ON rp.RoleId = r.RoleId
-                              JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId WHERE p.Code = 'ROSTER_REBUILD');
+/* script 126 (numbered after this one) edits the live text of attendance.fn_RosterRebuild_May, which this script has just
+   installed again from its own copy: on a database that already has 126 (this script applied again, a repair or a newer
+   copy), its edits are made again here, so the Owner and Admin keep passing it and check-scripts does not show 126
+   missing (MOKACO_HANDOFF.md §11 trap 38). Before 126 there is nothing to do. */
+IF OBJECT_ID('security.usp_FullAccess_Align') IS NOT NULL EXEC security.usp_FullAccess_Align;
+GO
+
+/* who holds it as the roles grant it: since script 126 the Owner and Admin hold every code with no ticked row (its view
+   security.vw_RolePermissionEffective); before it, the ticked rows */
+DECLARE @who NVARCHAR(MAX), @whoSql NVARCHAR(MAX) = CONCAT(
+    N'SELECT @w = STRING_AGG(r.Name, N'', '') WITHIN GROUP (ORDER BY r.Name) FROM security.[ROLE] r JOIN ',
+    IIF(OBJECT_ID('security.vw_RolePermissionEffective') IS NOT NULL, N'security.vw_RolePermissionEffective', N'security.ROLE_PERMISSION'),
+    N' rp ON rp.RoleId = r.RoleId JOIN security.PERMISSION p ON p.PermissionId = rp.PermissionId WHERE p.Code = ''ROSTER_REBUILD''');
+EXEC sp_executesql @whoSql, N'@w NVARCHAR(MAX) OUTPUT', @w = @who OUTPUT;
 PRINT CONCAT('125_roster_rebuild_from_attendance.sql applied. Who may rebuild a month''s roster from attendance: ', ISNULL(@who, N'nobody yet'),
              ' (and Owner and Admin always). Change it on Security > Role permissions (card Attendance).');
 GO

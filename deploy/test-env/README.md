@@ -42,7 +42,7 @@ switched on is still stopped (that was the 502 after filling the Mail server on 
 
 | File | Goes to | What it does |
 |---|---|---|
-| `neutralise-test-db.sql` | run, not installed | Mail, WhatsApp, terminal and booking settings off; pending outbox marked Failed; device addresses removed; the payment keys that came with the backup removed and a gateway production runs live put on test (script 119; keys typed into the test side afterwards are kept). Refuses any database but `MokaCo_HRMS_Test`. |
+| `neutralise-test-db.sql` | run, not installed | Mail, WhatsApp, terminal and booking settings off; pending outbox marked Failed; device addresses removed; the payment keys that came with the backup removed and a gateway production runs live put on test (script 119; keys typed into the test side afterwards are kept); the SIS link that came with the backup switched off, its address cleared and its SIS user removed (script 127; what is typed on the test side afterwards is kept). Refuses any database but `MokaCo_HRMS_Test`. |
 | `refresh-test-db.sh` | run with sudo | Restores a production backup over `MokaCo_HRMS_Test`, then neutralises it and maps the test login. `--in-place` skips the restore. |
 | `setup-test-api.sh` | run with sudo | Steps 2, 4, 5 and 6 below in one run: login, files, settings, service, then checks it. |
 | `deploy-test.sh` | run on the VM | Builds what `deploy/sync-test.sh` (laptop) sent from `dev` and updates the test side only. |
@@ -121,13 +121,15 @@ account's own `sudo` password. Or by hand, from a backup that already exists (th
 sudo ~/test-env/refresh-test-db.sh                       # newest MokaCo_HRMS_<date>.bak
 sudo ~/test-env/refresh-test-db.sh /path/to/backup.bak   # a given one
 ```
-Both modes end by printing the settings. `PendingOutbox`, `DevicesWithAddress`, `CopiedGatewayKeys` and
-`CopiedGatewaysOnLive` must all be 0.
+Both modes end by printing the settings. `PendingOutbox`, `DevicesWithAddress`, `CopiedGatewayKeys`,
+`CopiedGatewaysOnLive`, `CopiedSisLinkOn` and `CopiedSisUser` must all be 0.
 
 After a copy, on the test side: everyone signs in again; website bookings are off (`BookingWebsiteEnabled`,
 `BookingApiKey`, `BookingCorsOrigins` are blank, so set them again to try the website against the test API); the
 card works from the test keys of `/etc/mokaco/api-test.env`; the Whish test keys are typed again on Settings >
-Payment gateways (production's saved keys are never copied).
+Payment gateways (production's saved keys are never copied); the SIS link is off: type the test SIS user on Settings >
+SIS link (a blank address is the test SIS), press Test connection, then switch it on (production's SIS user is never
+copied).
 
 ### 4. Folders, build and front end
 

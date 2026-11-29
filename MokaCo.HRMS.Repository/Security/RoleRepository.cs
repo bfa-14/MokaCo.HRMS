@@ -53,6 +53,16 @@ public class RoleRepository : IRoleRepository
         return await db.QueryAsync<int>(sql, new { RoleId = roleId });
     }
 
+    public async Task SavePermissionsAsync(int roleId, IEnumerable<int> permissionIds, int? assignedBy)
+    {
+        using var db = _factory.Create();
+        await MissingScriptException.GuardAsync(Scripts.OwnerAdminFullAccess126, "security.usp_Role_SavePermissions",
+            () => db.QueryAsync<int>(
+                "security.usp_Role_SavePermissions",
+                new { RoleId = roleId, PermissionIds = string.Join(',', permissionIds.Distinct()), AssignedBy = assignedBy },
+                commandType: CommandType.StoredProcedure));
+    }
+
     public async Task SetPermissionsAsync(int roleId, IEnumerable<int> permissionIds, int? assignedBy)
     {
         // replace the role's permission set in one transaction
