@@ -263,7 +263,7 @@ public class SisLinkServiceTests
 
         Assert.All(factory.Made, m => Assert.Equal("gamma", m.Key));
         Assert.Equal(2, factory.Made.Count);
-        Assert.Equal("Signed in to SIS (https://test.sis.mokanco.com.lb on this computer, database gamma), company Moka & Co (MOKA).",
+        Assert.Equal("Signed in to SIS (https://test.82-146-175-34.sslip.io on this computer, database gamma), company Moka & Co (MOKA).",
             Assert.Single(result.Steps, s => s.Step == "signIn").Message);
         Assert.Equal(("gamma", true), (view.DatabaseKey, view.SameServer));
 

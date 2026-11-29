@@ -133,10 +133,10 @@ SET @Run = (SELECT PayrollRunId FROM @c);
 UPDATE payroll.PAYROLL_RUN SET [Status] = 'Approved', ApprovedAt = SYSUTCDATETIME(), LockedAt = SYSUTCDATETIME() WHERE PayrollRunId = @Run;
 
 /* attempt 1, right after the approval, fails with its rows kept */
-EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Approve', @UserId = @Hr, @BaseUrl = N'https://test.sis.mokanco.com.lb',
+EXEC payroll.usp_SisPosting_Start @PayrollRunId = @Run, @Trigger = 'Approve', @UserId = @Hr, @BaseUrl = N'https://test.82-146-175-34.sslip.io',
      @CompanyRef = N'MOKA', @SisPostingId = @Id OUTPUT, @Attempt = @Att OUTPUT, @Quiet = 1;
 IF @Att <> 1 OR NOT EXISTS (SELECT 1 FROM payroll.SIS_POSTING WHERE SisPostingId = @Id AND [Status] = 'Pending' AND [Trigger] = 'Approve' AND UserId = @Hr
-                                                               AND BaseUrl = N'https://test.sis.mokanco.com.lb' AND CompanyRef = N'MOKA')
+                                                               AND BaseUrl = N'https://test.82-146-175-34.sslip.io' AND CompanyRef = N'MOKA')
     BEGIN SET @fails += 1; RAISERROR('10.2: the first attempt is not a Pending attempt 1.', 16, 1); END
 EXEC payroll.usp_SisPosting_Finish @SisPostingId = @Id, @Status = 'Failed', @Message = N'SIS refused the expenses: Hamra: Monday 31 Aug 2099 is closed for Hamra.',
      @ExpenseDate = '2099-07-31', @TotalUsd = 4444.84, @RowsJson = @Rows;
@@ -285,14 +285,14 @@ INSERT INTO hr.BRANCH (Name) VALUES (N'QA3 SIS Map A'); SET @A = SCOPE_IDENTITY(
 INSERT INTO hr.BRANCH (Name) VALUES (N'QA3 SIS Map B'); SET @B = SCOPE_IDENTITY();
 /* the SIS user (a made-up cipher: the API's encryption is tested in C#), then the link on */
 EXEC payroll.usp_SisLink_SaveCredentials @CredentialsCipher = 0x0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F2021222324252627, @UserId = @Hr;
-EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N' https://test.sis.mokanco.com.lb ', @CompanyRef = N' MOKA ', @CategoryName = N' Salaries ', @PaymentType = 'Cash',
+EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N' https://test.82-146-175-34.sslip.io ', @CompanyRef = N' MOKA ', @CategoryName = N' Salaries ', @PaymentType = 'Cash',
      @DateRule = 'SendDay', @DefaultSisBranchId = 7, @DefaultSisBranchName = N'Head office', @UserId = @Hr;
 SET @x = N'[{"branchId":' + CAST(@A AS NVARCHAR(10)) + N',"sisBranchId":3,"sisBranchName":"Hamra"},{"branchId":' + CAST(@B AS NVARCHAR(10)) + N',"sisBranchId":4,"sisBranchName":"Verdun"}]';
 EXEC payroll.usp_SisLink_SaveBranchMap @MapJson = @x, @UserId = @Hr;
 DELETE FROM @link;
 INSERT INTO @link EXEC payroll.usp_SisLink_Get @Part = 'link';
 INSERT INTO @map EXEC payroll.usp_SisLink_Get @Part = 'branches';
-IF NOT EXISTS (SELECT 1 FROM @link WHERE [Enabled] = 1 AND BaseUrl = N'https://test.sis.mokanco.com.lb' AND CompanyRef = N'MOKA' AND CategoryName = N'Salaries'
+IF NOT EXISTS (SELECT 1 FROM @link WHERE [Enabled] = 1 AND BaseUrl = N'https://test.82-146-175-34.sslip.io' AND CompanyRef = N'MOKA' AND CategoryName = N'Salaries'
                                      AND PaymentType = 'Cash' AND DateRule = 'SendDay' AND DefaultSisBranchId = 7 AND DATALENGTH(CredentialsCipher) = 39
                                      AND CredentialsBy IS NOT NULL AND ModifiedBy IS NOT NULL)
    OR NOT EXISTS (SELECT 1 FROM @map WHERE BranchId = @A AND SisBranchId = 3 AND SisBranchName = N'Hamra')
@@ -305,7 +305,7 @@ IF NOT EXISTS (SELECT 1 FROM payroll.SIS_BRANCH_MAP WHERE BranchId = @A AND SisB
    OR EXISTS (SELECT 1 FROM payroll.SIS_BRANCH_MAP WHERE BranchId = @B)
     BEGIN SET @fails += 1; RAISERROR('10.4: the map is not replaced whole.', 16, 1); END
 /* the testing site's database key: read as SIS reads it */
-EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N'https://test.sis.mokanco.com.lb', @CompanyRef = N'MOKA', @CategoryName = N'Salaries',
+EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N'https://test.82-146-175-34.sslip.io', @CompanyRef = N'MOKA', @CategoryName = N'Salaries',
      @PaymentType = 'Cash', @DateRule = 'SendDay', @UserId = @Hr, @DatabaseKey = ' Gamma-2 ';
 IF NOT EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND DatabaseKey = 'gamma-2')
     BEGIN SET @fails += 1; RAISERROR('10.4: the database key is not saved as SIS reads it.', 16, 1); END
@@ -326,7 +326,7 @@ IF EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND SignInRefusedAtUt
     BEGIN SET @fails += 1; RAISERROR('10.4: saving the SIS user again does not lift the refused password.', 16, 1); END
 SELECT @mod = ModifiedAtUtc FROM payroll.SIS_LINK WHERE LinkId = 1;
 EXEC payroll.usp_SisLink_SignInRefused @CredentialsCipher = @cipher, @ModifiedAtUtc = @mod, @Marked = @marked OUTPUT;
-EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N'https://test.sis.mokanco.com.lb', @CompanyRef = N'MOKA', @CategoryName = N'Salaries',
+EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N'https://test.82-146-175-34.sslip.io', @CompanyRef = N'MOKA', @CategoryName = N'Salaries',
      @PaymentType = 'Cash', @DateRule = 'SendDay', @UserId = @Hr;
 IF @marked <> 1 OR EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND (SignInRefusedAtUtc IS NOT NULL OR DatabaseKey IS NOT NULL))
     BEGIN SET @fails += 1; RAISERROR('10.4: saving the settings again does not lift the refused password (or keeps a blank key).', 16, 1); END

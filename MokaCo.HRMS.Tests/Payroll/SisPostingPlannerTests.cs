@@ -269,7 +269,7 @@ public class SisPostingPlannerTests
     [Fact]
     public void The_SIS_address_is_tidied_checked_and_a_test_system_never_reaches_the_live_SIS()
     {
-        Assert.Equal(("https://test.sis.mokanco.com.lb", (string?)null), SisAddress.Normalize(" https://test.sis.mokanco.com.lb/ "));
+        Assert.Equal(("https://test.82-146-175-34.sslip.io", (string?)null), SisAddress.Normalize(" https://test.82-146-175-34.sslip.io/ "));
         Assert.Equal(((string?)null, (string?)null), SisAddress.Normalize("  "));
         Assert.NotNull(SisAddress.Normalize("sis.mokanco.com.lb").Problem);
         Assert.NotNull(SisAddress.Normalize("http://sis.mokanco.com.lb").Problem);
@@ -278,7 +278,7 @@ public class SisPostingPlannerTests
 
         Assert.Null(SisAddress.Guard(production: true, "https://sis.mokanco.com.lb"));
         Assert.Contains("test system", SisAddress.Guard(production: false, "https://SIS.mokanco.com.lb"));
-        Assert.Null(SisAddress.Guard(production: false, "https://test.sis.mokanco.com.lb"));
+        Assert.Null(SisAddress.Guard(production: false, "https://test.82-146-175-34.sslip.io"));
         // the live host with a final dot or a port is the same server; so may be any IP address but this computer's own
         Assert.Contains("test system", SisAddress.Guard(production: false, "https://sis.mokanco.com.lb./"));
         Assert.Contains("test system", SisAddress.Guard(production: false, "https://SIS.MOKANCO.COM.LB.:443"));

@@ -16,7 +16,7 @@ public static class SisLinkDefaults
     public const string LiveUrl = "https://sis.mokanco.com.lb";
 
     /// <summary>The testing copy of SIS. The default address of every HRMS that is not production.</summary>
-    public const string TestUrl = "https://test.sis.mokanco.com.lb";
+    public const string TestUrl = "https://test.82-146-175-34.sslip.io";
 
     /// <summary>The live SIS's host: a system that is not production never sends anything there.</summary>
     public const string LiveHost = "sis.mokanco.com.lb";

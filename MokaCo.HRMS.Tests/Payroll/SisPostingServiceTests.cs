@@ -199,8 +199,8 @@ public class SisPostingServiceTests
         Assert.Equal("EXP-2026-00012, EXP-2026-00013", outcome.ExpenseNumbers);
         Assert.Equal("Posted to SIS: EXP-2026-00012, EXP-2026-00013 (6,282.34 USD, dated 2026-11-30).", outcome.Message);
         Assert.Equal(["signIn MOKA hrms@example.com", "find HRMS-RUN-12-202611-", "lookups", "day", "dry", "import", "signOut"], world.Sis.Calls);
-        Assert.Equal(["https://test.sis.mokanco.com.lb"], world.Clients.Urls);              // a test system's default: the test SIS
-        Assert.Equal(["Approve https://test.sis.mokanco.com.lb MOKA"], world.Starts);
+        Assert.Equal(["https://test.82-146-175-34.sslip.io"], world.Clients.Urls);              // a test system's default: the test SIS
+        Assert.Equal(["Approve https://test.82-146-175-34.sslip.io MOKA"], world.Starts);
         Assert.All(world.Sis.Imports, i => Assert.Equal(2, i.Rows.Count));                // all the rows in one import, twice
         Assert.Equal(world.Sis.Imports[0].Rows.Select(r => r.Reference), world.Sis.Imports[1].Rows.Select(r => r.Reference));
 
@@ -382,7 +382,7 @@ public class SisPostingServiceTests
     public async Task A_lost_answer_on_the_real_import_is_Failed_waits_before_the_next_attempt_and_says_Retry_looks_in_SIS_first()
     {
         var world = new World { };
-        world.Sis.RealImportFails = new SisException("SIS (test.sis.mokanco.com.lb) did not answer in time. Try again later.", "Timeout");
+        world.Sis.RealImportFails = new SisException("SIS (test.82-146-175-34.sslip.io) did not answer in time. Try again later.", "Timeout");
 
         var outcome = await world.Service().PostAsync(12, 7, SisTriggers.Approve);
 
@@ -628,7 +628,7 @@ public class SisPostingServiceTests
     {
         var world = new World();
         var notSent = await world.Service().GetRunAsync(12);
-        Assert.Equal((SisMessageCodes.NotSent, "https://test.sis.mokanco.com.lb"), (notSent!.MessageCode, notSent.SisAddress));
+        Assert.Equal((SisMessageCodes.NotSent, "https://test.82-146-175-34.sslip.io"), (notSent!.MessageCode, notSent.SisAddress));
 
         // a lost answer a minute ago: failed, SIS's sentence as it is, no Retry until the wait is over
         var until = DateTime.UtcNow.AddMinutes(2);

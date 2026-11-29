@@ -46,14 +46,14 @@ public class SisLinkDbTests
         await repo.SaveCredentialsAsync(SisCredentials.Protect(protector, "hrms@example.com", "not-a-real-password"), user);
         await repo.SaveLinkAsync(new SisLinkSaveRequest
         {
-            Enabled = true, BaseUrl = "https://test.sis.mokanco.com.lb", CompanyRef = "MOKA", CategoryName = "Salaries",
+            Enabled = true, BaseUrl = "https://test.82-146-175-34.sslip.io", CompanyRef = "MOKA", CategoryName = "Salaries",
             PaymentType = "Bank", DateRule = "SendDay", DefaultSisBranchId = 9, DefaultSisBranchName = "Head office",
         }, user);
         await repo.SaveBranchMapAsync($$"""[{"branchId":{{branch}},"sisBranchId":3,"sisBranchName":"Hamra"}]""", user);
 
         var store = await repo.GetLinkAsync();
         Assert.True(store.Link.Enabled);
-        Assert.Equal(("https://test.sis.mokanco.com.lb", "MOKA", "SendDay", 9), (store.Link.BaseUrl, store.Link.CompanyRef, store.Link.DateRule, store.Link.DefaultSisBranchId));
+        Assert.Equal(("https://test.82-146-175-34.sslip.io", "MOKA", "SendDay", 9), (store.Link.BaseUrl, store.Link.CompanyRef, store.Link.DateRule, store.Link.DefaultSisBranchId));
         Assert.Equal(("hrms@example.com", "not-a-real-password"), SisCredentials.Open(protector, store.Link.CredentialsCipher));
         Assert.NotNull(store.Link.CredentialsAtUtc);
         var mapped = Assert.Single(store.Branches, b => b.BranchId == branch);
@@ -135,7 +135,7 @@ public class SisLinkDbTests
         Assert.Null(costs.Header.MissingRate);
         Assert.Empty(costs.Branches);
 
-        var started = await repo.StartAsync(run, SisTriggers.Approve, null, "https://test.sis.mokanco.com.lb", "MOKA");
+        var started = await repo.StartAsync(run, SisTriggers.Approve, null, "https://test.82-146-175-34.sslip.io", "MOKA");
         Assert.Equal((run, 1), (started.PayrollRunId, started.Attempt));
         await repo.FinishAsync(started.SisPostingId, "Posted", "Posted to SIS: EXP-2099-00001 (10.00 USD).", new DateTime(2099, 5, 31), 10m, "EXP-2099-00001",
             """[{"rowNo":1,"sisBranchId":3,"sisBranchName":"Hamra","hrmsBranches":"A, B","employeeCount":2,"amount":10.00,"reference":"HRMS-RUN-1-209905-3","description":"Payroll May 2099 - Hamra","sent":true,"expenseNumber":"EXP-2099-00001","sisExpenseId":41}]""");
