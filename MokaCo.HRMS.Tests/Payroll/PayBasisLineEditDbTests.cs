@@ -116,7 +116,7 @@ public class PayBasisLineEditDbTests
         var shown = await f.GeneratedAtAsync(run);
         if (shown == new DateTime(shown.Ticks - shown.Ticks % TimeSpan.TicksPerSecond)) return;   // a whole second: datetime would hold it
 
-        // the anonymous object sends a DateTime as SQL datetime (3.33 ms): why the repository names DbType.DateTime2 (trap 35)
+        // the anonymous object sends a DateTime as SQL datetime (3.33 ms): why the repository names DbType.DateTime2 (handoff §11)
         var refused = await Assert.ThrowsAsync<SqlException>(() => f.Db.ExecuteAsync("payroll.usp_PayrollRun_Approve",
             new { PayrollRunId = run, ActedByUserId = f.Owner, ExpectedGeneratedAt = shown }, f.Tx, commandType: CommandType.StoredProcedure));
 

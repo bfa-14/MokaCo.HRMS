@@ -86,7 +86,7 @@ Objects worth knowing (names are the live ones; verify with `sys.sql_modules` be
 
 **workflow** — `REQUEST_TYPE`, `REQUEST_DEFINITION` (versioned chains) and its steps, `REQUEST_INSTANCE`, `REQUEST_STEP`, `WORKFLOW_SIGNATURE`, `REQUEST_REVERSAL`, typed payload tables (`LEAVE_REQUEST`, `EXIT_PERMISSION`, `OVERTIME`, `SHIFT_SWAP`, `SALARY_ADVANCE_REQUEST`, `PAYROLL_ADJUSTMENT_REQUEST`, `EXPENSE_REIMBURSEMENT`, `TIP_DISTRIBUTION`, `ONBOARDING`, `SEPARATION`, `AVAILABILITY_CHANGE`, `ROSTER_APPROVAL`), `fn_ResolveApprover`, `fn_CanUserActOnStep`, `usp_Request_Submit/Approve/Reject/Hold/Resume/Cancel/RetractLastDecision/WithdrawDecision/Reopen/MoveToVersion`, `usp_Request_ApplyApprovalEffects`.
 
-**payroll** — `SALARY_COMPONENT` (per employee, effective-dated), `PAYROLL_RUN`, `PAYROLL_RUN_RATE` (frozen rates), `PAYSLIP`, `PAYSLIP_LINE`, `SALARY_ADVANCE`, `PAYROLL_ADJUSTMENT`, NSSF/tax configuration tables, `fn_ToPrimary`, `fn_RunRate`, `fn_IsPeriodPaid`, `usp_AssertPeriodOpen`, `usp_PayrollRun_Create/Generate/SendToReview/Approve/Cancel`, `usp_Payslip_SetPayment`, `usp_Payslip_GetMyStatus`.
+**payroll** — `SALARY_COMPONENT` (per employee, effective-dated), `PAYROLL_RUN`, `PAYROLL_RUN_RATE` (frozen rates), `PAYSLIP`, `PAYSLIP_LINE`, `SALARY_ADVANCE`, `PAYROLL_ADJUSTMENT`, NSSF/tax configuration tables, `fn_ToPrimary`, `fn_RunRate`, `fn_IsPeriodPaid`, `usp_AssertPeriodOpen`, `usp_PayrollRun_Create/Generate/SendToReview/Approve/Cancel`, `usp_Payslip_SetPayment`, `usp_Payslip_GetMyStatus`. Script 128: `PAYROLL_RUN_BASIS` (a primary run paid on full salary; no row = by attendance), `PAYROLL_RUN_EMPLOYEE_BASIS` (a person paid the other way in one run), `PAYSLIP_LINE_EDIT` (the lines edited, set to 0, removed or added by hand, addressed by the line's stable key), `PAYROLL_EDIT_LOG` (every change of either, kept for good by `tr_PAYROLL_EDIT_LOG_KeepForever`), `fn_PayBasis_ForRun`, `fn_LineEdit_ForRun` (each edit and its state), `usp_PayBasis_*`, `usp_LineEdit_*`, and `attendance.fn_PayrollReadinessForRun` (the readiness counts of one run, leaving out the people on full salary).
 
 **booking** — `ROOM`, `ROOM_HOURS` (`OpenMin`/`CloseMin`), `ROOM_ADDON`, `ROOM_DISCOUNT` (by hours; `RoomId NULL` = applies to all), `DEPOSIT_TIER`, `BOOKING` (+ computed `StartMin`/`EndMin`/`Hours`, `BookingRef`, `DepositPercent`, `DiscountPercent/Amount`, `HoldExpiresUtc`, gateway ids, `CancelledBy`, `RefundAmount`, `RefundStatus`), `BOOKING_ADDON`, `BOOKING_PAYMENT` (refunds are negative rows with `IsRefund = 1`), `BOOKING_BLOCK` (staff blocks), `GATEWAY` / `GATEWAY_CONFIG` (script 119: the mode in use and the encrypted keys of the two payment gateways), `PAYMENT_EVENT` (the payment log), `GATEWAY_TEST` (test payments opened from HRMS), `BOOKING.PaymentMode`, `fn_LocalNow`, `fn_DepositPercent`, `fn_PriceQuote`, `fn_RefundDue`, `fn_MailKindForStatus`, and the public procedures listed in §7.8.
 
@@ -105,7 +105,7 @@ EMP_VIEW, EMP_EDIT, EMP_VIEW_ALL, EMP_EXEMPT_SET
 ATTENDANCE_VIEW, ATTENDANCE_CORRECT, ATTENDANCE_IMPORT, ATTENDANCE_MANAGE, DEVICE_MANAGE
 OFFROSTER_TODAY, OFFROSTER_PAST, ROSTER_REBUILD, BOOKING_ROOMS, BOOKING_REPORT, BOOKING_PAYMENTS, BOOKING_PAYMENTS_MANAGE, GATEWAY_ADMIN, SHIFTS_VIEW_BRANCH, PREP_BOOK_VIEW, PREP_BOOK_MANAGE
 LEAVE_POLICY_MANAGE, ORG_MANAGE, COMPONENT_MANAGE, CORE_MANAGE, SETTING_MANAGE
-PAYROLL_VIEW, PAYROLL_RUN, PAYROLL_APPROVE
+PAYROLL_VIEW, PAYROLL_RUN, PAYROLL_APPROVE, PAYROLL_BASIS_SET, PAYROLL_LINE_EDIT
 REQUEST_RAISE_SELF, REQUEST_RAISE_OTHERS, REQUEST_VIEW_ALL
 WORKFLOW_CONFIGURE, WORKFLOW_VERSION_MOVE, SIGNATURE_MANAGE
 ROLE_MANAGE, USER_MANAGE, REPORT_VIEW, BOOKING_MANAGE, SYSTEM_RESET
@@ -119,6 +119,7 @@ Rules:
 - **Who decides a day that is not on the roster (`OFFROSTER_TODAY`, `OFFROSTER_PAST`, script 108).** A day somebody punched on that the approved roster does not know is decided by whoever holds the permission of its date: today's days, or past days. It is read **from the role tables by the procedure at the moment of the decision** (not from the token), inside the same branch scope as everything else, so ticking or un-ticking it on Security → Role Permissions counts at once. The same two permissions guard the Roster page (`usp_Roster_AssertEditable`): a missing past day of an approved month needs `OFFROSTER_PAST` (it used to be "whoever holds `EMP_VIEW_ALL`"), and a missing row for today for somebody who has already punched needs `OFFROSTER_TODAY`. Default grants were made **once**, when script 108 created the codes: today to Manager, HR and every role holding `ATTENDANCE_MANAGE`; past days to HR and every role holding both `ATTENDANCE_MANAGE` and `EMP_VIEW_ALL` - so nobody lost what they could do before. A re-run never grants again.
 - **Signature passwords**: steps (or approvers) marked as requiring a signature need the user's password with every decision; it is verified *before* any procedure runs, so a wrong password writes nothing. There is no grace period — every signed decision asks again.
 - **"No salary, attendance or roster" (`EMP_EXEMPT_SET`, script 124)** is its own permission, never the edit form's `EMP_EDIT`: turning it on removes unpaid data. Granted once, when the script created it, to the roles Owner and Admin (card HR on Role Permissions); `hr.usp_Employee_SetExempt` also lets the roles Owner and Admin through by name. See §7.1.
+- **Pay basis and payslip lines (`PAYROLL_BASIS_SET`, `PAYROLL_LINE_EDIT`, script 128)** are permissions of their own (card Payroll), given to the HR role once, in the run of the script that created them; the Owner and the Admin hold them through script 126. The procedures ask `security.fn_UserHasPermission`, never a join on `ROLE_PERMISSION`. **Nobody changes their own pay** (their pay basis, a line of their own payslip) **except the Owner and the Admin**; every change made by the person a payslip pays is marked red for the Owner. Approving stays the Owner's alone. See §7.5.
 - **Employee role hygiene**: the Employee role must not hold `REQUEST_RAISE_OTHERS`, `REQUEST_VIEW_ALL` or `WORKFLOW_CONFIGURE`.
 - `SYSTEM_RESET` / setting `AllowSystemReset` wipes transactional data. Keep it off.
 
@@ -302,6 +303,41 @@ Worked check (the shape to reproduce in tests): basic 3 500 USD + 6 000 000 LBP 
 
 **Locked period guard** (`fn_IsPeriodPaid`, `usp_AssertPeriodOpen`) is **per employee**: a locked run protects only the people it paid. Automatic processing never raises on a paid day — it leaves the day as paid and carries on; every HR-facing writer refuses with the sentence above.
 
+**Pay basis: full salary or attendance (script 128).** A primary run is paid **by attendance** (the default, and every run made before 128) or on **full salary**; each person can be set the other way in that run (`payroll.fn_PayBasis_ForRun`: the person's choice, else the run's, else attendance). Full salary switches off five parts of the generator: unpaid leave (B), the sick-pay tiers (C), absences and short days (D), the unpaid public holiday and the exit permissions beyond the balance (D3). Everything else stays: proration by hire and termination date, overtime, holiday work, tips, expenses, adjustments, settlements, the leave payout, NSSF, income tax and advances. The days of a full-salary month still count in the year's sick-pay bands.
+
+- The basis is chosen on the create panel (with `PAYROLL_BASIS_SET`; full salary needs a reason) and changed on the run page: "Change…" on the basis chip for the run, the Basis column or the payslip for one person.
+- A run can be **created on full salary while attendance is not ready** (`usp_PayBasis_CreateRun` wraps `usp_PayrollRun_Create`, whose body is not touched). Generate and Approve ask readiness **for the run** (`attendance.fn_PayrollReadinessForRun` leaves out the people on full salary); Create, the create panel and the attendance pages still ask for the whole company. **A change to `attendance.fn_PayrollReadiness` must be copied into `fn_PayrollReadinessForRun`.**
+- A supplemental run has no pay basis.
+
+**Payslip lines edited by hand (script 128).** While a run is a Draft or in Review (primary or supplemental), whoever holds `PAYROLL_LINE_EDIT` can edit any line of a payslip (the pencil), set it to 0, put back the computed figure, or add a line ("Add a line…"). Every change needs a reason (400 characters at most) and is logged for good (`PAYROLL_EDIT_LOG`). The API regenerates the run straight after the change when the user also holds `PAYROLL_RUN`; otherwise, or when the regenerate fails, the run reads out of date (fingerprints `Basis` and `LineEdits` in `fn_PayslipInputs`).
+
+- **The stable key.** An edit is addressed by the line's stable key (run, employee, source type and id, component type, currency), never by `PayslipLineId`, which every generation renumbers. A save carries the figure the editor saw (`seenAmount`); if a regenerate came in between, it is refused ("This line now reads …").
+- **Where edits are applied.** Generate re-applies the edits every time and writes the **final** figure into `PAYSLIP_LINE`, so approval, the statutory report, My payslips and any later posting read the edited pay. A supplemental run applies them right after production's generator (`usp_LineEdit_ApplySupplemental`, in the API's transaction).
+- **NSSF, tax and the cap.** NSSF and income tax are recomputed from the edited lines unless their own line was edited. An edited figure is never cut by the deduction cap and never recomputed.
+- **No upper limit** (the owner's rule). A tip above what was distributed, an expense above the approved claim, or an advance instalment above what is still owed is saved and paid as edited. At approval the advance is repaid to 0 and no further (the rest is a plain deduction), the expense is stamped reimbursed, and the tips record stays as distributed. The edit dialog warns before saving, and the Approve dialog marks each such line red with the same sentence.
+- **Setting a line to 0.** A Salary, Adjustment or Separation line **stays** as 0.00, and approval settles its record: the adjustment is cancelled for good, that part of the settlement is waived, the unused leave is closed. Every other line is **removed**: an expense claim, an advance instalment or a leave payout then waits for the next run.
+- **Added lines** are `Manual` lines in USD or LBP: an earning, a deduction or an employer cost, inside or outside the NSSF and tax base. Types paid from their own record cannot be added (advance, expense, tips, leave payout and deduction, unused leave, indemnity). NSSF and income tax can be added only where none was computed, and only on a primary run.
+- **The state of an edit:**
+  - in the figures;
+  - waiting for the regenerate;
+  - not applied: its line is no longer computed, for example the leave was withdrawn. The edit is kept and shown grey, and never blocks approval;
+  - not applied because the person is on "No salary, attendance or roster";
+  - **computed differently since the edit**: the figure under it moved after the edit was made. Approve refuses until HR keeps the edit or takes it back.
+- **The day rate** still comes from the salary record, so an edited BASIC does not re-price the deductions, the overtime or the leave payout.
+- **Approve** (the Owner's alone). The dialog loads its own list of every change (who, when, why). A line is red when the person paid made the change, or when it pays above its record. The Owner must tick a box. The dialog sends back the generation it showed (`expectedGeneratedAt`, sent as DATETIME2), and the procedure refuses:
+  - a run regenerated since that generation;
+  - a change saved after the last generation;
+  - an edit still waiting to be kept or taken back.
+- **My payslips** shows the final figures only: never a reason or a computed figure. It adds one neutral sentence when the month was not plain attendance.
+- **Cancelling a run**: its pay basis and edits do not carry over to a new run (the cancel dialog says how many there are).
+- **The statutory report's wage base** also counts the manual lines inside the base and the exit-permission deductions (`usp_LineEdit_GetExtraBase`).
+
+**How the owner uses it (script 128):**
+
+1. HR creates the month's run. If attendance cannot be trusted that month (the device was down, the roster was wrong), HR picks "Full salary" and writes why. People who should still be paid by attendance are switched back one by one ("Change…").
+2. To correct a figure, HR opens the payslip, taps the pencil next to the line, types the right amount and a reason, and saves. The run is recalculated at once; the line shows "Edited", with the computed figure and the reason under it.
+3. When the Owner presses Approve & lock, the dialog lists every change made by hand. Red lines are changes the person paid made to their own payslip, or amounts above their record. He reads them, ticks "I have checked these changes" and approves. If HR changes something while the dialog is open, it asks him to reload first.
+
 ### 7.6 Bookings (back office)
 
 Rooms with hours per weekday (`OpenMin`/`CloseMin`, where a close ≤ 06:00 means "next day" and is stored as > 1440), add-ons (fixed or per hour), hour-based discounts, deposit tiers, and a 5-minute **turnaround** so the next guest's slot starts after cleaning ("Wrap up by …" on the booking).
@@ -393,6 +429,15 @@ Daily and monthly attendance, payroll runs and payslips, bookings (period, room,
 | D13 | The website calls the API directly from the browser; no serverless layer | the Cloudflare functions were retired; fewer moving parts, prices stay live |
 | D14 | Local development runs against a **copy** (`MokaCo_HRMS_Dev`); the real data stays in `MokaCo_HRMS`, and production is the VM | experiments must not touch real payroll |
 
+**Rules settled on 29 November 2026** (script 128, the owner's decisions):
+
+- A month can be paid on full salary instead of by attendance, for everybody or for some people.
+- Every payslip line can be edited before approval, computed or not, and the edited value is always the one saved and paid.
+- An edit has no upper limit: a tip, an expense or an advance repayment above its record is paid as edited.
+- The Owner and the Admin may change their own pay; nobody else may. Whatever the person paid changes on their own payslip is marked red for the Owner.
+- The last approval stays the Owner's.
+- Employees see their final figures only.
+
 **Rules settled on 14 November 2026** (script 108, the owner's decisions): attendance is visible whether or not the roster knows the day - a punched day that is not on the approved roster is listed where attendance is read, never hidden; **rosters are never created automatically** from punches (a guessed shift would invent lateness and deductions and change a signed roster); such a day pays nothing by itself - it is added to the roster or dismissed by a named person; who that is, for today and for past days, is set on the Role Permissions page; undecided days warn for one month and block payroll from the next.
 
 **Rules settled during the third QA pass** (19 October 2026; full list in `tests/qa3/QA_REPORT_3.md` §6): salaries are visible to HR, payroll and the employee only; the HRMS starts without the card-gateway keys (online deposits off); a partly approved leave keeps its first days and a leave is re-priced on the approved roster, never inside a paid period; worked shifts keep their times; day precedence is leave > holiday > rest day; reversals only for types that can be undone, on the same Beirut day; a Primary is not locked before month end unless the Owner chooses to; a stale run is never approved; unpaid settlements go on the next Primary; access ends the day after leaving; new employees get the lowest tier; a tier chain serves its tier and every more senior one; the Operations Manager sees all branches (`EMP_VIEW_ALL`); the unrostered-day rule stays limited to approved months.
@@ -407,12 +452,20 @@ Daily and monthly attendance, payroll runs and payslips, bookings (period, room,
 |---|---|---|
 | `tests/qa` | `MokaCo.HRMS/tests/qa` (`bash tests/qa/run.sh`) | 216 checks: rosters, attendance, leaves, payroll, bookings, permissions, cultures, responsive smoke |
 | `tests/qa2` | `MokaCo.HRMS/tests/qa2` (`bash tests/qa2/run.sh`) | 67 checks of **complex** scenarios: same-day combinations, overnight + DST + month end, leave edge cases, roster changes, payroll proration and statutory math, plus browser checks |
-| `tests/qa3` | `MokaCo.HRMS/tests/qa3/<area>/*.sql` (`sqlcmd -I -b -d <db> -i <file>`) | 65 SQL scenarios for the scripts 98–125; each runs in a transaction it rolls back and prints `ok <name>`. Report: `tests/qa3/QA_REPORT_3.md` |
-| unit + database tests | `dotnet test` | 2211 tests; the database ones run when `MOKACO_TEST_CONNECTION` points at a database with the scripts, otherwise they skip |
+| `tests/qa3` | `MokaCo.HRMS/tests/qa3/<area>/*.sql` (`sqlcmd -I -b -d <db> -i <file>`) | 67 SQL scenarios for the scripts 98–125 and 128; each runs in a transaction it rolls back and prints `ok <name>`. Report: `tests/qa3/QA_REPORT_3.md` |
+| unit + database tests | `dotnet test` | 2242 tests; the database ones run when `MOKACO_TEST_CONNECTION` points at a database with the scripts, otherwise they skip |
 
 Both suites seed everything with a `QA ` / `QA2 ` prefix, run inside transactions where the data is real (payroll), and `cleanup.sql` removes their rows and **verifies integrity**: real row counts plus checksums of rosters, attendance records and the leave ledger must match the baseline taken at seed time. Reports: `QA_REPORT.md` and `tests/qa2/QA_REPORT_2.md` (bug table, rules decided, features added, disposition per finding).
 
-Current state (29 November 2026, scripts 124 and 125 merged on `dev`, with the merge follow-ups): `dotnet test` 2211/2211 against a fresh restore of the stand-in database with every numbered script up to 123, then 124 and 125 applied twice each (none skipped; `deploy/check-scripts.sql`: nothing missing), `tests/qa3` 65/65 files (69 `ok` lines; `roster/rebuild_from_attendance` now also has phase 7, somebody set to "No salary, attendance or roster" who punched all month, and phase 8, a working row without a shift), web `npm test` 312/312 with `tsc`, lint (0 errors, 89 warnings, as on `dev` before the merge) and build clean.
+Current state (29 November 2026, script 128 on its branch `feat/pay-128`, built on `dev` with 124 and 125; the stand-in also had 126 and 127, from their own branches):
+
+- `dotnet test`: 2242/2242 against a stand-in database with every numbered script up to 127, then 128 applied twice (none skipped; `deploy/check-scripts.sql`: nothing missing).
+- `tests/qa3`: 67/67 files, 71 `ok` lines. New: `payroll/11_pay_basis`, with exact figures on both bases (full salary, attendance, an approved roster with sick tiers, short days and both kinds of public holiday), and `payroll/12_line_edits`, with the edits, the changed state, no upper limit, approval and the supplemental run.
+- Web: `npm test` 326/326, with `tsc`, lint (0 errors, 89 warnings as before) and build clean. The run page, its changes card, the Approve dialog, the payslip with an edited and an added line, the edit dialog and the create panel were also driven in Chrome at 390 px, in English and Arabic: no page wider than the screen.
+- Upgrade: a Draft and a Review run generated before 128 read as before after it, regenerate to the same figures, and the old approval call (with no expected generation) still approves.
+- HTTP smoke against the API: create on full salary, edit, add, take back, a person's basis, the stale-figure refusal, 403 for an employee, approve with a wrong and then the right generation.
+
+Earlier state (29 November 2026, scripts 124 and 125 merged on `dev`, with the merge follow-ups): `dotnet test` 2211/2211 against a fresh restore of the stand-in database with every numbered script up to 123, then 124 and 125 applied twice each (none skipped; `deploy/check-scripts.sql`: nothing missing), `tests/qa3` 65/65 files (69 `ok` lines; `roster/rebuild_from_attendance` now also has phase 7, somebody set to "No salary, attendance or roster" who punched all month, and phase 8, a working row without a shift), web `npm test` 312/312 with `tsc`, lint (0 errors, 89 warnings, as on `dev` before the merge) and build clean.
 
 Earlier state (29 November 2026, script 124 on its branch, after its review): `dotnet test` 2161/2161 against a stand-in database with every numbered script up to 124 (none skipped), `tests/qa3` 64/64 files (68 phases; `attendance/13_owner_exemption.sql` has five), web `npm test` 295/295 with `tsc`, lint (0 errors, 89 warnings) and build clean.
 
@@ -486,10 +539,27 @@ If a suite is interrupted, run its `cleanup.sql` before anything else — it als
 32. A rule that lives only in a shared guard procedure holds only for the writers that call it. Script 124's "no roster for an exempt person" first lived in `usp_Roster_AssertEditable`, but a writer may skip the guard (script 125's rebuild writes `SHIFT_ASSIGNMENT` directly), and the guard cannot tell a removal from an addition, so it also refused the Roster page's delete of a stray row. The rule now sits in a table trigger that refuses only additions and changes. Two more from 124: the supplemental generator is production's own (the reviewers took the stand-in's approximation for a repo body), so the fix wraps it in the API instead of redefining it; and a procedure that calls `sp_getapplock` hides its result set from `sys.dm_exec_describe_first_result_set_for_object` (Msg 11520), so a test reads such a procedure's columns from a real answer.
 33. A procedure that creates a temp table with the SAME NAME as one its caller already has (`#plan`) is compiled against the caller's table: a column only the inner one has fails with "Invalid column name" (script 125's commit, called from a SQL test that had its own `#plan`). Give a procedure's temp tables a name of their own (`#rb125_plan`). And trap 14 the other way: `usp_RosterRebuild_Finish` first captured `usp_Anomaly_DecideAll` with INSERT...EXEC, which breaks the day anything decide-all calls (production's `ComputeDay`, `RecomputeManualDay`) captures a procedure — on production only. It now RUNS decide-all and counts by the note it files; decide-all's result sets come first, so the API reads the finish's LAST result set (`RosterRebuildRepository.LastRowAsync`) and SQL callers read `ROSTER_REBUILD` (`@Quiet = 1`). Do not capture the finish.
 34. A month approved WITHOUT a workflow request (the owner's rebuild, script 125) was invisible to `workflow.usp_Reversal_UndoEffects`, which falls back only to an earlier approved REQUEST: taking back a roster request approved after the rebuild left the month PendingApproval with no date, and the roster was ignored from then on. The reversal now calls `attendance.usp_RosterRebuild_KeepApproval`. Script 125 edits that procedure and the two "changed since approval" readers IN PLACE (a marked block inserted into the live text; the guard refuses when the statement it goes after is not there exactly once) rather than installing a copied body, so whatever production holds is kept. A later script that redefines `usp_RosterMonth_Get`, `usp_RosterApproval_Create` or `usp_Reversal_UndoEffects` (scripts 124–127 are being built in parallel) must keep the `script 125 (rebuild approval)` block: `deploy/check-scripts.sql` reads it, and applying 125 again only re-inserts a missing block, it never replaces a body.
+35. **Dapper sends a C# `DateTime` from an anonymous parameter object as SQL `datetime`**, which has 3.33 ms steps. A `DATETIME2` compared for equality then never matches: `usp_PayrollRun_Approve`'s `@ExpectedGeneratedAt` (script 128) refused every approval until it was sent through `DynamicParameters` with `DbType.DateTime2`.
+36. **A refusal under a procedure's own lock rolls back the CALLER's transaction** (an inner `ROLLBACK` with `XACT_ABORT ON`), and `BEGIN TRAN` inside a transaction that is already doomed fails with 3930. Script 128's writers check the status, the self rule and the line BEFORE `BEGIN TRAN`, then lock the run row and check again. Generate keeps its readiness check before the transaction and repeats it under the lock.
+37. **An error raised AFTER a procedure's first result set is lost** when the reader stops at that set (Dapper `QueryFirstAsync`). Drain every set: `PayrollRepository.ReadFirstAndDrainAsync`.
+38. **Every Generate replaces the payslips and renumbers their lines**, so a page or an edit that holds a `PayslipId` / `PayslipLineId` across a regenerate points at nothing:
+    - address a line by its stable key;
+    - find the person's payslip again (`GET runs/{id}/employees/{employeeId}/payslip`; the payslip page's "no longer exists" state);
+    - in the Approve dialog, keep the generation the list showed: the run page re-reads its header on every live event, and sending the newer `generatedAt` would approve figures the Owner never saw.
 
 ## 12. Open items
 
 **Decisions needed from the owner** — the roster rebuild (script 125) attributes the punches of the month again instead of reusing the work dates the records carry (§7.2, "which punches make a day"): a change to the spec, made because those dates were attributed with the wrong roster; it needs the owner's (or the orchestrator's) sign-off. **Before the 1 December run**: on the test VM, `deploy/test-env/update-test.sh --fresh`, rebuild November there, then `EXEC attendance.usp_RosterRebuild_CheckAttribution '2026-11-01'` (no row = production's `fn_AttributedWorkDate` agrees with the plan; the run's `DaysToCheck` says the same); any row means production's function differs from the stand-in's, and the plan must be aligned with it. After script 126 is merged, `attendance.fn_RosterRebuild_May` should call `security.fn_UserHasPermission(@CallerUserId, 'ROSTER_REBUILD')` (it matches the role names Owner and Admin exactly). Otherwise none open. QA3 settled the two that were here: the "unrostered day = no record" rule stays limited to approved roster months, and the Operations Manager gets `EMP_VIEW_ALL` (script 106; they sign in again to pick it up).
+
+**Pay basis and lines edited by hand (script 128), for the owner to confirm:**
+
+- The Owner may edit his own payslip and then approve it: the red marks are the only check.
+- With no upper limit, an advance repayment edited above what is owed becomes a plain deduction that no record tracks, and a tip edited above what was distributed is company money with no trace in the tips record. The Approve dialog says both.
+- A full-salary month still counts in the year's sick-pay bands.
+
+Not built: the per-run readiness endpoint (`GET runs/{id}/readiness`, cut from the design). The create panel lets a full-salary run be created without asking readiness; Generate and Approve still ask readiness for the run.
+
+**When merging 126, 127 and 128:** 128 needs 126 (`security.fn_UserHasPermission`, `fn_UserHasFullAccess`). Expect conflicts in `deploy/check-scripts.sql` (one row each), the end of `Scripts.Required`, the Approve lines of `PayrollController` (127 adds the SIS queue after the approval; 128 passes `ExpectedGeneratedAt`), and this file (the trap numbers 31-38 of the branches collide; renumber them in merge order). 128 starts from 124's Approve body, and 127 does not redefine it.
 
 **From QA3 (19 October 2026), still open** — details in `tests/qa3/QA_REPORT_3.md` §7:
 
@@ -521,6 +591,7 @@ If a suite is interrupted, run its `cleanup.sql` before anything else — it als
 |---|---|
 | understand the day rule | `attendance.usp_Attendance_ComputeDay` and the QA-2 report |
 | understand pay | `payroll.usp_PayrollRun_Generate` section by section |
+| understand full salary and hand edits | the header of `docs/128_pay_basis_and_line_edits.sql`, then the blocks marked `script 128` in `usp_PayrollRun_Generate` and `usp_PayrollRun_Approve`, and `payroll.fn_LineEdit_ForRun` |
 | understand approvals | `workflow.usp_Request_Submit`, `_Approve`, `fn_CanUserActOnStep`, `usp_Request_ApplyApprovalEffects` |
 | understand bookings | `booking.fn_PriceQuote`, `usp_Booking_Create`, `usp_Availability_GetDay`, the public controller |
 | see what changed and why | `MokaCo.HRMS/docs/*.sql` (numbered, in order) and the two QA reports |

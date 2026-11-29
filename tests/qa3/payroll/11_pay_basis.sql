@@ -1,5 +1,6 @@
 /* Script 128 - the pay basis: a primary run created on FULL SALARY while attendance is not ready (the wrapper), what full
-   salary switches off (unpaid leave, exit permissions beyond the balance) and keeps (overtime, proration by hire date),
+   salary switches off (unpaid leave, exit permissions beyond the balance; on an approved roster the sick-pay tiers, the
+   short days and the unpaid public holiday) and keeps (overtime, proration by hire date, holiday work),
    one person set back to attendance and cleared again, an edit that no longer matches a line (not applied), readiness per
    run against the company's (the same 14 columns), a person on full salary whose undecided anomaly does not block
    Generate or Approve, the Approve guards (a change saved after the last generation, a regenerate after the Owner's list),
@@ -350,6 +351,88 @@ IF @x = N'Who made the change must be known.' SET @n += 1;
 IF @n <> 8 BEGIN SET @x = CAST(@n AS NVARCHAR(10)); SET @fails += 1; RAISERROR('11 B6: %s of the 8 refusals (401 characters, unknown user) were given.', 16, 1, @x); END
 ROLLBACK TRAN;
 IF @fails > 0 RAISERROR('11: block B6 failed.', 16, 1);
+GO
+
+/* ======== D. what full salary switches off on an approved roster: the sick-pay tiers, the short days and the unpaid public
+   holiday; the holiday worked stays (the unpaid leave and the exit permissions are block A's) ======== */
+DECLARE @fails INT = 0, @F1 INT, @F2 INT, @Hr INT, @Owner INT, @Run INT, @x NVARCHAR(2048), @P INT, @B INT, @S INT, @Sick INT, @Ri INT,
+        @WD INT, @RT INT, @d DATE;
+DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
+DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
+DECLARE @r TABLE (PayrollRunId INT, EmployeeId INT, LineEditId INT);
+BEGIN TRAN;
+EXEC #qa3_11_setup @F1 OUTPUT, @F2 OUTPUT, @Hr OUTPUT, @Owner OUTPUT;
+/* P, Basic 2600 (a day = 100.00), rostered 08-16 every day of July 2099 in an approved month; a tiered sick type with no
+   full-pay days and 10 half-pay days; sick on the 7th and the 8th, absent on the 14th, an unpaid public holiday on the
+   21st (rostered, a Holiday record with nothing worked), a paid one on the 28th worked 8 hours (HolidayWorkRate 2.0) */
+INSERT INTO hr.BRANCH (Name) VALUES (N'QA3 Basis Roster'); SET @B = SCOPE_IDENTITY();
+INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes) VALUES (N'QA3 Basis 08-16', '08:00', '16:00', NULL, 0, 0);
+SET @S = SCOPE_IDENTITY();
+INSERT INTO attendance.ROSTER_MONTH (BranchId, MonthDate, [Status], ApprovedAt) VALUES (@B, '2099-07-01', 'Approved', SYSUTCDATETIME());
+INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+VALUES (@B, (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId), (SELECT TOP 1 PositionId FROM hr.POSITION ORDER BY PositionId), N'QA3 Basis Rostered', '2020-01-01');
+SET @P = SCOPE_IDENTITY();
+INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom)
+SELECT @P, @B, '2020-01-01' WHERE NOT EXISTS (SELECT 1 FROM hr.EMPLOYEE_BRANCH_HISTORY h WHERE h.EmployeeId = @P);
+INSERT INTO hr.SALARY_COMPONENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, EffectiveFrom)
+VALUES (@P, (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC'), 2600, 'USD', '2020-01-01');
+INSERT INTO hr.LEAVE_TYPE (Name, IsPaid) VALUES (N'QA3 Basis Illness', 1); SET @Sick = SCOPE_IDENTITY();
+INSERT INTO hr.LEAVE_PAY_TIER (LeaveTypeId, MinServiceYears, FullPayDays, HalfPayDays) VALUES (@Sick, 0, 0, 10);
+SELECT TOP 1 @WD = WorkflowDefinitionId, @RT = RequestTypeId FROM workflow.WORKFLOW_DEFINITION ORDER BY WorkflowDefinitionId;
+INSERT INTO workflow.REQUEST_INSTANCE (RequestTypeId, WorkflowDefinitionId, EmployeeId, RaisedByUserId, [Status], Title) VALUES (@RT, @WD, @P, @Hr, 'Approved', N'QA3 basis sick');
+SET @Ri = SCOPE_IDENTITY();
+INSERT INTO workflow.LEAVE_REQUEST (RequestInstanceId, EmployeeId, LeaveTypeId, FromDate, ToDate, DaysRequested, DaysApproved, ApprovedToDate, PaidSnapshot)
+VALUES (@Ri, @P, @Sick, '2099-07-07', '2099-07-08', 2, 2, '2099-07-08', 1);
+INSERT INTO core.HOLIDAY (HolidayDate, Name, IsPaid) VALUES ('2099-07-21', N'QA3 basis unpaid holiday', 0), ('2099-07-28', N'QA3 basis paid holiday', 1);
+SET @d = '2099-07-01';
+WHILE @d <= '2099-07-31'
+BEGIN
+    INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@P, @S, @d, 0);
+    INSERT INTO attendance.ATTENDANCE_RECORD (EmployeeId, WorkDate, [Status], DayFraction, ShortfallMinutes, StandardMinutes, WorkedMinutes, [Source])
+    VALUES (@P, @d,
+            CASE WHEN @d IN ('2099-07-07', '2099-07-08') THEN 'Leave' WHEN @d = '2099-07-14' THEN 'Absent' WHEN @d IN ('2099-07-21', '2099-07-28') THEN 'Holiday' ELSE 'Present' END,
+            CASE WHEN @d IN ('2099-07-07', '2099-07-08') THEN NULL WHEN @d = '2099-07-14' THEN 0 ELSE 1 END,
+            CASE WHEN @d = '2099-07-14' THEN 480 ELSE 0 END, 480,
+            CASE WHEN @d IN ('2099-07-07', '2099-07-08', '2099-07-14', '2099-07-21') THEN 0 ELSE 480 END, 'Device');
+    SET @d = DATEADD(DAY, 1, @d);
+END
+INSERT INTO @c EXEC payroll.usp_PayrollRun_Create @PeriodYearMonth = '2099-07', @CreatedByUserId = @Hr, @Notes = N'QA3 128 basis D', @AsOfDate = '2099-08-02';
+SET @Run = (SELECT PayrollRunId FROM @c);
+
+/* 1. by attendance: sick 2 days x 0.5 = 100.00, short 1 day = 100.00, the unpaid holiday 100.00, holiday work 480 min
+   x (100 / 480 min) x (2.0 - 1) = 100.00; base 2600 + 100 - 300 = 2400: NSSF 72.00, employer 336.00 + 204.00 = 540.00,
+   tax (2400 - 72) x 12 = 27936 -> 120 + 360 + 905.52 = 1385.52 / 12 = 115.46; net 2400 - 72 - 115.46 = 2212.54 */
+INSERT INTO @g EXEC payroll.usp_PayrollRun_Generate @PayrollRunId = @Run, @ActedByUserId = @Hr, @AsOfDate = '2099-08-02';
+SELECT @x = CONCAT('sick ', ISNULL(SUM(CASE WHEN l.SourceType = 'Leave' AND c.SystemCode = 'ABSENCE' THEN l.Amount END), 0),
+                   ' / short ', ISNULL(SUM(CASE WHEN l.SourceType = 'Attendance' AND c.SystemCode = 'LATE' THEN l.Amount END), 0),
+                   ' / unpaid holiday ', ISNULL(SUM(CASE WHEN l.SourceType = 'Attendance' AND c.SystemCode = 'ABSENCE' THEN l.Amount END), 0),
+                   ' / holiday work ', ISNULL(SUM(CASE WHEN c.SystemCode = 'HOLIDAY_WORK' THEN l.Amount END), 0),
+                   ' / nssf ', ISNULL(SUM(CASE WHEN c.SystemCode = 'NSSF_EMPLOYEE' THEN l.Amount END), 0),
+                   ' / employer ', ISNULL(SUM(CASE WHEN c.SystemCode = 'NSSF_EMPLOYER' THEN l.Amount END), 0),
+                   ' / tax ', ISNULL(SUM(CASE WHEN c.SystemCode = 'INCOME_TAX' THEN l.Amount END), 0), ' / net ', MAX(ps.NetUsd))
+FROM payroll.PAYSLIP ps LEFT JOIN payroll.PAYSLIP_LINE l ON l.PayslipId = ps.PayslipId LEFT JOIN hr.COMPONENT_TYPE c ON c.ComponentTypeId = l.ComponentTypeId
+WHERE ps.PayrollRunId = @Run AND ps.EmployeeId = @P;
+IF @x IS NULL OR @x <> 'sick 100.00 / short 100.00 / unpaid holiday 100.00 / holiday work 100.00 / nssf 72.00 / employer 540.00 / tax 115.46 / net 2212.54'
+    BEGIN SET @fails += 1; RAISERROR('11 D1: P by attendance: %s', 16, 1, @x); END
+
+/* 2. P on full salary: none of the three, the holiday work stays; base 2700: NSSF 75.00 (ceiling), employer 350.00 +
+   229.50 = 579.50, tax (2700 - 75) x 12 = 31500 -> 120 + 360 + 1050 + 165 = 1695 / 12 = 141.25; net 2483.75 */
+INSERT INTO @r EXEC payroll.usp_PayBasis_SetEmployee @PayrollRunId = @Run, @EmployeeId = @P, @Basis = 'Full', @Reason = N'QA3: paid in full for July', @ActedByUserId = @Hr;
+DELETE FROM @g;
+INSERT INTO @g EXEC payroll.usp_PayrollRun_Generate @PayrollRunId = @Run, @ActedByUserId = @Hr, @AsOfDate = '2099-08-02';
+SELECT @x = CONCAT('sick ', ISNULL(SUM(CASE WHEN l.SourceType = 'Leave' AND c.SystemCode = 'ABSENCE' THEN l.Amount END), 0),
+                   ' / short ', ISNULL(SUM(CASE WHEN l.SourceType = 'Attendance' AND c.SystemCode = 'LATE' THEN l.Amount END), 0),
+                   ' / unpaid holiday ', ISNULL(SUM(CASE WHEN l.SourceType = 'Attendance' AND c.SystemCode = 'ABSENCE' THEN l.Amount END), 0),
+                   ' / holiday work ', ISNULL(SUM(CASE WHEN c.SystemCode = 'HOLIDAY_WORK' THEN l.Amount END), 0),
+                   ' / nssf ', ISNULL(SUM(CASE WHEN c.SystemCode = 'NSSF_EMPLOYEE' THEN l.Amount END), 0),
+                   ' / employer ', ISNULL(SUM(CASE WHEN c.SystemCode = 'NSSF_EMPLOYER' THEN l.Amount END), 0),
+                   ' / tax ', ISNULL(SUM(CASE WHEN c.SystemCode = 'INCOME_TAX' THEN l.Amount END), 0), ' / net ', MAX(ps.NetUsd))
+FROM payroll.PAYSLIP ps LEFT JOIN payroll.PAYSLIP_LINE l ON l.PayslipId = ps.PayslipId LEFT JOIN hr.COMPONENT_TYPE c ON c.ComponentTypeId = l.ComponentTypeId
+WHERE ps.PayrollRunId = @Run AND ps.EmployeeId = @P;
+IF @x IS NULL OR @x <> 'sick 0.00 / short 0.00 / unpaid holiday 0.00 / holiday work 100.00 / nssf 75.00 / employer 579.50 / tax 141.25 / net 2483.75'
+    BEGIN SET @fails += 1; RAISERROR('11 D2: P on full salary: %s', 16, 1, @x); END
+ROLLBACK TRAN;
+IF @fails > 0 RAISERROR('11: block D failed.', 16, 1);
 GO
 
 /* ======== T. the record of changes is kept for good while its run exists; deleting the run takes it with it ======== */

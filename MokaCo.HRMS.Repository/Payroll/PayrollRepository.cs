@@ -247,7 +247,7 @@ public class PayrollRepository : IPayrollRepository
 
     /// <summary>
     /// The approval on an open connection (public so a test can run it inside its own transaction). SCRIPT 128: the
-    /// generation the Owner's list of changes showed goes AS DATETIME2 (trap 35) - Dapper sends a DateTime as SQL
+    /// generation the Owner's list of changes showed goes AS DATETIME2 (handoff §11, the Dapper trap) - Dapper sends a DateTime as SQL
     /// datetime (3.33 ms), which never equals the stored DATETIME2(7) - and only where the script is applied, so a new API
     /// still approves on a database without it (the procedure would not know the parameter).
     /// </summary>
@@ -596,7 +596,7 @@ ORDER BY Category, Name;";
 
     /// <summary>
     /// Reads the FIRST result set of a procedure, then every result set after it, so an error raised after the first one
-    /// reaches the caller (trap 38): SqlClient raises it only when the reader moves past the rows that came before it.
+    /// reaches the caller (handoff §11): SqlClient raises it only when the reader moves past the rows that came before it.
     /// Public so a test can prove it with a procedure that answers a row and then refuses.
     /// </summary>
     public static async Task<T?> ReadFirstAndDrainAsync<T>(IDbConnection db, string procedure, object args, IDbTransaction? tx = null, int? commandTimeout = null)
