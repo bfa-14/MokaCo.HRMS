@@ -138,7 +138,7 @@ public static class Scripts
         // still reads as missing. check-scripts.sql also reads the three edited procedures for the script's block.
         new(RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck"),
         // The last procedure the script creates. check-scripts.sql also reads 'script 128' in Generate, fn_PayslipInputs,
-        // Approve and AssertReady, so re-running 103, 108, 117 or 124 shows 128 as missing again.
+        // Approve, AssertReady and 127's usp_SisPosting_Costs, so re-running 103, 108, 117, 124 or 127 shows 128 as missing again.
         new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
     ];
 }

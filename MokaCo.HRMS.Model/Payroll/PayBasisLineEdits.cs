@@ -22,18 +22,34 @@ public static class PayBases
     }
 }
 
-/// <summary>PUT runs/{id}/basis: the run paid by attendance or on full salary, with a reason the Owner reads.</summary>
+/// <summary>
+/// PUT runs/{id}/basis: the run paid by attendance or on full salary, with a reason the Owner reads. The basis is read
+/// from <c>payBasis</c> or <c>basis</c> (the person's endpoint's name), whichever is given.
+/// </summary>
 public class PayrollBasisRequest
 {
     public string? PayBasis { get; set; }
+    /// <summary>The same as PayBasis, under the name the person's endpoint uses.</summary>
+    public string? Basis { get; set; }
     public string? Reason { get; set; }
+
+    /// <summary>The basis as sent, under either name (PayBasis first).</summary>
+    public string? Given => string.IsNullOrWhiteSpace(PayBasis) ? Basis : PayBasis;
 }
 
-/// <summary>PUT runs/{id}/employees/{employeeId}/basis: one person paid the other way; null basis = back to the run's.</summary>
+/// <summary>
+/// PUT runs/{id}/employees/{employeeId}/basis: one person paid the other way; no basis = back to the run's. The basis is
+/// read from <c>basis</c> or <c>payBasis</c> (the run's endpoint's name), whichever is given.
+/// </summary>
 public class PayrollEmployeeBasisRequest
 {
     public string? Basis { get; set; }
+    /// <summary>The same as Basis, under the name the run's endpoint uses.</summary>
+    public string? PayBasis { get; set; }
     public string? Reason { get; set; }
+
+    /// <summary>The basis as sent, under either name (Basis first).</summary>
+    public string? Given => string.IsNullOrWhiteSpace(Basis) ? PayBasis : Basis;
 }
 
 /// <summary>

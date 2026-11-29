@@ -27,7 +27,11 @@
         (the owner's rule): a tip above what was distributed, an expense above what was approved, an advance instalment
         above what is still owed are paid as edited; approval repays an advance to 0 and no further (the rest is a plain
         deduction), stamps the expense reimbursed, and leaves the tips record as distributed. The Approve dialog marks
-        each such line in red with its sentence.
+        each such line in red with its sentence. Approval keeps the record's figure as it stood then
+        (PAYSLIP_LINE_EDIT.SourceLimitAtApproval): the record of changes still says how far above it a line went after
+        the advance was repaid, and the cost sent to SIS (script 127's payroll.usp_SisPosting_Costs, redefined here)
+        counts the part of a tip or an expense above its record as pay - company money no record covers - and the part
+        of an instalment above what was still owed as a plain deduction.
       - An edit to 0 KEEPS a 0.00 line for a Salary, Adjustment or Separation line (their record is settled at approval as
         paid at 0: the adjustment cancelled for good, that part of the settlement waived, unused leave closed); it REMOVES
         every other line (an expense claim, an advance instalment, a leave payout then waits for the next run).
@@ -60,13 +64,16 @@
 
    REDEFINED FROM THE LIVE TEXT (hash-guarded below; every change in them is marked 'script 128'):
    payroll.usp_PayrollRun_Generate (117), payroll.fn_PayslipInputs (103), payroll.usp_PayrollRun_AssertReady (108),
-   payroll.usp_PayrollRun_Approve (124). Read, not redefined: attendance.fn_PayrollReadiness (124, copied per run),
-   payroll.usp_PayrollRun_GenerateSupplemental (production's, its totals copied), payroll.usp_PayrollRun_Create.
-   A later script that redefines one of the four starts from THIS body (deploy/check-scripts.sql reads 'script 128' in
+   payroll.usp_PayrollRun_Approve (124), payroll.usp_SisPosting_Costs (127). Read, not redefined:
+   attendance.fn_PayrollReadiness (124, copied per run), payroll.usp_PayrollRun_GenerateSupplemental (production's, its
+   totals copied), payroll.usp_PayrollRun_Create.
+   A later script that redefines one of the five starts from THIS body (deploy/check-scripts.sql reads 'script 128' in
    them), and a change to attendance.fn_PayrollReadiness must be copied into attendance.fn_PayrollReadinessForRun.
+   Running this script again accepts only the version it was written from or its OWN body of each of the five (two
+   hashes each): a later script's version is never overwritten, even one that kept the words 'script 128'.
 
    MARKER for the deploy guard: payroll.usp_LineEdit_GetForPayslip - the last object the script creates.
-   Needs 103, 108, 117, 124 and 126 (127 is not required). Idempotent.
+   Needs 103, 108, 117, 124, 126 and 127 (they are applied before it, in number order). Idempotent.
    Apply: sqlcmd -C -I -b -d <database> -i docs/128_pay_basis_and_line_edits.sql
    ============================================================================ */
 SET NOCOUNT ON;
@@ -79,8 +86,9 @@ GO
 IF OBJECT_ID('hr.usp_Employee_SetExempt') IS NULL OR OBJECT_ID('security.fn_UserHasPermission') IS NULL
    OR OBJECT_ID('security.fn_UserHasFullAccess') IS NULL OR OBJECT_ID('report.usp_Report_WorkedTime_PunchDaysByShift') IS NULL
    OR OBJECT_ID('attendance.usp_PayrollReadiness_Get') IS NULL OR OBJECT_ID('payroll.fn_RunEmployees') IS NULL
+   OR OBJECT_ID('payroll.usp_SisPosting_GetForRun') IS NULL
 BEGIN
-    RAISERROR('128 needs scripts 103, 108, 117, 124 and 126 (payroll.fn_RunEmployees, attendance.usp_PayrollReadiness_Get, report.usp_Report_WorkedTime_PunchDaysByShift, hr.usp_Employee_SetExempt, security.fn_UserHasPermission). Nothing was applied.', 16, 1);
+    RAISERROR('128 needs scripts 103, 108, 117, 124, 126 and 127 (payroll.fn_RunEmployees, attendance.usp_PayrollReadiness_Get, report.usp_Report_WorkedTime_PunchDaysByShift, hr.usp_Employee_SetExempt, security.fn_UserHasPermission, payroll.usp_SisPosting_GetForRun). Nothing was applied.', 16, 1);
     SET NOEXEC ON;
 END
 GO
@@ -113,12 +121,15 @@ GO
 
 /* ------------------------- the redefined (and copied) objects are the versions this script was written from -------------------------
    Hashes: SHA-256 of the live text without carriage returns, measured on a copy of the stand-in after scripts 124-127
-   (they equal the repository's bodies). A body already redefined by this script ('script 128') passes on a re-run; the
-   two objects only read (fn_PayrollReadiness, copied per run, and production's supplemental generator, whose totals
-   are copied) have no such escape. */
+   (they equal the repository's bodies). On a re-run a redefined object may also hold THIS script's own body (Own128,
+   measured on the same copy after this script): any other text - a later script's version that kept the words
+   'script 128' included - stops the script, so running it again never overwrites a later change. The two objects only
+   read (fn_PayrollReadiness, copied per run, and production's supplemental generator, whose totals are copied) have no
+   such escape. */
 DECLARE @stale NVARCHAR(MAX) = NULL;
 DECLARE @g TABLE (Obj NVARCHAR(128) NOT NULL, FromScript VARCHAR(12) NOT NULL, Params NVARCHAR(400) NOT NULL,
-                  Text1 NVARCHAR(200) NOT NULL, Text2 NVARCHAR(200) NULL, Hash VARBINARY(32) NULL, Redefined BIT NOT NULL);
+                  Text1 NVARCHAR(200) NOT NULL, Text2 NVARCHAR(200) NULL, Hash VARBINARY(32) NULL, Redefined BIT NOT NULL,
+                  Own128 VARBINARY(32) NULL);
 INSERT INTO @g (Obj, FromScript, Params, Text1, Text2, Hash, Redefined) VALUES
  (N'payroll.usp_PayrollRun_Generate', '117', N'|@PayrollRunId|@ActedByUserId|@AsOfDate|',
      N'%script 117: THE HOURS OF A DAY COME FROM THE SHIFTS%', N'%QA3 PAY-5: what every payslip was computed from%',
@@ -132,6 +143,9 @@ INSERT INTO @g (Obj, FromScript, Params, Text1, Text2, Hash, Redefined) VALUES
  (N'payroll.usp_PayrollRun_Approve', '124', N'|@PayrollRunId|@ActedByUserId|@AllowEarlyLock|@AsOfDate|@ExpectedGeneratedAt|',
      N'%script 124%', N'%AN ADJUSTMENT IS PAID ONCE%',
      0xA31106B544F78BEFE8C25EE9E8E04D6C99DB6F1494D17B160A4E3B7D7BFBAA8E, 1),
+ (N'payroll.usp_SisPosting_Costs', '127', N'|@PayrollRunId|@Part|',
+     N'%script 127%', N'%RefundsUsd%',
+     0xC6567E7FEE781BF018789701CCD08699EB195EC2E2304527CF7F04289ECC83E6, 1),
  (N'attendance.fn_PayrollReadiness', '124', N'|@PeriodYearMonth|@AsOfDate|',
      N'%script 124%', N'%UndecidedUnrosteredDays%',
      0x5A1FCBAF6A7B057853684232307AC94B289273E02AE735B14121A5ED979ED33F, 0),
@@ -140,6 +154,14 @@ INSERT INTO @g (Obj, FromScript, Params, Text1, Text2, Hash, Redefined) VALUES
      0xBA4E3AC6D9B8D2160B5B60D3513C1B4675516CBD28D88C2CDCA3338E3BD57657, 0),
  (N'payroll.usp_PayrollRun_Create', '124', N'|@PeriodYearMonth|@CreatedByUserId|@Notes|@RunType|@AsOfDate|',
      N'%usp_PayrollRun_AssertReady @PeriodYearMonth = @PeriodYearMonth%', N'%script 124%', NULL, 0);
+/* this script's own bodies (the -- OWN128 -- values are measured after every change to one of them) */
+UPDATE g SET Own128 = o.H
+FROM @g g JOIN (VALUES
+ (N'payroll.usp_PayrollRun_Generate',     0xB024A47EC8952C6F01E3729D9673D769386DF968ED13DBFC2B5292420CCDAF51 /* OWN128 Generate */),
+ (N'payroll.fn_PayslipInputs',            0x3EF1A8C0E527B05BB86A24CAF6B947EF5804AF698677EE5589E15B39E36BBF44 /* OWN128 fn_PayslipInputs */),
+ (N'payroll.usp_PayrollRun_AssertReady',  0x10A4A3EEB31589FA37B1566FA1EA19CFBB1A5E7F98203264C6A2A4CD2BD775A4 /* OWN128 AssertReady */),
+ (N'payroll.usp_PayrollRun_Approve',      0xCD44D9BC9390E0ED4EAB07D149198A886D7A0C5CC96B62C9F43C73CE1CB4709B /* OWN128 Approve */),
+ (N'payroll.usp_SisPosting_Costs',        0xEF8FEE11B50524994339BE79BC1EC07617803564113B388A17B1BBBB68A5B86A /* OWN128 SisPosting_Costs */)) o(Obj, H) ON o.Obj = g.Obj;
 
 SELECT @stale = STRING_AGG(CONCAT(g.Obj, N' (script ', g.FromScript, N')'), N', ')
 FROM @g g
@@ -150,7 +172,7 @@ WHERE OBJECT_ID(g.Obj) IS NULL
    OR (g.Text2 IS NOT NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), N'') NOT LIKE g.Text2)
    OR (g.Hash IS NOT NULL
        AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) <> g.Hash
-       AND NOT (g.Redefined = 1 AND OBJECT_DEFINITION(OBJECT_ID(g.Obj)) LIKE N'%script 128%'));
+       AND NOT (g.Redefined = 1 AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(g.Obj)), NCHAR(13), N'')) = g.Own128));
 
 /* the two table functions return exactly the columns their readers select */
 IF (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('payroll.fn_PayslipInputs')) <> 3
@@ -219,6 +241,8 @@ BEGIN
         ComputedAtEdit  DECIMAL(18,2) NULL,            -- the computed figure the editor decided against (NULL = the next Generate sets it)
         ComputedAmount  DECIMAL(18,2) NULL,            -- written by Generate: what it computed under the edit (NULL = nothing computed)
         AppliedGeneratedAt DATETIME2(7) NULL,          -- written by Generate: = PAYROLL_RUN.GeneratedAt while the edit is applied
+        SourceLimitAtApproval DECIMAL(18,2) NULL,      -- written by Approve: the record's own figure then (tips distributed,
+                                                       -- expense approved, advance still owed), before approval repays it
         CONSTRAINT CK_PAYSLIP_LINE_EDIT_Kind CHECK (
             (IsAdded = 1 AND SourceType = 'Manual' AND SourceId IS NULL AND NewAmount > 0 AND InStatutoryBase IS NOT NULL)
          OR (IsAdded = 0 AND SourceType <> 'Manual' AND InStatutoryBase IS NULL AND Label IS NULL)));
@@ -227,6 +251,9 @@ BEGIN
     CREATE INDEX IX_PAYSLIP_LINE_EDIT_Run ON payroll.PAYSLIP_LINE_EDIT (PayrollRunId, EmployeeId);
     PRINT 'payroll.PAYSLIP_LINE_EDIT created';
 END
+GO
+IF COL_LENGTH('payroll.PAYSLIP_LINE_EDIT', 'SourceLimitAtApproval') IS NULL      -- a test copy made by an earlier build of this script
+    ALTER TABLE payroll.PAYSLIP_LINE_EDIT ADD SourceLimitAtApproval DECIMAL(18,2) NULL;
 GO
 IF OBJECT_ID('payroll.PAYROLL_EDIT_LOG') IS NULL
 BEGIN
@@ -1586,6 +1613,17 @@ BEGIN
         RETURN 1;
     END
 
+    /* script 128: the record's own figure behind each edited tip, expense and advance line, kept as it stands now - BEFORE
+       the statements below repay the advances. From now on the record of changes says how far above its record a line
+       went with this figure, and the cost sent to SIS (payroll.usp_SisPosting_Costs) counts the part above it. */
+    UPDATE le SET SourceLimitAtApproval = lim.SourceLimit
+    FROM payroll.PAYSLIP_LINE_EDIT le
+    CROSS APPLY payroll.fn_LineEdit_SourceLimit(le.SourceType, le.SourceId, le.EmployeeId, le.CurrencyCode) lim
+    WHERE le.PayrollRunId = @PayrollRunId AND le.IsAdded = 0 AND le.SourceType IN ('Tip','Expense','Advance');
+    DECLARE @AboveN INT = (SELECT COUNT(*) FROM payroll.PAYSLIP_LINE_EDIT le
+                           WHERE le.PayrollRunId = @PayrollRunId AND le.AppliedGeneratedAt = @Gen AND le.IsAdded = 0
+                             AND le.SourceType IN ('Tip','Expense','Advance') AND le.NewAmount > le.SourceLimitAtApproval);
+
     UPDATE er SET ReimbursedInPayrollAt=SYSUTCDATETIME()
     FROM workflow.EXPENSE_REIMBURSEMENT er
     WHERE er.ReimbursedInPayrollAt IS NULL
@@ -1659,6 +1697,7 @@ BEGIN
                                     CONVERT(NVARCHAR(10), ISNULL(@GenUpTo, DATEADD(DAY, -1, @Today)), 23), N' paid as scheduled')
                         ELSE N'' END,
                    IIF(@EditN > 0, CONCAT(N'; ', @EditN, N' line edit(s)'), N''),            -- script 128
+                   IIF(@AboveN > 0, CONCAT(N' (', @AboveN, N' above their record)'), N''),
                    IIF(@FullN > 0, CONCAT(N'; ', @FullN, N' on full salary'), N'')), 500));
     COMMIT TRAN;
 
@@ -1731,8 +1770,9 @@ BEGIN
     IF @PayBasis IS NULL OR @PayBasis NOT IN ('Attendance','Full') BEGIN RAISERROR('The pay basis is Attendance or Full.',16,1); RETURN 1; END
     SET @PayBasis = IIF(@PayBasis = 'Full', 'Full', 'Attendance');   -- its spelling, whatever the case typed
 
-    /* the refusals come before any transaction is opened (a caller's transaction stays usable); the run is then locked and
-       its status read again */
+    /* the refusals come before this procedure opens its own transaction, then the run is locked and its status read again.
+       (Under XACT_ABORT a refusal that a CALLER catches in TRY still leaves the caller's transaction uncommittable: trap
+       21. The API opens no transaction around these procedures; the SQL tests keep refusals last.) */
     DECLARE @Status VARCHAR(12), @RunType VARCHAR(12), @Old VARCHAR(12);
     SELECT @Status = [Status], @RunType = RunType FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
     IF @Status IS NULL BEGIN RAISERROR('No such payroll run.',16,1); RETURN 1; END
@@ -1786,7 +1826,8 @@ BEGIN
     DECLARE @Status VARCHAR(12), @RunType VARCHAR(12), @Old VARCHAR(12), @Own VARCHAR(12),
             @Name NVARCHAR(150) = (SELECT FullName FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId);
     SET @Name = COALESCE(@Name, N'This employee');
-    /* the refusals come before any transaction is opened (a caller's transaction stays usable) */
+    /* the refusals come before this procedure opens its own transaction (a caller that catches one in TRY under XACT_ABORT
+       is still left with an uncommittable transaction: trap 21) */
     SELECT @Status = [Status], @RunType = RunType FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
     IF @Status IS NULL BEGIN RAISERROR('No such payroll run.',16,1); RETURN 1; END
     IF @Status NOT IN ('Draft','Review') BEGIN RAISERROR('The pay basis and payslip lines can be changed only while the run is a Draft or in Review. An approved run is locked - corrections go to the next period.',16,1); RETURN 1; END
@@ -1860,10 +1901,12 @@ AS
 BEGIN
     SET NOCOUNT ON; SET XACT_ABORT ON;
     /* script 128: a payslip line edited by hand, found by its stable key (never by its id: every generation renumbers the
-       lines). @SeenAmount must still be what the line reads, so a save never overwrites a figure the editor did not see.
-       0 removes the line (a Salary, Adjustment or Separation line stays at 0.00). No upper limit (the owner's rule). The
-       edit row remembers the computed figure it was decided against (ComputedAtEdit, D26); saving the same amount again
-       confirms it ('Confirmed'). The API regenerates the run right after. */
+       lines). @SeenAmount must still be what the line reads, so a save never overwrites a figure the editor did not see -
+       and while an edit of the line waits for the run to be regenerated, what the line reads is that edit's figure (the
+       page shows it): a second editor who did not see it is refused instead of silently replacing it. 0 removes the line
+       (a Salary, Adjustment or Separation line stays at 0.00). No upper limit (the owner's rule). The edit row remembers
+       the computed figure it was decided against (ComputedAtEdit, D26); saving the same amount again confirms it
+       ('Confirmed'). The API regenerates the run right after. */
     IF @ActedByUserId IS NULL BEGIN RAISERROR('Who made the change must be known.',16,1); RETURN 1; END
     IF security.fn_UserHasPermission(@ActedByUserId, 'PAYROLL_LINE_EDIT') = 0
     BEGIN RAISERROR('You may not edit payslip lines.',16,1); RETURN 1; END
@@ -1879,8 +1922,9 @@ BEGIN
     DECLARE @Status VARCHAR(12), @Gen DATETIME2, @PayslipId INT, @Shown DECIMAL(18,2), @ShownText VARCHAR(30),
             @LineId INT, @LineAmount DECIMAL(18,2), @LineNote NVARCHAR(400), @LineName NVARCHAR(120),
             @EdId INT, @EdAmount DECIMAL(18,2), @EdApplied DATETIME2, @EdAtEdit DECIMAL(18,2), @EdComputed DECIMAL(18,2),
-            @AtEdit DECIMAL(18,2), @Action VARCHAR(12);
-    /* the refusals that need no lock come before any transaction is opened (a caller's transaction stays usable) */
+            @AtEdit DECIMAL(18,2), @Action VARCHAR(12), @ShownWaits BIT = 0;
+    /* the refusals that need no lock come before this procedure opens its own transaction (a caller that catches one in
+       TRY under XACT_ABORT is still left with an uncommittable transaction: trap 21) */
     SELECT @Status = [Status] FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
     IF @Status IS NULL BEGIN RAISERROR('No such payroll run.',16,1); RETURN 1; END
     IF @Status NOT IN ('Draft','Review') BEGIN RAISERROR('The pay basis and payslip lines can be changed only while the run is a Draft or in Review. An approved run is locked - corrections go to the next period.',16,1); RETURN 1; END
@@ -1896,14 +1940,13 @@ BEGIN
     IF @LineEditId IS NOT NULL
     BEGIN
         /* a line added by hand: its own edit row */
-        SELECT @EdId = le.LineEditId, @EdAmount = le.NewAmount, @SourceType = le.SourceType, @SourceId = le.SourceId,
-               @ComponentTypeId = le.ComponentTypeId, @CurrencyCode = le.CurrencyCode
+        SELECT @EdId = le.LineEditId, @EdAmount = le.NewAmount, @EdApplied = le.AppliedGeneratedAt, @SourceType = le.SourceType,
+               @SourceId = le.SourceId, @ComponentTypeId = le.ComponentTypeId, @CurrencyCode = le.CurrencyCode
         FROM payroll.PAYSLIP_LINE_EDIT le
         WHERE le.LineEditId = @LineEditId AND le.PayrollRunId = @PayrollRunId AND le.EmployeeId = @EmployeeId AND le.IsAdded = 1;
         IF @EdId IS NULL BEGIN ROLLBACK TRAN; RAISERROR('This added line was already removed. Open the payslip again.',16,1); RETURN 1; END
         SELECT TOP 1 @LineId = l.PayslipLineId, @LineAmount = l.Amount, @LineName = l.ComponentName
         FROM payroll.PAYSLIP_LINE l WHERE l.PayslipId = @PayslipId AND l.SourceType = 'Manual' AND l.SourceId = @LineEditId;
-        SET @Shown = IIF(@LineId IS NOT NULL, @LineAmount, @EdAmount);
     END
     ELSE
     BEGIN
@@ -1919,14 +1962,22 @@ BEGIN
           AND ISNULL(le.SourceId, 0) = ISNULL(@SourceId, 0) AND le.ComponentTypeId = @ComponentTypeId AND le.CurrencyCode = @CurrencyCode;
         IF @LineId IS NULL AND @EdId IS NULL
         BEGIN ROLLBACK TRAN; RAISERROR('This line is no longer on the payslip (the run was regenerated after you opened it). Open the payslip again.',16,1); RETURN 1; END
-        /* a line removed by an edit to 0 (or no longer computed) is shown, and saved, through its edit */
-        SET @Shown = IIF(@LineId IS NOT NULL, @LineAmount, @EdAmount);
     END
+    /* what the page shows for the line: the line as generated - or the edit's figure, for a line removed by an edit to 0
+       (or no longer computed), and for an edit the current generation has not applied (saved since: it waits for the run
+       to be regenerated) */
+    IF @EdId IS NOT NULL AND (@LineId IS NULL OR @EdApplied IS NULL OR @Gen IS NULL OR @EdApplied <> @Gen)
+        SELECT @Shown = @EdAmount, @ShownWaits = IIF(@LineId IS NOT NULL, 1, 0);
+    ELSE
+        SET @Shown = @LineAmount;
     IF @SeenAmount IS NULL OR @SeenAmount <> @Shown
     BEGIN
         SET @ShownText = FORMAT(@Shown, '0.00');
         ROLLBACK TRAN;
-        RAISERROR('This line now reads %s (the run was regenerated after you opened it). Open the payslip again.',16,1,@ShownText);
+        IF @ShownWaits = 1
+            RAISERROR('Somebody changed this line after you opened it: it now reads %s, waiting for the run to be regenerated. Open the payslip again.',16,1,@ShownText);
+        ELSE
+            RAISERROR('This line now reads %s (the run was regenerated after you opened it). Open the payslip again.',16,1,@ShownText);
         RETURN 1;
     END
     SET @LineName = COALESCE(@LineName, (SELECT Name FROM hr.COMPONENT_TYPE WHERE ComponentTypeId = @ComponentTypeId));
@@ -2023,7 +2074,8 @@ BEGIN
 
     DECLARE @Status VARCHAR(12), @RunType VARCHAR(12), @Primary CHAR(3), @PayslipId INT, @EdId INT,
             @Name NVARCHAR(150) = COALESCE((SELECT FullName FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId), N'This employee');
-    /* the refusals come before any transaction is opened (a caller's transaction stays usable) */
+    /* the refusals come before this procedure opens its own transaction (a caller that catches one in TRY under XACT_ABORT
+       is still left with an uncommittable transaction: trap 21) */
     SELECT @Status = [Status], @RunType = RunType, @Primary = PrimaryCurrency FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
     IF @Status IS NULL BEGIN RAISERROR('No such payroll run.',16,1); RETURN 1; END
     IF @Status NOT IN ('Draft','Review') BEGIN RAISERROR('The pay basis and payslip lines can be changed only while the run is a Draft or in Review. An approved run is locked - corrections go to the next period.',16,1); RETURN 1; END
@@ -2045,6 +2097,14 @@ BEGIN
     BEGIN TRAN;
     SELECT @Status = [Status] FROM payroll.PAYROLL_RUN WITH (UPDLOCK, HOLDLOCK) WHERE PayrollRunId = @PayrollRunId;
     IF @Status NOT IN ('Draft','Review') BEGIN ROLLBACK TRAN; RAISERROR('The pay basis and payslip lines can be changed only while the run is a Draft or in Review. An approved run is locked - corrections go to the next period.',16,1); RETURN 1; END
+    /* the statutory line again, under the lock: two adds at the same moment both passed the check above, and the second
+       must get its sentence, not the unique index's error */
+    IF @Statutory = 1
+       AND (EXISTS (SELECT 1 FROM payroll.PAYSLIP_LINE l JOIN payroll.PAYSLIP ps ON ps.PayslipId = l.PayslipId
+                    WHERE ps.PayrollRunId = @PayrollRunId AND ps.EmployeeId = @EmployeeId AND l.SourceType = 'Statutory' AND l.ComponentTypeId = @ComponentTypeId)
+            OR EXISTS (SELECT 1 FROM payroll.PAYSLIP_LINE_EDIT le WHERE le.PayrollRunId = @PayrollRunId AND le.EmployeeId = @EmployeeId AND le.IsAdded = 0
+                       AND le.SourceType = 'Statutory' AND le.SourceId IS NULL AND le.ComponentTypeId = @ComponentTypeId AND le.CurrencyCode = @CurrencyCode))
+    BEGIN ROLLBACK TRAN; RAISERROR('This payslip already has a %s line. Edit that line instead.',16,1,@CtName); RETURN 1; END
     IF @Statutory = 1
     BEGIN
         /* nothing was computed: a statutory edit whose computed figure is 0, so it reads "computed differently" the day NSSF
@@ -2094,7 +2154,8 @@ BEGIN
     IF @Run IS NULL BEGIN RAISERROR('This change was already taken back.',16,1); RETURN 1; END
     DECLARE @Status VARCHAR(12) = (SELECT [Status] FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @Run),
             @IsAdded BIT, @SourceType VARCHAR(20), @SourceId INT, @Ct INT, @Ccy CHAR(3), @Amount DECIMAL(18,2), @CtName NVARCHAR(120);
-    /* the refusals that need no lock come before any transaction is opened (a caller's transaction stays usable) */
+    /* the refusals that need no lock come before this procedure opens its own transaction (a caller that catches one in
+       TRY under XACT_ABORT is still left with an uncommittable transaction: trap 21) */
     IF @Status NOT IN ('Draft','Review') BEGIN RAISERROR('The pay basis and payslip lines can be changed only while the run is a Draft or in Review. An approved run is locked - corrections go to the next period.',16,1); RETURN 1; END
     IF EXISTS (SELECT 1 FROM hr.EMPLOYEE x WHERE x.EmployeeId = @Emp AND x.UserId = @ActedByUserId)
        AND security.fn_UserHasFullAccess(@ActedByUserId) = 0
@@ -2166,6 +2227,33 @@ BEGIN
         JOIN hr.COMPONENT_TYPE ct ON ct.ComponentTypeId = ed.ComponentTypeId
         WHERE ed.IsAdded = 1 AND ed.NewAmount > 0;
 
+        /* every currency of the run's lines needs a rate in the run (a line added in LBP to a run whose snapshot has none):
+           added as of the period end, as Generate does (QA3 REL-11); none on file refuses, never converted to 0 */
+        DECLARE @Primary CHAR(3), @End DATE, @Period CHAR(7), @NoRate CHAR(3),
+                @RateType VARCHAR(20) = ISNULL((SELECT SettingValue FROM core.SETTING WHERE SettingKey = 'PayrollRateType'), 'Official');
+        SELECT @Primary = PrimaryCurrency, @End = PeriodEnd, @Period = PeriodYearMonth FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
+        INSERT INTO payroll.PAYROLL_RUN_RATE (PayrollRunId,FromCurrency,ToCurrency,Rate,RateType,SourceEffectiveDate)
+        SELECT @PayrollRunId, c.CurrencyCode, @Primary, x.Rate, x.RateType, x.EffectiveDate
+        FROM (SELECT DISTINCT l.CurrencyCode FROM payroll.PAYSLIP_LINE l JOIN payroll.PAYSLIP ps ON ps.PayslipId=l.PayslipId
+              WHERE ps.PayrollRunId=@PayrollRunId AND l.CurrencyCode <> @Primary) c
+        CROSS APPLY (SELECT TOP 1 CAST(CASE WHEN er.FromCurrency=c.CurrencyCode THEN er.Rate ELSE 1.0/er.Rate END AS DECIMAL(28,12)) AS Rate,
+                            er.RateType, er.EffectiveDate
+                     FROM core.EXCHANGE_RATE er
+                     WHERE ((er.FromCurrency=c.CurrencyCode AND er.ToCurrency=@Primary) OR (er.FromCurrency=@Primary AND er.ToCurrency=c.CurrencyCode))
+                       AND er.RateType=@RateType AND er.EffectiveDate <= @End AND er.Rate > 0
+                     ORDER BY er.EffectiveDate DESC, er.ExchangeRateId DESC) x
+        WHERE payroll.fn_RunRate(@PayrollRunId, c.CurrencyCode, @Primary) IS NULL;
+        SET @NoRate = (SELECT TOP 1 l.CurrencyCode FROM payroll.PAYSLIP_LINE l JOIN payroll.PAYSLIP ps ON ps.PayslipId=l.PayslipId
+                       WHERE ps.PayrollRunId=@PayrollRunId AND l.CurrencyCode <> @Primary
+                         AND payroll.fn_RunRate(@PayrollRunId, l.CurrencyCode, @Primary) IS NULL);
+        IF @NoRate IS NOT NULL
+        BEGIN
+            ROLLBACK TRAN;
+            DECLARE @EndText VARCHAR(10) = CONVERT(VARCHAR(10), @End, 23);
+            RAISERROR('No %s rate of type %s is on file for %s (on or before %s). Add it on Exchange rates, then generate the run again.',16,1,@NoRate,@RateType,@Period,@EndText);
+            RETURN 1;
+        END
+
         /* totals per currency, comparable net, warnings: payroll.usp_PayrollRun_GenerateSupplemental's own statements (its
            text is hash-guarded at the top of this script) */
         UPDATE ps SET
@@ -2219,8 +2307,10 @@ GO
 CREATE OR ALTER FUNCTION payroll.fn_LineEdit_ForRun (@PayrollRunId INT)
 RETURNS TABLE
 AS RETURN
-    /* script 128: the current edits of a run as the pages show them - the line each maps to now, who made it, whether it
-       was made by the person the payslip pays (red for the Owner), the record's own figure (the warnings), and its state:
+    /* script 128: the current edits of a run as the pages show them - the line each maps to now, who made it last, whether
+       the person the payslip pays edited, added or kept it at any point (red for the Owner: another person saving the same
+       figure again does not clear it), the record's own figure for the warnings (as it is now while the run is open; once
+       approved, as it stood at approval - the advance is repaid by then), and its state:
        Exempt (the person is set to "No salary, attendance or roster": grey, never applied), Waiting (saved after the last
        generation), Changed (applied, but the computed figure moved after the edit was made: Approve refuses), Applied,
        NotApplied (its line is no longer computed: kept, never blocks). */
@@ -2231,14 +2321,19 @@ AS RETURN
            COALESCE(cur.ComponentName, ct.Name) AS ComponentName, ct.SystemCode AS ComponentCode, ct.Category,
            le.CurrencyCode, le.ComputedAtEdit, le.ComputedAmount, le.NewAmount, le.InStatutoryBase, le.Label, le.Reason,
            le.EditedByUserId, COALESCE(ue.FullName, u.Username) AS EditedByName, le.EditedAtUtc,
-           CAST(CASE WHEN e.UserId IS NOT NULL AND e.UserId = le.EditedByUserId THEN 1 ELSE 0 END AS BIT) AS ByPersonPaid,
+           CAST(CASE WHEN e.UserId IS NOT NULL
+                      AND (e.UserId = le.EditedByUserId
+                           OR EXISTS (SELECT 1 FROM payroll.PAYROLL_EDIT_LOG g
+                                      WHERE g.PayrollRunId = le.PayrollRunId AND g.LineEditId = le.LineEditId AND g.ActedByUserId = e.UserId
+                                        AND g.[Action] IN ('Edited','Added','Changed','Confirmed')))
+                     THEN 1 ELSE 0 END AS BIT) AS ByPersonPaid,
            CAST(CASE WHEN e.IsExempt = 1 THEN 'Exempt'
                      WHEN r.GeneratedAt IS NULL OR le.EditedAtUtc > r.GeneratedAt THEN 'Waiting'
                      WHEN le.AppliedGeneratedAt = r.GeneratedAt
                           THEN CASE WHEN le.IsAdded = 0 AND le.ComputedAtEdit IS NOT NULL AND ISNULL(le.ComputedAmount, 0) <> le.ComputedAtEdit
                                     THEN 'Changed' ELSE 'Applied' END
                      ELSE 'NotApplied' END AS VARCHAR(12)) AS [State],
-           lim.SourceLimit
+           CAST(CASE WHEN r.[Status] = 'Approved' THEN le.SourceLimitAtApproval ELSE lim.SourceLimit END AS DECIMAL(18,2)) AS SourceLimit
     FROM payroll.PAYSLIP_LINE_EDIT le
     JOIN payroll.PAYROLL_RUN r ON r.PayrollRunId = le.PayrollRunId
     LEFT JOIN hr.EMPLOYEE e ON e.EmployeeId = le.EmployeeId
@@ -2394,6 +2489,90 @@ BEGIN
     LEFT JOIN payroll.PAYSLIP_LINE_EDIT le ON l.SourceType = 'Manual' AND le.LineEditId = l.SourceId AND le.IsAdded = 1
     WHERE ps.PayrollRunId = @PayrollRunId
     GROUP BY ps.PayslipId, ps.EmployeeId;
+END;
+GO
+
+/* ------------------------- 10b. the cost sent to SIS: script 127's procedure, with the parts above a record -------------------------
+   Redefined from 127's text (hash-guarded above); every change is marked 'script 128'. A later script that redefines it
+   starts from THIS body. */
+/* Two result sets.
+   1. the run: its period, type, status, the day it was approved (Beirut), and MissingRate = a currency of its lines that
+      has no frozen rate to USD (NULL when every line converts).
+   2. one row per HRMS branch (the employee's branch on the period's last day; NULL = no branch), in USD:
+        EarningsUsd      Earning lines, without tips (SourceType Tip) and expense refunds (SourceType Expense)
+        DeductionsUsd    Deduction lines, without the employee's NSSF and income tax (SourceType Statutory) and advance
+                         repayments (SourceType Advance)
+        EmployerCostUsd  EmployerCost lines (the employer's NSSF and end of service)
+        TotalUsd         EarningsUsd - DeductionsUsd + EmployerCostUsd: what the run costs the company for that branch
+      and, for the page, what is NOT counted: TipsUsd, RefundsUsd, WithheldUsd, AdvancesUsd.
+      script 128 (no upper limit on an edited line, the owner's rule): the part of a tip or an expense line edited ABOVE
+      its record (the tips distributed, the claim as approved) is company money that no record covers - it counts in
+      EarningsUsd and leaves TipsUsd / RefundsUsd; the part of an advance instalment edited above what was still owed is
+      a plain deduction (approval repays the advance to 0 and no further) - it counts in DeductionsUsd and leaves
+      AdvancesUsd. The record's figure is the one approval kept (PAYSLIP_LINE_EDIT.SourceLimitAtApproval) once the run is
+      approved, the record as it is now before that.
+   Every line is converted at the run's frozen rate and rounded to the cent BEFORE it is added, like payroll.fn_ToPrimary,
+   so the rows add up to the total shown, cent for cent. A pure read: any status, nothing refused. */
+CREATE OR ALTER PROCEDURE payroll.usp_SisPosting_Costs
+    @PayrollRunId INT,
+    @Part VARCHAR(10) = NULL        -- 'run' | 'branches': one result set only, for a SQL caller (INSERT ... EXEC reads one shape)
+AS BEGIN /* script 127, redefined by script 128 */
+    SET NOCOUNT ON;
+    DECLARE @End DATE, @Status VARCHAR(12), @Gen DATETIME2;
+    SELECT @End = PeriodEnd, @Status = [Status], @Gen = GeneratedAt FROM payroll.PAYROLL_RUN WHERE PayrollRunId = @PayrollRunId;
+
+    IF ISNULL(@Part, 'run') = 'run'
+    SELECT r.PayrollRunId, r.PeriodYearMonth, r.PeriodStart, r.PeriodEnd, r.RunType, r.[Status], r.PrimaryCurrency,
+           r.ApprovedAt AS ApprovedAtUtc,
+           CAST(CAST(r.ApprovedAt AS DATETIMEOFFSET) AT TIME ZONE 'Middle East Standard Time' AS DATE) AS ApprovedOn,
+           (SELECT COUNT(*) FROM payroll.PAYSLIP ps WHERE ps.PayrollRunId = r.PayrollRunId) AS PayslipCount,
+           (SELECT TOP 1 l.CurrencyCode
+            FROM payroll.PAYSLIP ps JOIN payroll.PAYSLIP_LINE l ON l.PayslipId = ps.PayslipId
+            WHERE ps.PayrollRunId = r.PayrollRunId AND payroll.fn_RunRate(r.PayrollRunId, l.CurrencyCode, 'USD') IS NULL
+            ORDER BY l.CurrencyCode) AS MissingRate
+    FROM payroll.PAYROLL_RUN r
+    WHERE r.PayrollRunId = @PayrollRunId;
+
+    IF ISNULL(@Part, 'branches') <> 'branches' RETURN;
+
+    ;WITH lines AS (
+        SELECT hr.fn_EmployeeBranchOn(ps.EmployeeId, @End) AS BranchId, ps.EmployeeId, l.Category, l.SourceType,
+               ROUND(l.Amount * CAST(payroll.fn_RunRate(@PayrollRunId, l.CurrencyCode, 'USD') AS DECIMAL(19,12)), 2) AS Usd,
+               /* script 128: the part of the line above its record, converted the same way (0 for every line not edited) */
+               ISNULL(ROUND(ab.Above * CAST(payroll.fn_RunRate(@PayrollRunId, l.CurrencyCode, 'USD') AS DECIMAL(19,12)), 2), 0) AS AboveUsd
+        FROM payroll.PAYSLIP ps
+        JOIN payroll.PAYSLIP_LINE l ON l.PayslipId = ps.PayslipId
+        OUTER APPLY (SELECT TOP 1 CASE WHEN l.Amount > x.Limit THEN l.Amount - x.Limit ELSE 0 END AS Above
+                     FROM payroll.PAYSLIP_LINE_EDIT le
+                     CROSS APPLY (SELECT CASE WHEN @Status = 'Approved' THEN le.SourceLimitAtApproval
+                                              ELSE (SELECT s.SourceLimit FROM payroll.fn_LineEdit_SourceLimit(le.SourceType, le.SourceId, le.EmployeeId, le.CurrencyCode) s)
+                                         END AS Limit) x
+                     WHERE l.SourceType IN ('Tip', 'Expense', 'Advance')
+                       AND le.PayrollRunId = ps.PayrollRunId AND le.EmployeeId = ps.EmployeeId AND le.IsAdded = 0
+                       AND le.SourceType = l.SourceType AND ISNULL(le.SourceId, 0) = ISNULL(l.SourceId, 0)
+                       AND le.ComponentTypeId = l.ComponentTypeId AND le.CurrencyCode = l.CurrencyCode
+                       AND le.AppliedGeneratedAt = @Gen) ab
+        WHERE ps.PayrollRunId = @PayrollRunId
+    ), sums AS (
+        SELECT x.BranchId, COUNT(DISTINCT x.EmployeeId) AS EmployeeCount,
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'Earning' AND x.SourceType NOT IN ('Tip', 'Expense') THEN x.Usd
+                                    WHEN x.Category = 'Earning' THEN x.AboveUsd ELSE 0 END), 0) AS DECIMAL(18,2)) AS EarningsUsd,          -- script 128
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'Deduction' AND x.SourceType NOT IN ('Statutory', 'Advance') THEN x.Usd
+                                    WHEN x.Category = 'Deduction' AND x.SourceType = 'Advance' THEN x.AboveUsd ELSE 0 END), 0) AS DECIMAL(18,2)) AS DeductionsUsd,   -- script 128
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'EmployerCost' THEN x.Usd ELSE 0 END), 0) AS DECIMAL(18,2)) AS EmployerCostUsd,
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'Earning' AND x.SourceType = 'Tip' THEN x.Usd - x.AboveUsd ELSE 0 END), 0) AS DECIMAL(18,2)) AS TipsUsd,
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'Earning' AND x.SourceType = 'Expense' THEN x.Usd - x.AboveUsd ELSE 0 END), 0) AS DECIMAL(18,2)) AS RefundsUsd,
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'Deduction' AND x.SourceType = 'Statutory' THEN x.Usd ELSE 0 END), 0) AS DECIMAL(18,2)) AS WithheldUsd,
+               CAST(ISNULL(SUM(CASE WHEN x.Category = 'Deduction' AND x.SourceType = 'Advance' THEN x.Usd - x.AboveUsd ELSE 0 END), 0) AS DECIMAL(18,2)) AS AdvancesUsd
+        FROM lines x
+        GROUP BY x.BranchId
+    )
+    SELECT s.BranchId, b.Name AS BranchName, s.EmployeeCount, s.EarningsUsd, s.DeductionsUsd, s.EmployerCostUsd,
+           CAST(s.EarningsUsd - s.DeductionsUsd + s.EmployerCostUsd AS DECIMAL(18,2)) AS TotalUsd,
+           s.TipsUsd, s.RefundsUsd, s.WithheldUsd, s.AdvancesUsd
+    FROM sums s
+    LEFT JOIN hr.BRANCH b ON b.BranchId = s.BranchId
+    ORDER BY CASE WHEN s.BranchId IS NULL THEN 1 ELSE 0 END, b.Name, s.BranchId;
 END;
 GO
 

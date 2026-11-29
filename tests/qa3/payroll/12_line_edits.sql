@@ -4,7 +4,9 @@
    approval settles for each kind, the edit whose computed figure moved after it was made (D26: 'Changed', Approve refuses
    until HR keeps it), the cap, advances, settlements and the leave payout, a person set to "No salary, attendance or
    roster", a supplemental run, the owner's two rules (no upper limit: a figure is paid as edited; the Owner and the Admin
-   may change their own pay, marked as such), and the figures sent to SIS (script 127, when it is there).
+   may change their own pay, marked as such, and the mark stays when somebody else keeps the figure), the figures sent to
+   SIS (script 127, as 128 redefines its cost: the parts above a record counted), the records' figures kept at approval,
+   two editors on one line before the regenerate, and a line added in LBP to a supplemental whose rates have no LBP.
    Runs on a dev database with scripts 124-128 applied, in transactions that are rolled back; months of 2099, the
    procedures' clock injected; the configuration of 01_worked_check_and_salary. The refusals of a block come LAST (trap 21).
    sqlcmd -I -b -i tests/qa3/payroll/12_line_edits.sql   ->  prints 'ok 12_line_edits' */
@@ -681,8 +683,22 @@ IF @@TRANCOUNT > 0 ROLLBACK TRAN;
 IF @fails > 0 RAISERROR('12: block C9b failed.', 16, 1);
 GO
 
+/* the cost of a run for SIS (script 127's procedure, as script 128 redefines it), one branch as a line of text:
+   earnings/deductions/employer/total/tips/refunds/withheld/advances */
+CREATE PROCEDURE #qa3_12_sis @Run INT, @B INT, @Text NVARCHAR(400) OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @sis TABLE (BranchId INT, BranchName NVARCHAR(200), EmployeeCount INT, EarningsUsd DECIMAL(18,2), DeductionsUsd DECIMAL(18,2), EmployerCostUsd DECIMAL(18,2),
+                        TotalUsd DECIMAL(18,2), TipsUsd DECIMAL(18,2), RefundsUsd DECIMAL(18,2), WithheldUsd DECIMAL(18,2), AdvancesUsd DECIMAL(18,2));
+    INSERT INTO @sis EXEC payroll.usp_SisPosting_Costs @PayrollRunId = @Run, @Part = 'branches';
+    SET @Text = (SELECT CONCAT(EarningsUsd, '/', DeductionsUsd, '/', EmployerCostUsd, '/', TotalUsd, '/', TipsUsd, '/', RefundsUsd, '/', WithheldUsd, '/', AdvancesUsd)
+                 FROM @sis WHERE BranchId = @B);
+END
+GO
 /* ======== C10. the owner's rule: no upper limit - a tip above what was distributed, an expense above what was approved, an
-             instalment above what is still owed are paid as edited; approval repays the advance to 0 and no further ======== */
+             instalment above what is still owed are paid as edited; approval repays the advance to 0 and no further, keeps
+             each record's figure as it stood, and the cost sent to SIS counts the parts above the records ======== */
 DECLARE @fails INT = 0, @E INT, @Hr INT, @Owner INT, @Phone INT, @Bonus INT, @Adv INT, @B INT, @May INT, @x NVARCHAR(2000);
 BEGIN TRAN;
 EXEC #qa3_12_setup @E OUTPUT, @Hr OUTPUT, @Owner OUTPUT, @Phone OUTPUT, @Bonus OUTPUT, @Adv OUTPUT, @B OUTPUT;
@@ -700,10 +716,25 @@ IF @x <> N'Salary:BASIC=2000.00, Salary:QA3 Transport=100.00, Tip:TIPS=60.00, Ex
 SELECT @x = STRING_AGG(CAST(CONCAT(SourceType, '=', NewAmount, '/', SourceLimit) AS NVARCHAR(MAX)), ', ') WITHIN GROUP (ORDER BY LineEditId) FROM payroll.fn_LineEdit_ForRun(@May);
 IF @x <> N'Tip=60.00/50.00, Expense=100.00/80.00, Advance=700.00/600.00'
     BEGIN SET @fails += 1; RAISERROR('12 C10: the records'' own figures for the warnings: %s', 16, 1, @x); END
+/* the cost for SIS: earnings 2000 + 100 + 150 + the 10.00 of tips and the 20.00 of expense above their records = 2280.00;
+   deductions: the 100.00 deducted above what was still owed on the advance; employer 472.50; total 2652.50. Not counted:
+   tips 50.00, refunds 80.00, withheld 63.00 + 95.09 = 158.09, advances 600.00 */
+EXEC #qa3_12_sis @May, @B, @x OUTPUT;
+IF @x IS NULL OR @x <> N'2280.00/100.00/472.50/2652.50/50.00/80.00/158.09/600.00'
+    BEGIN SET @fails += 1; RAISERROR('12 C10: the cost for SIS before approval does not count the parts above the records: %s', 16, 1, @x); END
 EXEC #qa3_12_approve @May, '2099-06-02';
 IF (SELECT CONCAT(RemainingAmount, '/', IsSettled) FROM payroll.SALARY_ADVANCE WHERE SalaryAdvanceId = @Adv) <> '0.00/1'
    OR NOT EXISTS (SELECT 1 FROM workflow.EXPENSE_REIMBURSEMENT WHERE EmployeeId = @E AND ReimbursedInPayrollAt IS NOT NULL)
     BEGIN SET @fails += 1; RAISERROR('12 C10: approval left the advance below 0 or the expense unpaid.', 16, 1); END
+/* after approval the advance reads 0 owed: the record of changes and the cost read the figures approval kept */
+SELECT @x = STRING_AGG(CAST(CONCAT(SourceType, '=', NewAmount, '/', SourceLimit) AS NVARCHAR(MAX)), ', ') WITHIN GROUP (ORDER BY LineEditId) FROM payroll.fn_LineEdit_ForRun(@May);
+IF @x <> N'Tip=60.00/50.00, Expense=100.00/80.00, Advance=700.00/600.00'
+    BEGIN SET @fails += 1; RAISERROR('12 C10: the records'' figures after approval are not the ones approval kept: %s', 16, 1, @x); END
+EXEC #qa3_12_sis @May, @B, @x OUTPUT;
+IF @x IS NULL OR @x <> N'2280.00/100.00/472.50/2652.50/50.00/80.00/158.09/600.00'
+    BEGIN SET @fails += 1; RAISERROR('12 C10: the cost for SIS after approval: %s', 16, 1, @x); END
+IF NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN_EVENT WHERE PayrollRunId = @May AND [Action] = 'Approved' AND Detail LIKE N'%3 line edit(s) (3 above their record)%')
+    BEGIN SET @fails += 1; RAISERROR('12 C10: the approval''s event does not say three lines went above their record.', 16, 1); END
 ROLLBACK TRAN;
 IF @fails > 0 RAISERROR('12: block C10 failed.', 16, 1);
 GO
@@ -725,8 +756,85 @@ IF @Edit IS NULL OR (SELECT ByPersonPaid FROM payroll.fn_LineEdit_ForRun(@May) W
    OR NOT EXISTS (SELECT 1 FROM payroll.PAYROLL_RUN_EMPLOYEE_BASIS eb JOIN hr.EMPLOYEE e ON e.EmployeeId = eb.EmployeeId AND e.UserId = eb.SetByUserId
                   WHERE eb.PayrollRunId = @May AND eb.EmployeeId = @E2)
     BEGIN SET @fails += 1; RAISERROR('12 C11: the Owner''s or the Admin''s change of their own pay was refused or not marked.', 16, 1); END
+/* HR keeps the Owner's figure (saves 2100 again after the regenerate): HR is now the last editor, and the figure is still
+   the one the person paid chose - the red mark stays */
+EXEC #qa3_12_gen @May, '2099-06-02';
+EXEC #qa3_12_edit @May, @E, 'Salary', 'BASIC', NULL, 2100, @Hr;
+IF (SELECT CONCAT(EditedByUserId, '/', NewAmount) FROM payroll.PAYSLIP_LINE_EDIT WHERE LineEditId = @Edit) <> CONCAT(@Hr, '/2100.00')
+   OR (SELECT ByPersonPaid FROM payroll.fn_LineEdit_ForRun(@May) WHERE LineEditId = @Edit) <> 1
+    BEGIN SET @fails += 1; RAISERROR('12 C11: the mark of the person paid went when HR kept the figure.', 16, 1); END
 ROLLBACK TRAN;
 IF @fails > 0 RAISERROR('12: block C11 failed.', 16, 1);
+GO
+
+/* ======== C13. two editors on one line before the run is regenerated: the second must have seen the first one's figure,
+             which the page shows while it waits (refused under the run's lock - its ROLLBACK ends the caller's transaction -
+             so the refusal comes last) ======== */
+DECLARE @fails INT = 0, @E INT, @Hr INT, @Owner INT, @Phone INT, @Bonus INT, @Adv INT, @B INT, @May INT, @Admin INT, @Basic INT, @Sid INT, @x NVARCHAR(2048);
+DECLARE @r TABLE (PayrollRunId INT, EmployeeId INT, LineEditId INT);
+BEGIN TRAN;
+EXEC #qa3_12_setup @E OUTPUT, @Hr OUTPUT, @Owner OUTPUT, @Phone OUTPUT, @Bonus OUTPUT, @Adv OUTPUT, @B OUTPUT;
+SET @Admin = (SELECT TOP 1 UserId FROM security.[USER] u WHERE payroll.fn_UserHasRole(u.UserId, N'Admin') = 1 AND u.UserId NOT IN (@Owner, @Hr) ORDER BY UserId);
+SET @Basic = (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC');
+EXEC #qa3_12_run '2099-05', '2099-06-02', @May OUTPUT;
+SET @Sid = (SELECT l.SourceId FROM payroll.PAYSLIP ps JOIN payroll.PAYSLIP_LINE l ON l.PayslipId = ps.PayslipId
+            WHERE ps.PayrollRunId = @May AND ps.EmployeeId = @E AND l.SourceType = 'Salary' AND l.ComponentTypeId = @Basic);
+/* HR: 2000 -> 2300, no regenerate (HR may not run payroll, say): the line still reads 2000.00, the edit waits */
+INSERT INTO @r EXEC payroll.usp_LineEdit_Save @PayrollRunId = @May, @EmployeeId = @E, @SourceType = 'Salary', @SourceId = @Sid, @ComponentTypeId = @Basic,
+                    @CurrencyCode = 'USD', @SeenAmount = 2000, @NewAmount = 2300, @Reason = N'HR: the new contract', @ActedByUserId = @Hr;
+/* the Admin opened the payslip after it: the page shows 2300.00 waiting, and the save names it */
+INSERT INTO @r EXEC payroll.usp_LineEdit_Save @PayrollRunId = @May, @EmployeeId = @E, @SourceType = 'Salary', @SourceId = @Sid, @ComponentTypeId = @Basic,
+                    @CurrencyCode = 'USD', @SeenAmount = 2300, @NewAmount = 2200, @Reason = N'Admin: the contract says 2200', @ActedByUserId = @Admin;
+SELECT @x = STRING_AGG(CAST(CONCAT(g.[Action], ' ', g.OldAmount, '->', g.NewAmount) AS NVARCHAR(MAX)), '; ') WITHIN GROUP (ORDER BY g.EditLogId)
+FROM payroll.PAYROLL_EDIT_LOG g WHERE g.PayrollRunId = @May;
+IF @x IS NULL OR @x <> N'Edited 2000.00->2300.00; Edited 2300.00->2200.00'
+   OR (SELECT CONCAT(NewAmount, '/', EditedByUserId) FROM payroll.PAYSLIP_LINE_EDIT WHERE PayrollRunId = @May) <> CONCAT('2200.00/', @Admin)
+   OR (SELECT [State] FROM payroll.fn_LineEdit_ForRun(@May)) <> 'Waiting'
+    BEGIN SET @fails += 1; RAISERROR('12 C13: a second editor who saw the waiting figure: %s', 16, 1, @x); END
+/* LAST: somebody whose page still showed the line as generated (2000.00) is refused, naming the waiting figure */
+SET @x = NULL;
+BEGIN TRY EXEC payroll.usp_LineEdit_Save @PayrollRunId = @May, @EmployeeId = @E, @SourceType = 'Salary', @SourceId = @Sid, @ComponentTypeId = @Basic,
+                @CurrencyCode = 'USD', @SeenAmount = 2000, @NewAmount = 2100, @Reason = N'r', @ActedByUserId = @Owner; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
+IF @x IS NULL OR @x <> N'Somebody changed this line after you opened it: it now reads 2200.00, waiting for the run to be regenerated. Open the payslip again.'
+    BEGIN SET @fails += 1; RAISERROR('12 C13: a save that did not see the waiting figure was not refused (%s).', 16, 1, @x); END
+IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+IF @fails > 0 RAISERROR('12: block C13 failed.', 16, 1);
+GO
+
+/* ======== C9c. a line added in LBP to a supplemental whose rates have no LBP: the rate is added as of the period end and the
+             comparable net counts it; with no rate on file at all the run is refused (LAST: the refusal rolls back) ======== */
+DECLARE @fails INT = 0, @E INT, @Hr INT, @Owner INT, @Phone INT, @Bonus INT, @Adv INT, @B INT, @May INT, @Sup INT, @x NVARCHAR(2048);
+DECLARE @c TABLE (PayrollRunId INT, PeriodYearMonth CHAR(7), [Status] VARCHAR(12), PrimaryCurrency CHAR(3), RunType VARCHAR(12));
+DECLARE @r TABLE (PayrollRunId INT, EmployeeId INT, LineEditId INT);
+DECLARE @g TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT);
+DECLARE @d TABLE (PayrollRunId INT, PayslipCount INT, PayslipsWithWarnings INT, PayslipsRemoved INT);
+BEGIN TRAN;
+EXEC #qa3_12_setup @E OUTPUT, @Hr OUTPUT, @Owner OUTPUT, @Phone OUTPUT, @Bonus OUTPUT, @Adv OUTPUT, @B OUTPUT;
+EXEC #qa3_12_run '2099-05', '2099-06-02', @May OUTPUT;
+EXEC #qa3_12_approve @May, '2099-06-02';
+INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId) VALUES (@E, @Bonus, 150, 'USD', '2099-05', N'QA3 late bonus', @Hr);
+INSERT INTO @c EXEC payroll.usp_PayrollRun_Create @PeriodYearMonth = '2099-05', @CreatedByUserId = @Hr, @RunType = 'Supplemental', @AsOfDate = '2099-06-03';
+SET @Sup = (SELECT PayrollRunId FROM @c);
+DELETE FROM payroll.PAYROLL_RUN_RATE WHERE PayrollRunId = @Sup AND (FromCurrency = 'LBP' OR ToCurrency = 'LBP');   -- no LBP in use when it was made
+EXEC #qa3_12_supp @Sup;
+INSERT INTO @r EXEC payroll.usp_LineEdit_Add @PayrollRunId = @Sup, @EmployeeId = @E, @ComponentTypeId = @Phone, @Amount = 900000, @CurrencyCode = 'LBP',
+                    @Reason = N'Phone in LBP', @ActedByUserId = @Hr;
+EXEC #qa3_12_supp @Sup;
+/* 150.00 USD + 900,000 LBP at 90,000 = comparable 160.00 */
+IF (SELECT CONCAT(NetUsd, '/', NetLbp, '/', NetPrimary) FROM payroll.PAYSLIP WHERE PayrollRunId = @Sup AND EmployeeId = @E) <> '150.00/900000.00/160.00'
+   OR payroll.fn_RunRate(@Sup, 'LBP', 'USD') IS NULL
+    BEGIN SET @fails += 1; RAISERROR('12 C9c: the LBP line of the supplemental is not counted at a rate added to the run.', 16, 1); END
+/* LAST: no LBP rate on file at all - refused with Generate's sentence (the procedure rolls back: not captured, trap 14) */
+DELETE FROM payroll.PAYROLL_RUN_RATE WHERE PayrollRunId = @Sup AND (FromCurrency = 'LBP' OR ToCurrency = 'LBP');
+DELETE FROM core.EXCHANGE_RATE WHERE RateType = 'QA3' AND (FromCurrency = 'LBP' OR ToCurrency = 'LBP');
+INSERT INTO @g EXEC payroll.usp_PayrollRun_GenerateSupplemental @PayrollRunId = @Sup, @ActedByUserId = @Hr;
+INSERT INTO @d EXEC payroll.usp_PayrollRun_DropExemptPayslips @PayrollRunId = @Sup, @ActedByUserId = @Hr;
+SET @x = NULL;
+BEGIN TRY EXEC payroll.usp_LineEdit_ApplySupplemental @PayrollRunId = @Sup, @ActedByUserId = @Hr; END TRY BEGIN CATCH SET @x = ERROR_MESSAGE(); END CATCH;
+IF @x IS NULL OR @x NOT LIKE N'No LBP rate of type QA3 is on file for 2099-05 (on or before 2099-05-31).%'
+    BEGIN SET @fails += 1; RAISERROR('12 C9c: an LBP line on a supplemental without a rate was not refused (%s).', 16, 1, @x); END
+IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+IF @fails > 0 RAISERROR('12: block C9c failed.', 16, 1);
 GO
 
 /* ======== C12. an NSSF line added for somebody with no salary on file: a statutory edit, nothing computed under it ======== */

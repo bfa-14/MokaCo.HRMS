@@ -109,15 +109,38 @@ public class PayrollChangeServiceTests
         Assert.Equal(new DateTime(2099, 5, 1, 10, 0, 0), result.GeneratedAt);
     }
 
+    [Fact]
+    public async Task An_unknown_run_basis_is_a_400()
+    {
+        var (svc, _) = Build();
+        var ex = await Assert.ThrowsAsync<WorkflowException>(() =>
+            svc.SetRunBasisAsync(5, new PayrollBasisRequest { PayBasis = "other", Reason = "why" }, 7, mayRegenerate: true));
+        Assert.Equal((400, PayrollService.PayBasisWords), (ex.StatusCode, ex.Message));
+    }
+
     [Theory]
-    [InlineData("other")]
     [InlineData("")]
-    public async Task An_unknown_run_basis_is_a_400(string given)
+    [InlineData(null)]
+    public async Task A_run_basis_not_given_says_so(string? given)
     {
         var (svc, _) = Build();
         var ex = await Assert.ThrowsAsync<WorkflowException>(() =>
             svc.SetRunBasisAsync(5, new PayrollBasisRequest { PayBasis = given, Reason = "why" }, 7, mayRegenerate: true));
-        Assert.Equal((400, PayrollService.PayBasisWords), (ex.StatusCode, ex.Message));
+        Assert.Equal((400, PayrollService.PayBasisMissing), (ex.StatusCode, ex.Message));
+    }
+
+    [Fact]
+    public async Task Both_basis_endpoints_read_either_field_name()
+    {
+        var (svc, repo) = Build();
+        repo.Setup(r => r.SetRunBasisAsync(5, "Full", "why", 7)).ReturnsAsync(new PayrollChangeSaved { PayrollRunId = 5 });
+        repo.Setup(r => r.SetEmployeeBasisAsync(5, 42, "Full", "mine", 7)).ReturnsAsync(new PayrollChangeSaved { PayrollRunId = 5, EmployeeId = 42 });
+
+        await svc.SetRunBasisAsync(5, new PayrollBasisRequest { Basis = "full", Reason = "why" }, 7, mayRegenerate: false);
+        await svc.SetEmployeeBasisAsync(5, 42, new PayrollEmployeeBasisRequest { PayBasis = "Full", Reason = "mine" }, 7, mayRegenerate: false);
+
+        repo.Verify(r => r.SetRunBasisAsync(5, "Full", "why", 7), Times.Once);
+        repo.Verify(r => r.SetEmployeeBasisAsync(5, 42, "Full", "mine", 7), Times.Once);
     }
 
     [Fact]

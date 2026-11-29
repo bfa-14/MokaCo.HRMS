@@ -101,8 +101,10 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Generate')), N'')) > 0
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.fn_PayslipInputs')), N'')) > 0
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve')), N'')) > 0
-                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_AssertReady')), N'')) > 0, 1, 0),
-       N'payroll.usp_LineEdit_GetForPayslip; Generate, fn_PayslipInputs, Approve and AssertReady carry script 128 (re-running 103, 108, 117 or 124 shows 128 missing again)');
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_AssertReady')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisPosting_Costs')), N'')) > 0
+                                                       AND COL_LENGTH('payroll.PAYSLIP_LINE_EDIT', 'SourceLimitAtApproval') IS NOT NULL, 1, 0),
+       N'payroll.usp_LineEdit_GetForPayslip; Generate, fn_PayslipInputs, Approve, AssertReady and usp_SisPosting_Costs carry script 128 (re-running 103, 108, 117, 124 or 127 shows 128 missing again)');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),
