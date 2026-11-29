@@ -21,8 +21,8 @@ namespace MokaCo.HRMS.Tests.Attendance;
 /// Script 125, rebuild a past month's roster from attendance, through the API: the service checks the request's
 /// shape (a month, the preview's fingerprint, one choice per day), sends the choices as the procedure reads them,
 /// keeps the procedures' sentences with the right status, and never turns a saved rebuild into an error when working
-/// the days out again fails afterwards; the controller has its route and permission and tells the live screens only
-/// after a commit. Against a real database (skipped without one): the procedures bind, map and refuse by sentence,
+/// the days out again fails afterwards ("Try again" and the nightly net finish it); the controller has its routes and
+/// permission and tells the live screens only after a commit or a finish. Against a real database (skipped without one): the procedures bind, map and refuse by sentence,
 /// writing nothing; the permission is on the Role permissions page and granted to Owner and Admin.
 /// </summary>
 [Collection(DatabaseCollection.Name)]
@@ -161,7 +161,7 @@ public class RosterRebuildTests
             .Callback<DateTime, int?, string, string?, bool, int?>((_, _, _, json, _, _) => { sentJson = json; order.Add("commit"); })
             .ReturnsAsync(Committed());
         repo.Setup(r => r.FinishAsync(7, Caller)).Callback(() => order.Add("finish"))
-            .ReturnsAsync(new RosterRebuildFinished { RebuildId = 7, DaysRederived = 870, AnomaliesExcused = 55, LateEarlyLeft = 0, MissingPunchesLeft = 6 });
+            .ReturnsAsync(new RosterRebuildFinished { RebuildId = 7, DaysRederived = 870, AnomaliesExcused = 55, LateEarlyLeft = 0, MissingPunchesLeft = 6, DaysToCheck = 0 });
 
         var result = await new RosterRebuildService(repo.Object).CommitAsync(
             Request(new RosterRebuildChoice { EmployeeId = 4, WorkDate = new DateTime(2026, 11, 5), IsRestDay = true }), Caller);
@@ -171,6 +171,8 @@ public class RosterRebuildTests
         Assert.True(result.Finished);
         Assert.Equal((7, 41, 2, 1), (result.RebuildId, result.DaysChanged, result.DaysChosen, result.BranchesApproved));
         Assert.Equal((870, 55, 0, 6), (result.DaysRederived, result.AnomaliesExcused, result.LateEarlyLeft, result.MissingPunchesLeft));
+        Assert.Equal(0, result.DaysToCheck);
+        Assert.Equal((new DateTime(2026, 11, 1), new DateTime(2026, 11, 30)), (result.FromDate, result.ToDate));
     }
 
     [Fact]
@@ -187,6 +189,62 @@ public class RosterRebuildTests
         Assert.Equal(12, result.RebuildId);
         Assert.Equal(41, result.DaysChanged);
         Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning && l.Text.Contains("12") && l.Text.Contains("nightly"));
+        // The page needs the run's id to offer "Try again", and the excuse option to say plainly that nothing was excused.
+        Assert.True(result.ExcuseLateEarly);
+        Assert.Null(result.DaysToCheck);
+    }
+
+    /* ---- "Try again" and the nightly net ---- */
+
+    [Fact]
+    public async Task Try_again_finishes_the_run_and_answers_with_it_as_it_now_stands()
+    {
+        var repo = new Mock<IRosterRebuildRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.FinishAsync(12, Caller)).ReturnsAsync(new RosterRebuildFinished
+        {
+            RebuildId = 12, MonthDate = new DateTime(2026, 11, 1), FromDate = new DateTime(2026, 11, 1), ToDate = new DateTime(2026, 11, 30),
+            DaysChanged = 41, DaysChosen = 2, BranchesApproved = 3, Branches = 3, ExcuseLateEarly = true,
+            DaysRederived = 0, AnomaliesExcused = 55, LateEarlyLeft = 0, MissingPunchesLeft = 6, DaysToCheck = 1,
+        });
+
+        var result = await new RosterRebuildService(repo.Object).FinishAsync(12, Caller);
+
+        Assert.True(result.Finished);
+        Assert.Equal((12, 41, 2, 3, 3, true), (result.RebuildId, result.DaysChanged, result.DaysChosen, result.BranchesApproved, result.Branches, result.ExcuseLateEarly));
+        Assert.Equal((55, 0, 6, 1), (result.AnomaliesExcused, result.LateEarlyLeft, result.MissingPunchesLeft, result.DaysToCheck));
+        Assert.Equal(new DateTime(2026, 11, 30), result.ToDate);
+    }
+
+    [Fact]
+    public async Task Try_again_on_an_unknown_run_is_a_404_with_its_sentence()
+    {
+        var repo = new Mock<IRosterRebuildRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.FinishAsync(99, Caller)).ThrowsAsync(WorkflowSqlErrors.MapMessage(RosterRebuildService.NotFound));
+
+        var unknown = await Assert.ThrowsAsync<WorkflowException>(() => new RosterRebuildService(repo.Object).FinishAsync(99, Caller));
+        var zero = await Assert.ThrowsAsync<WorkflowException>(() => new RosterRebuildService(repo.Object).FinishAsync(0, Caller));
+
+        Assert.Equal((404, RosterRebuildService.NotFound), (unknown.StatusCode, unknown.Message));
+        Assert.Equal(404, zero.StatusCode);
+        repo.Verify(r => r.FinishAsync(0, It.IsAny<int?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task The_nightly_net_is_the_repositorys_answer()
+    {
+        var repo = new Mock<IRosterRebuildRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.FinishPendingAsync()).ReturnsAsync(new RosterRebuildPendingResult { RunsFinished = 2, RunsFailed = 1, FirstError = "#9: x" });
+
+        var night = await new RosterRebuildService(repo.Object).FinishPendingAsync();
+
+        Assert.Equal((2, 1, "#9: x"), (night.RunsFinished, night.RunsFailed, night.FirstError));
+    }
+
+    [Fact]
+    public void The_nightly_job_is_given_the_rebuilds_to_finish()
+    {
+        var ctor = Assert.Single(typeof(MokaCo.HRMS.Api.Jobs.NightlyAttendanceJob).GetConstructors());
+        Assert.Contains(ctor.GetParameters(), p => p.ParameterType == typeof(IRosterRebuildService));
     }
 
     [Theory]
@@ -197,6 +255,7 @@ public class RosterRebuildTests
     [InlineData("You can only plan rosters for the branches you manage.", 403)]
     [InlineData("That roster rebuild was not found.", 404)]
     [InlineData("A shift can only be chosen for a day with one punch.", 400)]
+    [InlineData("Choose one of the branch's shifts or a rest day for each day with one punch.", 400)]
     [InlineData("Choose a month that has started: only days up to yesterday can be rebuilt from attendance.", 400)]
     [InlineData("Nobody worked in that branch that month: there is nothing to rebuild.", 400)]
     [InlineData("Branch not found.", 400)]
@@ -241,7 +300,8 @@ public class RosterRebuildTests
     [Theory]
     [InlineData(nameof(RosterRebuildController.Preview), "preview")]
     [InlineData(nameof(RosterRebuildController.Commit), "commit")]
-    public void Both_calls_are_posts_under_the_roster_and_need_the_rebuild_permission(string action, string template)
+    [InlineData(nameof(RosterRebuildController.Finish), "{id:int}/finish")]
+    public void Every_call_is_a_post_under_the_roster_and_needs_the_rebuild_permission(string action, string template)
     {
         var type = typeof(RosterRebuildController);
         Assert.Equal("api/roster/rebuild", type.GetCustomAttribute<RouteAttribute>()?.Template);
@@ -283,6 +343,23 @@ public class RosterRebuildTests
 
         Assert.Same(result, Assert.IsType<OkObjectResult>(await controller.Commit(request)).Value);
         live.Verify(l => l.NotifyAsync(It.Is<string[]>(a => a.SequenceEqual(new[] { "attendance", "dashboard" }))), Times.Once);
+    }
+
+    [Fact]
+    public async Task Try_again_tells_the_attendance_screens_and_a_refusal_tells_nobody()
+    {
+        var (controller, service, live) = Build();
+        var result = new RosterRebuildResult { RebuildId = 12, Finished = true };
+        service.Setup(s => s.FinishAsync(12, Caller)).ReturnsAsync(result);
+        service.Setup(s => s.FinishAsync(13, Caller)).ThrowsAsync(new WorkflowException(404, RosterRebuildService.NotFound));
+        live.Setup(l => l.NotifyAsync(It.IsAny<string[]>())).Returns(Task.CompletedTask);
+
+        Assert.Same(result, Assert.IsType<OkObjectResult>(await controller.Finish(12)).Value);
+        var refused = Assert.IsAssignableFrom<ObjectResult>(await controller.Finish(13));
+
+        Assert.Equal(404, refused.StatusCode);
+        Assert.Equal(RosterRebuildService.NotFound, Field(refused.Value, "error"));
+        live.Verify(l => l.NotifyAsync(It.IsAny<string[]>()), Times.Once);
     }
 
     [Fact]
@@ -333,8 +410,13 @@ public class RosterRebuildTests
         var committed = await db.QuerySingleAsync<RosterRebuildCommitted>("attendance.usp_RosterRebuild_Commit",
             new { MonthDate = month, BranchId = branch, PlanHash = hash, ChoicesJson = (string?)null, ExcuseLateEarly = true, CallerUserId = (int?)null },
             tx, commandType: System.Data.CommandType.StoredProcedure);
-        var finished = await db.QuerySingleAsync<RosterRebuildFinished>("attendance.usp_RosterRebuild_Finish",
-            new { RebuildId = committed.RebuildId, CallerUserId = (int?)null }, tx, commandType: System.Data.CommandType.StoredProcedure, commandTimeout: 300);
+        // The finish RUNS decide-all (trap 14), whose result set comes first: the repository reads the LAST one.
+        RosterRebuildFinished? finished;
+        using (var grid = await db.QueryMultipleAsync("attendance.usp_RosterRebuild_Finish",
+                   new { RebuildId = committed.RebuildId, CallerUserId = (int?)null }, tx, commandTimeout: 300,
+                   commandType: System.Data.CommandType.StoredProcedure))
+            finished = await RosterRebuildRepository.LastRowAsync<RosterRebuildFinished>(grid);
+        Assert.NotNull(finished);
 
         var days = DateTime.DaysInMonth(month.Year, month.Month);
         Assert.True(committed.RebuildId > 0);
@@ -343,8 +425,46 @@ public class RosterRebuildTests
         Assert.Equal(committed.RebuildId, finished.RebuildId);
         Assert.Equal(days, finished.DaysRederived);
         Assert.Equal((0, 0, 0), (finished.AnomaliesExcused, finished.LateEarlyLeft, finished.MissingPunchesLeft));
+        Assert.Equal((month, days, 1, 1, true, 0), (finished.MonthDate, finished.DaysChanged, finished.BranchesApproved, finished.Branches,
+                                                   finished.ExcuseLateEarly, finished.DaysToCheck));
         Assert.Equal("Approved", await db.QuerySingleAsync<string>(
             "SELECT [Status] FROM attendance.ROSTER_MONTH WHERE BranchId = @branch AND MonthDate = @month", new { branch, month }, tx));
+        await tx.RollbackAsync();
+    }
+
+    [DbFact]
+    public async Task The_nightly_net_finishes_a_run_left_unfinished_inside_a_transaction_rolled_back()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var today = await db.QuerySingleAsync<DateTime>("SELECT CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE)", transaction: tx);
+        var month = new DateTime(today.Year, today.Month, 1).AddMonths(-1);
+        var branch = await db.QuerySingleAsync<int>(
+            "INSERT INTO hr.BRANCH (Name, IsActive) OUTPUT INSERTED.BranchId VALUES (N'QA3 Rebuild Night', 1);", transaction: tx);
+        await db.ExecuteAsync(
+            """
+            INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+            SELECT @branch, (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT), (SELECT TOP 1 PositionId FROM hr.[POSITION]), N'QA3 Rebuild Night E', '2020-01-01';
+            """, new { branch }, tx);
+        var hash = await db.QuerySingleAsync<string>(
+            "SELECT TOP 1 PlanHash FROM attendance.fn_RosterRebuild_Plan(@month, @branch, NULL)", new { month, branch }, tx);
+        var committed = await db.QuerySingleAsync<RosterRebuildCommitted>("attendance.usp_RosterRebuild_Commit",
+            new { MonthDate = month, BranchId = branch, PlanHash = hash, ChoicesJson = (string?)null, ExcuseLateEarly = true, CallerUserId = (int?)null },
+            tx, commandType: System.Data.CommandType.StoredProcedure);
+        // Saved an hour ago, its finish never ran (the page closed, the server stopped).
+        await db.ExecuteAsync("UPDATE attendance.ROSTER_REBUILD SET CreatedAtUtc = DATEADD(HOUR, -1, SYSUTCDATETIME()) WHERE RebuildId = @id",
+            new { id = committed.RebuildId }, tx);
+
+        RosterRebuildPendingResult? night;
+        using (var grid = await db.QueryMultipleAsync("attendance.usp_RosterRebuild_FinishPending", transaction: tx, commandTimeout: 600,
+                   commandType: System.Data.CommandType.StoredProcedure))
+            night = await RosterRebuildRepository.LastRowAsync<RosterRebuildPendingResult>(grid);
+
+        Assert.NotNull(night);
+        Assert.True(night.RunsFinished >= 1, $"finished {night.RunsFinished}, failed {night.RunsFailed}: {night.FirstError}");
+        Assert.NotNull(await db.QuerySingleAsync<DateTime?>(
+            "SELECT FinishedAtUtc FROM attendance.ROSTER_REBUILD WHERE RebuildId = @id", new { id = committed.RebuildId }, tx));
         await tx.RollbackAsync();
     }
 

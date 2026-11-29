@@ -113,7 +113,8 @@ public static class Scripts
         // The last procedure the script creates: a run that stopped half-way, or an earlier copy of the script (before
         // the picker's candidates), still reads as missing.
         new(RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates"),
-        // The last procedure the script creates: a run that stopped half-way still reads as missing.
-        new(RosterRebuild125, "attendance.usp_RosterRebuild_Finish"),
+        // The last procedure the script creates, after it edits three procedures in place: a run that stopped half-way
+        // still reads as missing. check-scripts.sql also reads the three edited procedures for the script's block.
+        new(RosterRebuild125, "attendance.usp_RosterRebuild_FinishPending"),
     ];
 }

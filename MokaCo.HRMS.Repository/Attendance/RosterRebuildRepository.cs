@@ -61,12 +61,42 @@ public class RosterRebuildRepository : IRosterRebuildRepository
         => MissingScriptException.GuardAsync(Scripts.RosterRebuild125, "attendance.usp_RosterRebuild_Finish", async () =>
         {
             using var db = _factory.Create();
-            return await db.QuerySingleAsync<RosterRebuildFinished>(
+            using var grid = await db.QueryMultipleAsync(
                 "attendance.usp_RosterRebuild_Finish",
                 new { RebuildId = rebuildId, CallerUserId = callerUserId },
                 commandType: CommandType.StoredProcedure,
                 commandTimeout: FinishTimeoutSeconds);
+            return await LastRowAsync<RosterRebuildFinished>(grid)
+                   ?? throw new InvalidOperationException("attendance.usp_RosterRebuild_Finish returned no row.");
         });
+
+    public Task<RosterRebuildPendingResult> FinishPendingAsync()
+        => MissingScriptException.GuardAsync(Scripts.RosterRebuild125, "attendance.usp_RosterRebuild_FinishPending", async () =>
+        {
+            using var db = _factory.Create();
+            using var grid = await db.QueryMultipleAsync(
+                "attendance.usp_RosterRebuild_FinishPending",
+                commandType: CommandType.StoredProcedure,
+                commandTimeout: FinishTimeoutSeconds * 4);
+            return await LastRowAsync<RosterRebuildPendingResult>(grid) ?? new RosterRebuildPendingResult();
+        });
+
+    /// <summary>
+    /// The finish RUNS attendance.usp_Anomaly_DecideAll instead of capturing it (trap 14: an INSERT...EXEC around it breaks
+    /// as soon as anything it calls captures a procedure), so decide-all's own result sets come first: the answer is the
+    /// row of the LAST result set. Every set is read to the end so the command completes.
+    /// </summary>
+    public static async Task<T?> LastRowAsync<T>(SqlMapper.GridReader grid) where T : class
+    {
+        T? last = null;
+        while (!grid.IsConsumed)
+        {
+            var rows = (await grid.ReadAsync<T>()).ToList();
+            if (rows.Count > 0)
+                last = rows[^1];
+        }
+        return last;
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 

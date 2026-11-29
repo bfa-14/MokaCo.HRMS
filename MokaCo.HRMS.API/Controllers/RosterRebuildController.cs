@@ -13,7 +13,8 @@ namespace MokaCo.HRMS.Api.Controllers;
 /// Both calls need ROSTER_REBUILD (Owner and Admin; the procedures also let those two roles through by role). The
 /// preview is a POST because it carries a body, but it WRITES NOTHING and tells no live screen anything. The commit
 /// writes the month's roster, logs every day, approves the month, works its days out again and, when asked, excuses
-/// its late arrivals and early departures; only then are the attendance screens and the dashboard told.
+/// its late arrivals, early departures and half-day absences; only then are the attendance screens and the dashboard
+/// told. "Finish" runs that last step again for a commit whose finish did not complete.
 /// </summary>
 [ApiController]
 [Route("api/roster/rebuild")]
@@ -35,6 +36,23 @@ public class RosterRebuildController : ControllerBase
         try
         {
             return Ok(await _rebuild.PreviewAsync(request, User.UserId()));
+        }
+        catch (WorkflowException ex)
+        {
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>"Try again" after a commit whose finish did not complete (the result said Finished = false).</summary>
+    [HttpPost("{id:int}/finish")]
+    [HasPermission("ROSTER_REBUILD")]
+    public async Task<IActionResult> Finish(int id)
+    {
+        try
+        {
+            var result = await _rebuild.FinishAsync(id, User.UserId());
+            await _live.NotifyAsync("attendance", "dashboard");
+            return Ok(result);
         }
         catch (WorkflowException ex)
         {

@@ -34,6 +34,7 @@ public class NightlyAttendanceJob : IJob
     private readonly ILeaveYearService _leaveYear;
     private readonly IEmployeeService _employees;
     private readonly IShiftService _shifts;
+    private readonly IRosterRebuildService _rebuilds;
     private readonly ILogger<NightlyAttendanceJob> _logger;
 
     public NightlyAttendanceJob(
@@ -45,8 +46,10 @@ public class NightlyAttendanceJob : IJob
         ILeaveYearService leaveYear,
         IEmployeeService employees,
         IShiftService shifts,
+        IRosterRebuildService rebuilds,
         ILogger<NightlyAttendanceJob> logger)
     {
+        _rebuilds = rebuilds;
         _shifts = shifts;
         _leaveYear = leaveYear;
         _employees = employees;
@@ -160,6 +163,24 @@ public class NightlyAttendanceJob : IJob
                 "Roster safety net: {Done} approved roster month(s) derived again from their roster, {Failed} failed{FirstError}.",
                 rosterMonths.MonthsRederived, rosterMonths.MonthsFailed,
                 rosterMonths.FirstError is null ? string.Empty : $" (first: {rosterMonths.FirstError})");
+
+        /* Script 125: a roster rebuilt from attendance whose last step (working the month out again, excusing its late
+           arrivals when the owner asked) did not complete when it was saved - finished here, after the safety net above
+           (which may just have derived the month: the finish then only excuses). Its own try: a failure (script 125 not
+           applied yet) must not lose the night; the run stays unfinished and is tried again tomorrow. */
+        try
+        {
+            var rebuilds = await _rebuilds.FinishPendingAsync();
+            if (rebuilds.RunsFinished > 0 || rebuilds.RunsFailed > 0)
+                _logger.Log(rebuilds.RunsFailed > 0 ? LogLevel.Error : LogLevel.Information,
+                    "Roster rebuilds: {Done} unfinished rebuild(s) finished, {Failed} failed{FirstError}.",
+                    rebuilds.RunsFinished, rebuilds.RunsFailed,
+                    rebuilds.FirstError is null ? string.Empty : $" (first: {rebuilds.FirstError})");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Finishing roster rebuilds (attendance.usp_RosterRebuild_FinishPending, docs/125_roster_rebuild_from_attendance.sql) failed; it runs again tomorrow night.");
+        }
 
         if (reconciled.Repaired.Count > 0)
         {

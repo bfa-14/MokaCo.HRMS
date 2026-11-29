@@ -31,7 +31,10 @@ public class RosterRebuildCommitRequest
 
     public List<RosterRebuildChoice> Choices { get; set; } = [];
 
-    /// <summary>"Excuse all late arrivals and early departures of this month" (default on). Missing punches are never excused.</summary>
+    /// <summary>
+    /// "Excuse all late arrivals, early departures and half-day absences of this month" (default on). Missing punches are
+    /// never excused.
+    /// </summary>
     public bool ExcuseLateEarly { get; set; } = true;
 }
 
@@ -158,14 +161,36 @@ public class RosterRebuildCommitted
     public bool ExcuseLateEarly { get; set; }
 }
 
-/// <summary>attendance.usp_RosterRebuild_Finish's row.</summary>
+/// <summary>
+/// attendance.usp_RosterRebuild_Finish's row (the run as it stands once finished). The finish lets
+/// attendance.usp_Anomaly_DecideAll's result sets through first (trap 14), so this is its LAST result set.
+/// </summary>
 public class RosterRebuildFinished
 {
     public int RebuildId { get; set; }
+    public DateTime MonthDate { get; set; }
+    public DateTime FromDate { get; set; }
+    public DateTime ToDate { get; set; }
+    public int DaysChanged { get; set; }
+    public int DaysChosen { get; set; }
+    public int BranchesApproved { get; set; }
+    public int Branches { get; set; }
+    public bool ExcuseLateEarly { get; set; }
     public int DaysRederived { get; set; }
     public int AnomaliesExcused { get; set; }
     public int LateEarlyLeft { get; set; }
     public int MissingPunchesLeft { get; set; }
+
+    /// <summary>Days whose punches the attendance places differently from the plan (0 expected; null = not checked).</summary>
+    public int? DaysToCheck { get; set; }
+}
+
+/// <summary>attendance.usp_RosterRebuild_FinishPending's row (the nightly net).</summary>
+public class RosterRebuildPendingResult
+{
+    public int RunsFinished { get; set; }
+    public int RunsFailed { get; set; }
+    public string? FirstError { get; set; }
 }
 
 /// <summary>What the page shows after the commit.</summary>
@@ -179,10 +204,20 @@ public class RosterRebuildResult
     public int Branches { get; set; }
     public bool ExcuseLateEarly { get; set; }
 
-    /// <summary>False when the month was saved and approved but working the days out again failed (the night does it).</summary>
+    /// <summary>
+    /// False when the month was saved and approved but the step after it (working the days out again, then excusing)
+    /// did not complete: the page offers "Try again" (POST api/roster/rebuild/{id}/finish) and the nightly net finishes it.
+    /// </summary>
     public bool Finished { get; set; }
     public int DaysRederived { get; set; }
     public int AnomaliesExcused { get; set; }
     public int LateEarlyLeft { get; set; }
     public int MissingPunchesLeft { get; set; }
+
+    /// <summary>Days whose punches the attendance places differently from the plan (0 expected; null = not checked).</summary>
+    public int? DaysToCheck { get; set; }
+
+    /// <summary>The run's month and the days it covered (from the 1st to yesterday in a month still running).</summary>
+    public DateTime FromDate { get; set; }
+    public DateTime ToDate { get; set; }
 }

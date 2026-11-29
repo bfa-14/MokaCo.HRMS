@@ -16,6 +16,12 @@ public interface IRosterRebuildRepository
     Task<RosterRebuildCommitted> CommitAsync(DateTime monthDate, int? branchId, string planHash, string? choicesJson,
         bool excuseLateEarly, int? callerUserId);
 
-    /// <summary>attendance.usp_RosterRebuild_Finish: the months derived again, the late arrivals excused when asked.</summary>
+    /// <summary>
+    /// attendance.usp_RosterRebuild_Finish: the months derived again, the late arrivals, early departures and half-day
+    /// absences excused when asked, the attribution checked. Re-runnable ("Try again").
+    /// </summary>
     Task<RosterRebuildFinished> FinishAsync(int rebuildId, int? callerUserId);
+
+    /// <summary>attendance.usp_RosterRebuild_FinishPending: the nightly net for runs whose finish never completed.</summary>
+    Task<RosterRebuildPendingResult> FinishPendingAsync();
 }

@@ -15,9 +15,10 @@ namespace MokaCo.HRMS.Services.Attendance;
 /// fingerprint, one choice per day) and turns the procedures' refusals into statuses with their sentence intact.
 ///
 /// TWO STEPS, ONE ACTION. The commit is one transaction (the rows, the log, the month approved). Working the month's
-/// days out again and excusing the anomalies come after it, outside that transaction: once the commit is in, a failure
-/// there never turns the action into an error — the result says so, and the nightly safety net derives an approved
-/// month that was not derived since its approval.
+/// days out again and excusing the anomalies (the finish) come after it, outside that transaction: once the commit is
+/// in, a failure there never turns the action into an error — the result says Finished = false, the page offers
+/// "Try again" (<see cref="FinishAsync"/>), and the nightly job finishes every run left unfinished
+/// (<see cref="FinishPendingAsync"/>), the excusing included.
 /// </summary>
 public class RosterRebuildService : IRosterRebuildService
 {
@@ -34,6 +35,7 @@ public class RosterRebuildService : IRosterRebuildService
     public const string NoPreview = "Open the preview first.";
     public const string ChosenTwice = "The same day was chosen twice.";
     public const string ShiftOrRest = "Choose an active shift or a rest day for each day with one punch.";
+    public const string NotFound = "That roster rebuild was not found.";
     public const string NotAvailable =
         "Rebuilding a roster from attendance is not available yet: the database update for it has not been applied.";
 
@@ -61,6 +63,8 @@ public class RosterRebuildService : IRosterRebuildService
         {
             RebuildId = committed.RebuildId,
             MonthDate = committed.MonthDate,
+            FromDate = committed.FromDate,
+            ToDate = committed.ToDate,
             DaysChanged = committed.DaysChanged,
             DaysChosen = committed.DaysChosen,
             BranchesApproved = committed.BranchesApproved,
@@ -70,20 +74,54 @@ public class RosterRebuildService : IRosterRebuildService
 
         try
         {
-            var finished = await _repo.FinishAsync(committed.RebuildId, callerUserId);
-            result.Finished = true;
-            result.DaysRederived = finished.DaysRederived;
-            result.AnomaliesExcused = finished.AnomaliesExcused;
-            result.LateEarlyLeft = finished.LateEarlyLeft;
-            result.MissingPunchesLeft = finished.MissingPunchesLeft;
+            Apply(result, await _repo.FinishAsync(committed.RebuildId, callerUserId));
         }
         catch (Exception ex)
         {
             _logger?.LogWarning(ex,
-                "Roster rebuild {RebuildId}: saved and approved, but the month could not be worked out again now; the nightly run will do it.",
+                "Roster rebuild {RebuildId}: saved and approved, but the month could not be worked out again (or its late arrivals excused) now; the page offers Try again and the nightly run finishes it.",
                 committed.RebuildId);
         }
         return result;
+    }
+
+    /// <summary>
+    /// "Try again" after a commit whose finish did not complete: works the month out again (unless that was done since),
+    /// excuses when the commit asked for it, and answers with the run as it now stands. Refusals keep their sentence (an
+    /// unknown run 404, the permission 403); a failure of the finish itself is a 500 the page shows as it is.
+    /// </summary>
+    public async Task<RosterRebuildResult> FinishAsync(int rebuildId, int? callerUserId)
+    {
+        if (rebuildId <= 0)
+            throw new WorkflowException(404, NotFound);
+        var finished = await Run(() => _repo.FinishAsync(rebuildId, callerUserId));
+        var result = new RosterRebuildResult
+        {
+            RebuildId = finished.RebuildId,
+            MonthDate = finished.MonthDate,
+            FromDate = finished.FromDate,
+            ToDate = finished.ToDate,
+            DaysChanged = finished.DaysChanged,
+            DaysChosen = finished.DaysChosen,
+            BranchesApproved = finished.BranchesApproved,
+            Branches = finished.Branches,
+            ExcuseLateEarly = finished.ExcuseLateEarly,
+        };
+        Apply(result, finished);
+        return result;
+    }
+
+    /// <summary>The nightly net: every recent run whose finish never completed (attendance.usp_RosterRebuild_FinishPending).</summary>
+    public Task<RosterRebuildPendingResult> FinishPendingAsync() => _repo.FinishPendingAsync();
+
+    private static void Apply(RosterRebuildResult result, RosterRebuildFinished finished)
+    {
+        result.Finished = true;
+        result.DaysRederived = finished.DaysRederived;
+        result.AnomaliesExcused = finished.AnomaliesExcused;
+        result.LateEarlyLeft = finished.LateEarlyLeft;
+        result.MissingPunchesLeft = finished.MissingPunchesLeft;
+        result.DaysToCheck = finished.DaysToCheck;
     }
 
     /// <summary>'yyyy-MM' to its first day; null for anything else.</summary>

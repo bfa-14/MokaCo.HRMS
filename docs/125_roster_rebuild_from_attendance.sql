@@ -11,21 +11,32 @@
      2 or more punches       a WORKING row on the branch's shift whose start (its hours in force that day,
                              attendance.fn_ShiftHoursOn) is nearest the first punch. A rest day that was worked, a
                              day with no row and a worked public holiday become working days the same way.
-     exactly 1 punch         the same suggestion, listed for a person to confirm or change (another shift, or a rest
-                             day). A choice made by an earlier rebuild is kept while the day still has the same punch.
+     exactly 1 punch         the same suggestion, listed for a person to confirm or change (another of the branch's
+                             shifts, or a rest day). A choice made by an earlier rebuild is kept while the day still has
+                             the same punch.
      no punch                a REST DAY (in the opening month: no absence, no deduction).
      left alone              days in a paid period, days with a manual attendance record, pinned days (auto-roster
                              "keep when regenerating"), days somebody decided by hand ("not on roster": dismissed as
-                             not work, or added on a shift / as a rest day), public holidays without punches (no row,
-                             as the generators do), days outside the employment.
+                             not work, or added on a shift / as a rest day; a decision an earlier rebuild filed is not
+                             one), public holidays without punches (no row, as the generators do), days outside the
+                             employment.
      approved leave          a full-day leave (and a half-day leave without punches) keeps or gets a WORKING row
                              (rule D5): its own working shift, else the shift the person worked most that month, else
                              the branch's first shift. A half-day leave with punches is a working day on its shift.
-   Which punches make a day: every punch of the device for the person (repeats inside PunchDebounceMinutes count
-   once). The small hours belong to the day before when that day's shift (as rebuilt) runs past midnight and the
-   punch is within OvernightAttributionHours of its end and nearer that end than any shift start of the morning -
-   the rule attendance.fn_AttributedWorkDate applies once the roster is saved. The records' own work dates are NOT
-   reused: they were attributed with the roster being corrected, so a night worked against a day shift is split.
+
+   WHICH PUNCHES MAKE A DAY. Every punch of the device for the person (repeats inside PunchDebounceMinutes count once),
+   given to a day by the rule attendance.fn_AttributedWorkDate applies to the SAVED roster - worked out here against
+   the roster as it will be saved: a punch in the small hours belongs to the day before when that day's row (the
+   suggestion, or the row a day left alone keeps) is a shift running past midnight, the punch is within
+   OvernightAttributionHours of its end, and the person's OWN shift that morning does not keep it (a punch at or after
+   its start, or nearer its start than the night's end, stays with the morning). That morning's shift depends on which
+   punches stay with it, so every split is tried and only one that agrees with itself is kept (fewest one-punch days,
+   then the morning's first punch nearest its shift start). DIFFERENT FROM THE SPEC, ON PURPOSE: the spec said to reuse
+   the work date each attendance record carries; those dates were attributed with the roster being corrected (a night
+   worked against a day shift was split into two one-punch days), so the punches are attributed again here. The
+   production text of fn_AttributedWorkDate is not in the repository (the stand-in's is inferred), so after the finish
+   attendance.fn_RosterRebuild_AttributionGaps asks the function itself, on the saved month: ROSTER_REBUILD.DaysToCheck
+   counts the days that differ (0 expected), attendance.usp_RosterRebuild_CheckAttribution lists them.
    The branch's shifts: its staffing requirements (STAFFING_REQUIREMENT), else the shifts rostered in it (this month
    and the two before), else the shifts its staff worked (ATTENDANCE_RECORD.RelatedShiftId), else every active shift.
 
@@ -35,9 +46,9 @@
                                   them through by role).
      attendance.ROSTER_REBUILD          one row per commit: month, branch (NULL = every branch the caller sees), who,
                                         when, the plan's fingerprint, days changed, the choices, the excuse option,
-                                        and what the finish did. Never deleted.
+                                        and what the finish did (DaysToCheck included). Never deleted.
      attendance.ROSTER_REBUILD_BRANCH   per commit and branch: the month's state before, whether this commit
-                                        approved it, days changed. Append-only.
+                                        approved it (and when), days changed. Append-only.
      attendance.ROSTER_REBUILD_DAY      every day the commit changed (and every one-punch day confirmed): before,
                                         after, reason, punches, chosen by a person or not, who, when. Append-only:
                                         triggers refuse UPDATE and DELETE (as attendance.SHIFT_CHANGE, trap 29).
@@ -52,35 +63,49 @@
      attendance.usp_RosterRebuild_Commit   @MonthDate, @BranchId, @PlanHash, @ChoicesJson, @ExcuseLateEarly,
                                         @CallerUserId -> one transaction: refuses while a roster request of a
                                         branch-month is open ("withdraw it") or when the plan moved since the preview
-                                        (PlanHash); writes attendance.SHIFT_ASSIGNMENT directly (the paid-day and
-                                        branch-scope checks kept; the open-request and approved-past locks of
-                                        usp_Roster_AssertEditable are the ones this owner action skips); logs every
-                                        day; files the decision of a "not on roster" day it adds (as the Roster page
-                                        does); APPROVES the branch-month.
+                                        (PlanHash) or a row changed while it was being written; writes
+                                        attendance.SHIFT_ASSIGNMENT directly (the paid-day and branch-scope checks
+                                        kept; the open-request and approved-past locks of usp_Roster_AssertEditable
+                                        are the ones this owner action skips); logs every day; files the decision of a
+                                        "not on roster" day it adds (as the Roster page does); APPROVES the branch-month.
+     attendance.usp_RosterRebuild_KeepApproval  @BranchId, @MonthDate -> the owner's approval stands after a reversal.
+     attendance.fn_RosterRebuild_AttributionGaps / usp_RosterRebuild_CheckAttribution   the saved month checked
+                                        against attendance.fn_AttributedWorkDate (read-only).
      attendance.usp_RosterRebuild_Finish   @RebuildId, @CallerUserId -> derives the months again
                                         (attendance.usp_Roster_RederiveMonth) and, when asked, excuses every late
-                                        arrival and early departure of the month (attendance.usp_Anomaly_DecideAll;
-                                        missing punches are not excused: they are counted). Re-runnable.
+                                        arrival, early departure and half-day absence of the month
+                                        (attendance.usp_Anomaly_DecideAll, RUN not captured - trap 14; missing punches
+                                        are not excused: they are counted); checks the attribution. Re-runnable: the
+                                        API's "Try again" (POST api/roster/rebuild/{id}/finish) and the nightly net.
+     attendance.usp_RosterRebuild_FinishPending   the nightly net: finishes every recent run whose finish never completed.
 
    HOW THE MONTH IS APPROVED, AND WHY THIS WAY. Without a workflow request: ROSTER_MONTH.Status = 'Approved',
-   ApprovedAt = the commit's moment (never earlier than the last row it wrote), RequestInstanceId = NULL. The commit
-   and its branch rows say who approved and when. A request was not used because a request needs an employee to be
-   filed against and the owner's and the admin's logins usually have none (the roster banner says so), and a request
-   approved with every step skipped would read as "approved automatically" in the requests hub. What already reads a
-   month approved without a request keeps working: the day rule, the payroll short-day rule, the gaps, "not on
-   roster" days and the nightly re-derive read ROSTER_MONTH.Status / ApprovedAt only; a reversal of an older roster
-   request touches the month only while the month points at that request (it no longer does), so the owner's approval
-   stands. TWO READS ARE CHANGED for one case - a month that already had an approved request before the rebuild:
-   attendance.usp_RosterMonth_Get (the banner) and workflow.usp_RosterApproval_Create (submitting again) measured
-   "changed since approval" against the latest approved REQUEST only, and would have said the rebuilt month changed
-   after its approval. They now take the later of that request and the month's own approval while the month is
-   Approved (both are script 102's bodies with that one change, marked "script 125"). A later change to the roster
-   still marks the month "changed since approval" and lets it be submitted again; Reopen and reversals are untouched.
+   ApprovedAt = the commit's moment (never earlier than the last row it wrote), RequestInstanceId = NULL; the commit
+   and its branch rows (ROSTER_REBUILD_BRANCH.Approved, ApprovedAtUtc) say who approved and when. A request was not used
+   because a request needs an employee to be filed against and the owner's and the admin's logins usually have none
+   (the roster banner says so), a request approved with every step skipped would read as "approved automatically" in
+   the requests hub, mail its outcome and could itself be retracted. What reads a month approved without a request
+   keeps working: the day rule, the payroll short-day rule, the gaps, "not on roster" days and the nightly re-derive
+   read ROSTER_MONTH.Status / ApprovedAt only. THREE PROCEDURES ARE EDITED IN PLACE (section 12; their live text is kept,
+   a block marked "script 125 (rebuild approval)" is inserted - trap 13 / CON-7):
+     attendance.usp_RosterMonth_Get (the banner) and workflow.usp_RosterApproval_Create (submitting again) measured
+     "changed since approval" against the latest approved REQUEST and read the month's own approval only when no
+     request ever approved it: a month approved by a request before the rebuild would have read "changed". They now
+     take the later of the two while the month is Approved. A later change still marks the month changed and lets it
+     be submitted again.
+     workflow.usp_Reversal_UndoEffects (retract, reopen, withdraw of an approved request): a reversal of a request the
+     month points at sets the month back to the approval still standing among the REQUESTS, else PendingApproval - it
+     could not see the owner's approval, so taking back a roster request approved AFTER the rebuild left the month
+     unapproved (the roster then ignored). It now calls attendance.usp_RosterRebuild_KeepApproval: the owner's latest
+     approval stands like an approved request. A reversal of a request older than the rebuild never touches the month
+     (the month no longer points at it).
 
-   The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_Finish, the LAST object this script creates.
+   The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_FinishPending, the LAST object this script creates.
    The exemption of script 124 (hr.EMPLOYEE.IsExempt) is a one-line addition in fn_RosterRebuild_Plan, marked there.
+   A later script that redefines one of the three edited procedures must keep its "script 125 (rebuild approval)"
+   block (deploy/check-scripts.sql reads it; applying 125 again only re-inserts the block, it never replaces a body).
 
-   Needs 96 (ROSTER_CELL), 102, 108 (fn_UnrosteredDays), 117 (fn_ShiftHoursOn). Idempotent.
+   Needs 96 (ROSTER_CELL), 101, 102, 108 (fn_UnrosteredDays), 117 (fn_ShiftHoursOn). Idempotent.
    Apply: sqlcmd -C -I -b -d <database> -i docs/125_roster_rebuild_from_attendance.sql
    ============================================================================ */
 SET NOCOUNT ON;
@@ -93,16 +118,17 @@ IF OBJECT_ID('attendance.ROSTER_CELL') IS NULL OR OBJECT_ID('attendance.fn_Unros
    OR OBJECT_ID('attendance.UNROSTERED_DAY_DECISION') IS NULL OR OBJECT_ID('attendance.fn_ShiftHoursOn') IS NULL
    OR OBJECT_ID('attendance.usp_Roster_RederiveMonth') IS NULL OR OBJECT_ID('attendance.usp_Anomaly_DecideAll') IS NULL
    OR OBJECT_ID('hr.fn_CallerScope') IS NULL OR OBJECT_ID('payroll.fn_IsPeriodPaid') IS NULL
+   OR OBJECT_ID('workflow.usp_Reversal_UndoEffects') IS NULL OR OBJECT_ID('attendance.fn_AttributedWorkDate') IS NULL
 BEGIN
-    RAISERROR('125_roster_rebuild_from_attendance.sql: an earlier numbered script is missing here (96, 102, 108 or 117). Apply them first. Nothing was applied.', 16, 1);
+    RAISERROR('125_roster_rebuild_from_attendance.sql: an earlier numbered script is missing here (96, 101, 102, 108 or 117). Apply them first. Nothing was applied.', 16, 1);
     SET NOEXEC ON;
 END
 GO
 
 /* PRODUCTION HOLDS OBJECTS THE REPOSITORY NEVER HAD. An object that already carries one of this script's names must be
-   this script's own (a table with a column of ours, a module whose text says "script 125"); the two script-102
-   procedures it changes must still be script 102's (or already this script's), with the parameters it knows. Anything
-   else stops the script here, naming it, with nothing applied. */
+   this script's own (a table with a column of ours, a module whose text says "script 125"). The three procedures it
+   edits in place (section 12) must hold, exactly once, the statement its block goes after - or already carry the
+   block. Anything else stops the script here, naming it, with nothing applied. */
 DECLARE @foreign NVARCHAR(MAX) = NULL;
 DECLARE @own TABLE (Name NVARCHAR(128) NOT NULL, OwnColumn NVARCHAR(128) NULL);
 INSERT INTO @own (Name, OwnColumn) VALUES
@@ -118,34 +144,42 @@ INSERT INTO @own (Name, OwnColumn) VALUES
     (N'attendance.usp_RosterRebuild_Check', NULL),
     (N'attendance.usp_RosterRebuild_Preview', NULL),
     (N'attendance.usp_RosterRebuild_Commit', NULL),
-    (N'attendance.usp_RosterRebuild_Finish', NULL);
+    (N'attendance.usp_RosterRebuild_KeepApproval', NULL),
+    (N'attendance.fn_RosterRebuild_AttributionGaps', NULL),
+    (N'attendance.usp_RosterRebuild_CheckAttribution', NULL),
+    (N'attendance.usp_RosterRebuild_Finish', NULL),
+    (N'attendance.usp_RosterRebuild_FinishPending', NULL);
 SELECT @foreign = STRING_AGG(o.Name, N', ')
 FROM @own o
 WHERE OBJECT_ID(o.Name) IS NOT NULL
   AND (   (o.OwnColumn IS NOT NULL AND COL_LENGTH(o.Name, o.OwnColumn) IS NULL)
        OR (o.OwnColumn IS NULL AND ISNULL(OBJECT_DEFINITION(OBJECT_ID(o.Name)), N'') NOT LIKE N'%script 125%'));
 
-DECLARE @MonthGet NVARCHAR(MAX) = ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterMonth_Get')), N'');
-DECLARE @Create   NVARCHAR(MAX) = ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_RosterApproval_Create')), N'');
-/* script 102's bodies are known by words inside them (a header comment may not have travelled with them) */
-IF NOT (@MonthGet LIKE N'%script 125%'
-        OR (@MonthGet LIKE N'%LastApprovedAt%' AND @MonthGet LIKE N'%ChangedSinceApproval%' AND @MonthGet LIKE N'%rm.RederivedAt%'
-            AND @MonthGet LIKE N'%ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC%'))
-   OR (SELECT STRING_AGG(name, N',') WITHIN GROUP (ORDER BY parameter_id) FROM sys.parameters
-       WHERE object_id = OBJECT_ID('attendance.usp_RosterMonth_Get')) <> N'@BranchId,@MonthDate,@CallerUserId'
-    SET @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END,
-                          N'attendance.usp_RosterMonth_Get (not script 102''s version)');
-IF NOT (@Create LIKE N'%script 125%'
-        OR (@Create LIKE N'%102 (WF-7)%' AND @Create LIKE N'%sp_getapplock%'
-            AND @Create LIKE N'%ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC%'))
-   OR (SELECT STRING_AGG(name, N',') WITHIN GROUP (ORDER BY parameter_id) FROM sys.parameters
-       WHERE object_id = OBJECT_ID('workflow.usp_RosterApproval_Create')) <> N'@EmployeeId,@RaisedByUserId,@BranchId,@MonthDate,@Title'
-    SET @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END,
-                          N'workflow.usp_RosterApproval_Create (not script 102''s version)');
+/* the edits of section 12: the procedure, the statement the block goes after, what the block reads, its parameters */
+DECLARE @edit TABLE (Name NVARCHAR(128) NOT NULL, Anchor NVARCHAR(400) NOT NULL, Needs NVARCHAR(200) NOT NULL, Params NVARCHAR(400) NOT NULL);
+INSERT INTO @edit (Name, Anchor, Needs, Params) VALUES
+    (N'attendance.usp_RosterMonth_Get', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
+     N'@BranchId,@MonthDate,@CallerUserId'),
+    (N'workflow.usp_RosterApproval_Create', N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', N'DECLARE @ApprovedAt DATETIME2',
+     N'@EmployeeId,@RaisedByUserId,@BranchId,@MonthDate,@Title'),
+    (N'workflow.usp_Reversal_UndoEffects', N'WHERE BranchId = @RaBranch AND MonthDate = @RaMonth;', N'UPDATE attendance.ROSTER_MONTH',
+     N'@RequestInstanceId');
+SELECT @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END,
+                         STRING_AGG(CONCAT(x.Name, N' (not the version script 125 knows)'), N', '))
+FROM (SELECT e.Name
+      FROM @edit e
+      CROSS APPLY (SELECT ISNULL(OBJECT_DEFINITION(OBJECT_ID(e.Name)), N'') AS Def) d
+      WHERE d.Def NOT LIKE N'%script 125 (rebuild approval)%'
+        AND (   (DATALENGTH(d.Def) - DATALENGTH(REPLACE(d.Def, e.Anchor, N''))) / DATALENGTH(e.Anchor) <> 1
+             OR CHARINDEX(e.Needs, d.Def) = 0
+             OR CHARINDEX(e.Needs, d.Def) > CHARINDEX(e.Anchor, d.Def)
+             OR ISNULL((SELECT STRING_AGG(name, N',') WITHIN GROUP (ORDER BY parameter_id) FROM sys.parameters
+                        WHERE object_id = OBJECT_ID(e.Name)), N'') <> e.Params)) x
+HAVING COUNT(*) > 0;
 
 IF NULLIF(@foreign, N'') IS NOT NULL
 BEGIN
-    RAISERROR('125_roster_rebuild_from_attendance.sql: this database has object(s) this script would replace that are not the ones it knows: %s. Nothing was applied; tell the developer.', 16, 1, @foreign);
+    RAISERROR('125_roster_rebuild_from_attendance.sql: this database has object(s) this script would replace or edit that are not the ones it knows: %s. Nothing was applied; tell the developer.', 16, 1, @foreign);
     SET NOEXEC ON;
 END
 GO
@@ -189,9 +223,15 @@ BEGIN
         AnomaliesExcused   INT           NULL,
         LateEarlyLeft      INT           NULL,
         MissingPunchesLeft INT           NULL,
-        FinishError        NVARCHAR(400) NULL
+        FinishError        NVARCHAR(400) NULL,
+        DaysToCheck        INT           NULL                   -- days the attendance places punches on differently from the plan
     );
     PRINT 'table attendance.ROSTER_REBUILD created';
+END
+IF COL_LENGTH('attendance.ROSTER_REBUILD', 'DaysToCheck') IS NULL
+BEGIN
+    ALTER TABLE attendance.ROSTER_REBUILD ADD DaysToCheck INT NULL;
+    PRINT 'column attendance.ROSTER_REBUILD.DaysToCheck added';
 END
 IF OBJECT_ID('attendance.ROSTER_REBUILD_BRANCH') IS NULL
 BEGIN
@@ -393,6 +433,14 @@ BEGIN
     INSERT INTO @bs (BranchId, ShiftId)
     SELECT DISTINCT b.BranchId, s.ShiftId FROM @br b CROSS APPLY attendance.fn_RosterRebuild_BranchShifts(b.BranchId, @From) s;
 
+    /* rule D5's last fallback: the branch's first shift (its earliest start) */
+    DECLARE @bf TABLE (BranchId INT PRIMARY KEY, ShiftId INT NOT NULL);
+    INSERT INTO @bf (BranchId, ShiftId)
+    SELECT x.BranchId, x.ShiftId
+    FROM (SELECT bs.BranchId, bs.ShiftId, ROW_NUMBER() OVER (PARTITION BY bs.BranchId ORDER BY h.StartTime, bs.ShiftId) AS rn
+          FROM @bs bs CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @From) h) x
+    WHERE x.rn = 1;
+
     DECLARE @days TABLE (D DATE PRIMARY KEY);
     DECLARE @Cal DATE = @From;
     WHILE @Cal <= @To BEGIN INSERT INTO @days (D) VALUES (@Cal); SET @Cal = DATEADD(DAY, 1, @Cal); END
@@ -409,79 +457,8 @@ BEGIN
       AND x.BranchId IN (SELECT BranchId FROM @br);
     IF NOT EXISTS (SELECT 1 FROM @plan) RETURN;
 
-    /* the punches: every device punch of these people from the 1st to the morning after the last day */
-    DECLARE @p TABLE (EmployeeId INT NOT NULL, RawLogId BIGINT NOT NULL, T DATETIME2 NOT NULL, CalDay DATE NOT NULL,
-                      Kept BIT NOT NULL DEFAULT 1, Assigned DATE NULL, PRIMARY KEY (EmployeeId, T, RawLogId));
-    INSERT INTO @p (EmployeeId, RawLogId, T, CalDay)
-    SELECT r.EmployeeId, r.RawLogId, r.PunchTimeUtc, CAST(r.PunchTimeUtc AS DATE)
-    FROM attendance.RAW_DEVICE_LOG r
-    WHERE r.EmployeeId IN (SELECT DISTINCT EmployeeId FROM @plan)
-      AND r.PunchTimeUtc >= CAST(@From AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 2, @To) AS DATETIME2);
-
-    /* a repeat inside the debounce window counts once (as the day rule keeps only the first press of a group) */
-    UPDATE p SET Kept = CASE WHEN x.Prev IS NULL OR DATEDIFF(SECOND, x.Prev, p.T) > @DebounceSec THEN 1 ELSE 0 END
-    FROM @p p
-    JOIN (SELECT EmployeeId, RawLogId, T, LAG(T) OVER (PARTITION BY EmployeeId ORDER BY T, RawLogId) AS Prev FROM @p) x
-      ON x.EmployeeId = p.EmployeeId AND x.RawLogId = p.RawLogId AND x.T = p.T;
-
-    /* the small hours of the 1st that belong to the last night of the month before (outside the plan) */
-    UPDATE @p SET Assigned = DATEADD(DAY, -1, @From)
-    WHERE CalDay = @From AND attendance.fn_AttributedWorkDate(EmployeeId, T) < @From;
-
-    /* day by day: the day's first free punch picks its shift; an overnight shift takes the small hours of the next day */
-    DECLARE @w TABLE (WorkDate DATE NOT NULL, EmployeeId INT NOT NULL, BranchId INT NOT NULL, FirstCand DATETIME2 NULL,
-                      SugShiftId INT NULL, SugEnd DATETIME2 NULL, SugCrosses BIT NULL, PRIMARY KEY (WorkDate, EmployeeId));
-    INSERT INTO @w (WorkDate, EmployeeId, BranchId) SELECT WorkDate, EmployeeId, BranchId FROM @plan;
-
-    DECLARE @D DATE = @From, @Next DATE;
-    WHILE @D <= @To
-    BEGIN
-        SET @Next = DATEADD(DAY, 1, @D);
-
-        UPDATE w SET FirstCand = (SELECT MIN(p.T) FROM @p p
-                                  WHERE p.EmployeeId = w.EmployeeId AND p.CalDay = @D AND p.Assigned IS NULL AND p.Kept = 1)
-        FROM @w w WHERE w.WorkDate = @D;
-
-        UPDATE w SET SugShiftId = s.ShiftId, SugEnd = s.EndAt, SugCrosses = s.Crosses
-        FROM @w w
-        CROSS APPLY (SELECT TOP 1 bs.ShiftId, h.CrossesMidnight AS Crosses,
-                            DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.EndTime)
-                                            + CASE WHEN h.CrossesMidnight = 1 THEN 1440 ELSE 0 END, CAST(@D AS DATETIME2)) AS EndAt
-                     FROM @bs bs
-                     CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @D) h
-                     WHERE bs.BranchId = w.BranchId AND h.StandardMinutes > 0
-                     ORDER BY ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@D AS DATETIME2)), w.FirstCand)),
-                              h.StandardMinutes DESC, bs.ShiftId) s
-        WHERE w.WorkDate = @D AND w.FirstCand IS NOT NULL;
-
-        UPDATE p SET Assigned = @D
-        FROM @p p
-        WHERE p.CalDay = @D AND p.Assigned IS NULL
-          AND EXISTS (SELECT 1 FROM @w w WHERE w.WorkDate = @D AND w.EmployeeId = p.EmployeeId);
-
-        UPDATE p SET Assigned = @D
-        FROM @p p
-        JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = p.EmployeeId AND w.SugCrosses = 1
-        WHERE p.CalDay = @Next AND p.Assigned IS NULL
-          AND p.T <= DATEADD(HOUR, @Hours, w.SugEnd)
-          AND (p.T <= w.SugEnd
-               OR DATEDIFF(MINUTE, w.SugEnd, p.T) <= ISNULL((
-                      SELECT TOP 1 x.Dist
-                      FROM (SELECT ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@Next AS DATETIME2)), p.T)) AS Dist
-                            FROM @bs bs CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @Next) h
-                            WHERE bs.BranchId = w.BranchId) x
-                      ORDER BY x.Dist), 2147483647));
-
-        SET @D = @Next;
-    END
-
-    UPDATE pl SET PunchCount = x.C, FirstPunch = x.F, LastPunch = x.L, SuggestedShiftId = w.SugShiftId
-    FROM @plan pl
-    JOIN @w w ON w.WorkDate = pl.WorkDate AND w.EmployeeId = pl.EmployeeId
-    CROSS APPLY (SELECT COUNT(*) AS C, MIN(p.T) AS F, MAX(p.T) AS L FROM @p p
-                 WHERE p.EmployeeId = pl.EmployeeId AND p.Assigned = pl.WorkDate AND p.Kept = 1) x;
-
-    /* the day as it stands */
+    /* ---- the day as it stands, and what keeps a day as it is (read BEFORE the punches: a day left alone keeps its
+            row, and that row - not a suggestion - is what the overnight rule reads once the roster is saved) ---- */
     UPDATE pl SET CurExists = 1, CurIsRestDay = sa.IsRestDay, CurShiftId = CASE WHEN sa.IsRestDay = 1 THEN NULL ELSE sa.ShiftId END
     FROM @plan pl JOIN attendance.SHIFT_ASSIGNMENT sa ON sa.EmployeeId = pl.EmployeeId AND sa.WorkDate = pl.WorkDate;
 
@@ -501,9 +478,12 @@ BEGIN
         Paid = payroll.fn_IsPeriodPaid(pl.EmployeeId, pl.WorkDate),
         Pinned = CASE WHEN EXISTS (SELECT 1 FROM attendance.ROSTER_CELL c
                                    WHERE c.EmployeeId = pl.EmployeeId AND c.WorkDate = pl.WorkDate AND c.IsPinned = 1) THEN 1 ELSE 0 END,
+        /* a person's own decision; a decision an earlier rebuild filed for a day it added is not one (the day is
+           simply worked out again from its punches) */
         Decided = CASE WHEN pl.CurExists = 1 AND EXISTS (
                            SELECT 1 FROM attendance.UNROSTERED_DAY_DECISION u
                            WHERE u.EmployeeId = pl.EmployeeId AND u.WorkDate = pl.WorkDate AND u.IsCurrent = 1
+                             AND ISNULL(u.Note, N'') NOT LIKE N'Roster rebuilt from attendance (#%'
                              AND ((u.Decision = 'Shift' AND pl.CurIsRestDay = 0 AND u.ShiftId = pl.CurShiftId)
                                   OR (u.Decision = 'RestDay' AND pl.CurIsRestDay = 1))) THEN 1 ELSE 0 END
     FROM @plan pl;
@@ -514,6 +494,172 @@ BEGIN
         UPDATE pl SET Dismissed = 1
         FROM @plan pl
         JOIN attendance.fn_UnrosteredDays(@From, @To) u ON u.EmployeeId = pl.EmployeeId AND u.WorkDate = pl.WorkDate AND u.IsDismissed = 1;
+
+    /* ---- the punches: every device punch of these people from the day before the 1st to the morning after the last day ---- */
+    DECLARE @p TABLE (EmployeeId INT NOT NULL, RawLogId BIGINT NOT NULL, T DATETIME2 NOT NULL, CalDay DATE NOT NULL,
+                      Kept BIT NOT NULL DEFAULT 1, Assigned DATE NULL, PRIMARY KEY (EmployeeId, T, RawLogId));
+    INSERT INTO @p (EmployeeId, RawLogId, T, CalDay)
+    SELECT r.EmployeeId, r.RawLogId, r.PunchTimeUtc, CAST(r.PunchTimeUtc AS DATE)
+    FROM attendance.RAW_DEVICE_LOG r
+    WHERE r.EmployeeId IN (SELECT DISTINCT EmployeeId FROM @plan)
+      AND r.PunchTimeUtc >= CAST(DATEADD(DAY, -1, @From) AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 2, @To) AS DATETIME2);
+
+    /* a repeat inside the debounce window counts once (as the day rule keeps only the first press of a group) */
+    UPDATE p SET Kept = CASE WHEN x.Prev IS NULL OR DATEDIFF(SECOND, x.Prev, p.T) > @DebounceSec THEN 1 ELSE 0 END
+    FROM @p p
+    JOIN (SELECT EmployeeId, RawLogId, T, LAG(T) OVER (PARTITION BY EmployeeId ORDER BY T, RawLogId) AS Prev FROM @p) x
+      ON x.EmployeeId = p.EmployeeId AND x.RawLogId = p.RawLogId AND x.T = p.T;
+
+    /* ---- which day each punch belongs to: attendance.fn_AttributedWorkDate's rule, applied to the roster AS REBUILT.
+       A punch of day N belongs to day N-1 when N-1's saved row is a shift that runs past midnight (attendance.SHIFT's
+       hours, as that function reads them), the punch is within @Hours of that shift's end, and N's own saved shift
+       does not keep it (a punch at or after N's start is N's; before it, N keeps a punch nearer its start than the
+       night's end). Every person of the plan has a row here for every day from the day before the 1st to the day
+       after the last. What the saved row will be:
+         Kept = 1        the row does not follow the punches: a day left alone keeps its row (paid, manual, pinned,
+                         dismissed, decided), approved leave keeps or gets a working row (its own, else the branch's
+                         first shift), a day outside the plan (another branch, before the hire, the day before the 1st,
+                         the day after the last) keeps its row - PunchedShiftId (with punches), EmptyShiftId (without);
+         Kept = 0        with punches: the branch's shift starting nearest the day's first punch (the suggestion);
+                         without: EmptyShiftId (a holiday keeps its row, a half-day leave gets a working row, any
+                         other day becomes a rest day: none).
+       N's own shift depends on which of the small-hours punches stay with it, so every split is tried (the night takes
+       the first K of them) and only a split that agrees with itself is kept: the rule, run against the shift N gets
+       with that split, gives the night exactly those K punches. Among those: the fewest one-punch days, then N's first
+       punch nearest its shift's start, then the smallest K. (Approved leave reads its own shift or the branch's first
+       one here; rule D5 may give it the shift the person worked most - attendance.fn_RosterRebuild_AttributionGaps
+       checks the saved month against the function itself afterwards.) ---- */
+    DECLARE @w TABLE (WorkDate DATE NOT NULL, EmployeeId INT NOT NULL, BranchId INT NULL, Kept BIT NOT NULL,
+                      PunchedShiftId INT NULL, EmptyShiftId INT NULL, FirstCand DATETIME2 NULL, SugShiftId INT NULL,
+                      AttrShiftId INT NULL, AttrEnd DATETIME2 NULL, PRIMARY KEY (WorkDate, EmployeeId));
+    INSERT INTO @w (WorkDate, EmployeeId, BranchId, Kept, PunchedShiftId, EmptyShiftId)
+    SELECT pl.WorkDate, pl.EmployeeId, pl.BranchId,
+           CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 OR pl.OnLeave = 1 THEN 1 ELSE 0 END,
+           CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 THEN c.Cur
+                WHEN pl.OnLeave = 1 THEN COALESCE(c.Cur, bf.ShiftId) END,
+           CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 OR pl.Holiday = 1 THEN c.Cur
+                WHEN pl.OnLeave = 1 OR pl.HalfDayLeave = 1 THEN COALESCE(c.Cur, bf.ShiftId) END
+    FROM @plan pl
+    LEFT JOIN @bf bf ON bf.BranchId = pl.BranchId
+    CROSS APPLY (SELECT CASE WHEN pl.CurExists = 1 AND pl.CurIsRestDay = 0 THEN pl.CurShiftId END AS Cur) c;
+
+    INSERT INTO @w (WorkDate, EmployeeId, BranchId, Kept, PunchedShiftId, EmptyShiftId)
+    SELECT d.D, e.EmployeeId, NULL, 1, s.ShiftId, s.ShiftId
+    FROM (SELECT DISTINCT EmployeeId FROM @plan) e
+    CROSS JOIN (SELECT DATEADD(DAY, -1, @From) AS D UNION SELECT D FROM @days UNION SELECT DATEADD(DAY, 1, @To)) d
+    OUTER APPLY (SELECT CASE WHEN sa.IsRestDay = 0 THEN sa.ShiftId END AS ShiftId FROM attendance.SHIFT_ASSIGNMENT sa
+                 WHERE sa.EmployeeId = e.EmployeeId AND sa.WorkDate = d.D) s
+    WHERE NOT EXISTS (SELECT 1 FROM @plan pl WHERE pl.EmployeeId = e.EmployeeId AND pl.WorkDate = d.D);
+
+    DECLARE @wp TABLE (EmployeeId INT NOT NULL, Seq INT NOT NULL, T DATETIME2 NOT NULL, PRIMARY KEY (EmployeeId, Seq));
+    DECLARE @k TABLE (EmployeeId INT NOT NULL, K INT NOT NULL, N INT NOT NULL, F DATETIME2 NULL, R INT NOT NULL, Own INT NOT NULL,
+                      ShiftId INT NULL, TS DATETIME2 NULL, Ok BIT NOT NULL DEFAULT 0, Ones INT NOT NULL DEFAULT 0,
+                      Dist INT NOT NULL DEFAULT 0, PRIMARY KEY (EmployeeId, K));
+
+    DECLARE @D DATE = DATEADD(DAY, -1, @From), @Next DATE;
+    WHILE @D <= @To
+    BEGIN
+        SET @Next = DATEADD(DAY, 1, @D);
+
+        /* the day's first punch still free, and the branch's shift that starts nearest it */
+        UPDATE w SET FirstCand = (SELECT MIN(p.T) FROM @p p
+                                  WHERE p.EmployeeId = w.EmployeeId AND p.CalDay = @D AND p.Assigned IS NULL AND p.Kept = 1)
+        FROM @w w WHERE w.WorkDate = @D;
+
+        UPDATE w SET SugShiftId = s.ShiftId
+        FROM @w w
+        CROSS APPLY (SELECT TOP 1 bs.ShiftId
+                     FROM @bs bs
+                     CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @D) h
+                     WHERE bs.BranchId = w.BranchId AND h.StandardMinutes > 0
+                     ORDER BY ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@D AS DATETIME2)), w.FirstCand)),
+                              h.StandardMinutes DESC, bs.ShiftId) s
+        WHERE w.WorkDate = @D AND w.FirstCand IS NOT NULL AND w.BranchId IS NOT NULL;
+
+        /* the day keeps the punches still free on its own date */
+        UPDATE p SET Assigned = @D FROM @p p WHERE p.CalDay = @D AND p.Assigned IS NULL;
+
+        /* the row the day will be saved with, and the end of its shift when that runs past midnight */
+        UPDATE w SET AttrShiftId = CASE WHEN w.FirstCand IS NULL THEN w.EmptyShiftId
+                                        WHEN w.Kept = 1 THEN w.PunchedShiftId ELSE w.SugShiftId END
+        FROM @w w WHERE w.WorkDate = @D;
+        UPDATE w SET AttrEnd = DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime), CAST(@Next AS DATETIME2))
+        FROM @w w JOIN attendance.SHIFT s ON s.ShiftId = w.AttrShiftId AND s.CrossesMidnight = 1
+        WHERE w.WorkDate = @D;
+
+        /* a night: the small hours of the next day it may take (kept punches within @Hours of its end) */
+        DELETE FROM @wp;
+        INSERT INTO @wp (EmployeeId, Seq, T)
+        SELECT p.EmployeeId, ROW_NUMBER() OVER (PARTITION BY p.EmployeeId ORDER BY p.T, p.RawLogId), p.T
+        FROM @p p
+        JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = p.EmployeeId AND w.AttrEnd IS NOT NULL
+        WHERE p.CalDay = @Next AND p.Assigned IS NULL AND p.Kept = 1 AND p.T <= DATEADD(HOUR, @Hours, w.AttrEnd);
+
+        IF EXISTS (SELECT 1 FROM @wp)
+        BEGIN
+            /* each split K (the night takes the first K): the next day's first punch, its punches left, the night's own */
+            DELETE FROM @k;
+            INSERT INTO @k (EmployeeId, K, N, F, R, Own)
+            SELECT w.EmployeeId, v.K, c.N,
+                   CASE WHEN v.K < c.N THEN (SELECT x.T FROM @wp x WHERE x.EmployeeId = w.EmployeeId AND x.Seq = v.K + 1) ELSE r.FirstAfter END,
+                   r.Cnt, o.Cnt
+            FROM @w w
+            CROSS APPLY (SELECT COUNT(*) AS N FROM @wp x WHERE x.EmployeeId = w.EmployeeId) c
+            CROSS APPLY (SELECT 0 AS K UNION ALL SELECT x.Seq FROM @wp x WHERE x.EmployeeId = w.EmployeeId) v
+            CROSS APPLY (SELECT MIN(p.T) AS FirstAfter, COUNT(*) AS Cnt FROM @p p
+                         WHERE p.EmployeeId = w.EmployeeId AND p.CalDay = @Next AND p.Assigned IS NULL AND p.Kept = 1
+                           AND p.T > DATEADD(HOUR, @Hours, w.AttrEnd)) r
+            CROSS APPLY (SELECT COUNT(*) AS Cnt FROM @p p WHERE p.EmployeeId = w.EmployeeId AND p.Assigned = @D AND p.Kept = 1) o
+            WHERE w.WorkDate = @D AND c.N > 0;
+
+            /* the shift the next day is saved with under that split, and its start (attendance.SHIFT, as the function reads it) */
+            UPDATE k SET ShiftId = CASE WHEN k.F IS NULL THEN nx.EmptyShiftId WHEN nx.Kept = 1 THEN nx.PunchedShiftId ELSE sg.ShiftId END
+            FROM @k k
+            JOIN @w nx ON nx.WorkDate = @Next AND nx.EmployeeId = k.EmployeeId
+            OUTER APPLY (SELECT TOP 1 bs.ShiftId
+                         FROM @bs bs
+                         CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @Next) h
+                         WHERE k.F IS NOT NULL AND nx.Kept = 0 AND bs.BranchId = nx.BranchId AND h.StandardMinutes > 0
+                         ORDER BY ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@Next AS DATETIME2)), k.F)),
+                                  h.StandardMinutes DESC, bs.ShiftId) sg;
+            UPDATE k SET TS = DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.StartTime), CAST(@Next AS DATETIME2))
+            FROM @k k JOIN attendance.SHIFT s ON s.ShiftId = k.ShiftId;
+
+            /* the split agrees with itself when the rule, against that shift, takes punch K and leaves punch K+1 */
+            UPDATE k SET
+                Ok = CASE WHEN (k.K = 0 OR k.TS IS NULL
+                                OR (a.T < k.TS AND (a.T <= w.AttrEnd OR DATEDIFF(SECOND, a.T, k.TS) >= DATEDIFF(SECOND, w.AttrEnd, a.T))))
+                           AND (k.K = k.N OR NOT (k.TS IS NULL
+                                OR (b.T < k.TS AND (b.T <= w.AttrEnd OR DATEDIFF(SECOND, b.T, k.TS) >= DATEDIFF(SECOND, w.AttrEnd, b.T)))))
+                          THEN 1 ELSE 0 END,
+                Ones = CASE WHEN k.Own + k.K = 1 THEN 1 ELSE 0 END + CASE WHEN k.N - k.K + k.R = 1 THEN 1 ELSE 0 END,
+                Dist = CASE WHEN k.F IS NULL OR k.TS IS NULL THEN 0 ELSE ABS(DATEDIFF(MINUTE, k.F, k.TS)) END
+            FROM @k k
+            JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = k.EmployeeId
+            LEFT JOIN @wp a ON a.EmployeeId = k.EmployeeId AND a.Seq = k.K
+            LEFT JOIN @wp b ON b.EmployeeId = k.EmployeeId AND b.Seq = k.K + 1;
+
+            /* the night takes its punches (the repeats of the last one too); no split agreeing with itself: none */
+            UPDATE p SET Assigned = @D
+            FROM @p p
+            JOIN (SELECT x.EmployeeId, x.K
+                  FROM (SELECT EmployeeId, K, ROW_NUMBER() OVER (PARTITION BY EmployeeId ORDER BY Ones, Dist, K) AS rn
+                        FROM @k WHERE Ok = 1) x
+                  WHERE x.rn = 1 AND x.K > 0) ch ON ch.EmployeeId = p.EmployeeId
+            JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = p.EmployeeId
+            LEFT JOIN @wp b ON b.EmployeeId = ch.EmployeeId AND b.Seq = ch.K + 1
+            WHERE p.CalDay = @Next AND p.Assigned IS NULL AND p.T <= DATEADD(HOUR, @Hours, w.AttrEnd)
+              AND (b.T IS NULL OR p.T < b.T);
+        END
+
+        SET @D = @Next;
+    END
+
+    UPDATE pl SET PunchCount = x.C, FirstPunch = x.F, LastPunch = x.L, SuggestedShiftId = w.SugShiftId
+    FROM @plan pl
+    JOIN @w w ON w.WorkDate = pl.WorkDate AND w.EmployeeId = pl.EmployeeId
+    CROSS APPLY (SELECT COUNT(*) AS C, MIN(p.T) AS F, MAX(p.T) AS L FROM @p p
+                 WHERE p.EmployeeId = pl.EmployeeId AND p.Assigned = pl.WorkDate AND p.Kept = 1) x;
 
     /* a one-punch day keeps what an earlier rebuild set for it, while nothing moved since (same punch, same row) */
     UPDATE pl SET PrevChoice = 1
@@ -526,7 +672,7 @@ BEGIN
       AND rd.Reason = 'OnePunch' AND rd.PunchCount = 1 AND rd.FirstPunch = pl.FirstPunch
       AND rd.AfterIsRestDay = pl.CurIsRestDay AND ISNULL(rd.AfterShiftId, -1) = ISNULL(pl.CurShiftId, -1);
 
-    /* rule D5's fallbacks: the shift the person worked most that month, then the branch's first shift */
+    /* rule D5's other fallback: the shift the person worked most that month */
     DECLARE @mw TABLE (EmployeeId INT PRIMARY KEY, ShiftId INT NOT NULL);
     INSERT INTO @mw (EmployeeId, ShiftId)
     SELECT x.EmployeeId, x.ShiftId
@@ -535,13 +681,6 @@ BEGIN
           FROM @plan WHERE PunchCount >= 2 AND SuggestedShiftId IS NOT NULL
           GROUP BY EmployeeId, SuggestedShiftId) x
     WHERE x.rn = 1;
-    DECLARE @bf TABLE (BranchId INT PRIMARY KEY, ShiftId INT NOT NULL);
-    INSERT INTO @bf (BranchId, ShiftId)
-    SELECT x.BranchId, x.ShiftId
-    FROM (SELECT bs.BranchId, bs.ShiftId, ROW_NUMBER() OVER (PARTITION BY bs.BranchId ORDER BY h.StartTime, bs.ShiftId) AS rn
-          FROM @bs bs CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @From) h) x
-    WHERE x.rn = 1;
-
     /* ---- what each day becomes, in this order ---- */
     UPDATE @plan SET LeftAlone = 1,
         Reason = CASE WHEN Paid = 1 THEN 'Paid' WHEN IsManual = 1 THEN 'Manual' WHEN Pinned = 1 THEN 'Pinned'
@@ -822,6 +961,14 @@ BEGIN
                                     WHERE NOT EXISTS (SELECT 1 FROM #rb125_plan p WHERE p.EmployeeId = c.EmployeeId AND p.WorkDate = c.WorkDate AND p.NeedsConfirm = 1))
         SET @Refusal = N'A shift can only be chosen for a day with one punch.';
 
+    /* a chosen shift is one of the shifts the branch's days may take (the picker lists only those) */
+    IF @Refusal IS NULL AND EXISTS (SELECT 1 FROM #choice c
+                                    JOIN #rb125_plan p ON p.EmployeeId = c.EmployeeId AND p.WorkDate = c.WorkDate
+                                    WHERE c.IsRestDay = 0
+                                      AND NOT EXISTS (SELECT 1 FROM attendance.fn_RosterRebuild_BranchShifts(p.BranchId, @MonthDate) bs
+                                                      WHERE bs.ShiftId = c.ShiftId))
+        SET @Refusal = N'Choose one of the branch''s shifts or a rest day for each day with one punch.';
+
     IF @Refusal IS NOT NULL
     BEGIN
         IF @OuterTran > 0 AND XACT_STATE() = 1 BEGIN ROLLBACK TRAN rb125_commit; COMMIT TRAN; END
@@ -863,16 +1010,35 @@ BEGIN
     JOIN #rb125_plan p ON p.EmployeeId = u.EmployeeId AND p.WorkDate = u.WorkDate AND p.Changed = 1 AND p.CurExists = 0;
 
     /* the roster rows (the guard of the roster writers is not called: the open-request and approved-past locks are
-       what this owner action skips; the branch scope, the paid days and the open requests are checked above) */
+       what this owner action skips; the branch scope, the paid days and the open requests are checked above). The
+       other roster writers do not take the app locks above, so a row is written only while it still holds what the
+       plan read, and a day the plan saw empty only while it still is: an edit made meanwhile refuses the commit (as a
+       plan that moved does) instead of being overwritten, or failing on the unique key. */
+    DECLARE @WantUpd INT = (SELECT COUNT(*) FROM #rb125_plan WHERE Changed = 1 AND CurExists = 1);
+    DECLARE @WantIns INT = (SELECT COUNT(*) FROM #rb125_plan WHERE Changed = 1 AND CurExists = 0);
+    DECLARE @Upd INT, @Ins INT;
     UPDATE sa SET ShiftId = p.NewShiftId, IsRestDay = p.NewIsRestDay, ModifiedUtc = SYSUTCDATETIME()
     FROM attendance.SHIFT_ASSIGNMENT sa
     JOIN #rb125_plan p ON p.EmployeeId = sa.EmployeeId AND p.WorkDate = sa.WorkDate
-    WHERE p.Changed = 1 AND p.CurExists = 1;
+    WHERE p.Changed = 1 AND p.CurExists = 1
+      AND sa.IsRestDay = p.CurIsRestDay AND (p.CurIsRestDay = 1 OR sa.ShiftId = p.CurShiftId);
+    SET @Upd = @@ROWCOUNT;
 
     INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay, ModifiedUtc)
     SELECT p.EmployeeId, p.NewShiftId, p.WorkDate, p.NewIsRestDay, SYSUTCDATETIME()
     FROM #rb125_plan p
-    WHERE p.Changed = 1 AND p.CurExists = 0;
+    WHERE p.Changed = 1 AND p.CurExists = 0
+      AND NOT EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT x WITH (UPDLOCK, HOLDLOCK)
+                      WHERE x.EmployeeId = p.EmployeeId AND x.WorkDate = p.WorkDate);
+    SET @Ins = @@ROWCOUNT;
+
+    IF @Upd <> @WantUpd OR @Ins <> @WantIns
+    BEGIN
+        IF @OuterTran > 0 AND XACT_STATE() = 1 BEGIN ROLLBACK TRAN rb125_commit; COMMIT TRAN; END
+        ELSE IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+        RAISERROR('The roster or the attendance changed since the preview was opened. Open the preview again.', 16, 1);
+        RETURN 1;
+    END
 
     /* the log: every day changed, and every one-punch day a person confirmed */
     INSERT INTO attendance.ROSTER_REBUILD_DAY
@@ -942,308 +1108,139 @@ BEGIN
     RETURN 0;
 END;
 GO
-/* ---------------------------------------------------------------- 9. two reads of "changed since approval" */
-/* Script 102's bodies, word for word, with one change each, marked "script 125": the approval a month is measured
-   against is the LATER of the latest approved roster request and the month's own approval (ROSTER_MONTH.ApprovedAt
-   while the month is Approved). They are equal whenever a request approved the month; the month's own is later only
-   after an approval recorded without a request (the owner's, when the roster was rebuilt from attendance). Before,
-   the month's own approval was read only when no request had ever approved the month. */
-
-/* ---------------------------------------------------------------- 7. where a month stands */
-/* 102 (ROS-14): @CallerUserId - EMP_VIEW_ALL or the branch's manager.
-   102 (ROS-7): the approval the month is measured against is the latest APPROVED request's (ROSTER_MONTH.ApprovedAt
-   only for a month approved without a request). It used to be the LATEST request's: once a re-submission was
-   rejected the month read "not changed since approval" while it still differed from what was signed, and Submit
-   stayed off for good.
-   - script 125: the approval measured against is the later of that request and the month's own approval. */
-CREATE OR ALTER PROCEDURE [attendance].[usp_RosterMonth_Get]
-    @BranchId INT, @MonthDate DATE,
-    @CallerUserId INT = NULL
+/* ---------------------------------------------------------------- 9. the owner's approval survives a reversal */
+CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_KeepApproval
+    @BranchId  INT,
+    @MonthDate DATE
 AS
 BEGIN
+    /* script 125. Called by workflow.usp_Reversal_UndoEffects (its roster arm, patched by this script) right after it
+       set a month back to the approval that still stands among the REQUESTS, or to PendingApproval when none does.
+       The owner's approval recorded when the roster was rebuilt from attendance (attendance.ROSTER_REBUILD_BRANCH,
+       Approved = 1) stands like an approved request: when it is later than what the month now reads, or the month
+       no longer reads Approved, the month is Approved on it again. The header keeps pointing at the request taken back
+       (in flight again), as the reversal leaves it. No result set. */
     SET NOCOUNT ON;
-    DECLARE @SeesAll BIT, @CallerEmp INT;
-    SELECT @SeesAll = SeesAll, @CallerEmp = CallerEmployeeId FROM hr.fn_CallerScope(@CallerUserId);
-    IF @SeesAll = 0 AND NOT EXISTS (SELECT 1 FROM hr.BRANCH WHERE BranchId = @BranchId AND ManagerEmployeeId = @CallerEmp)
-    BEGIN RAISERROR('You can only plan rosters for the branches you manage.', 16, 1); RETURN 1; END
-
     SET @MonthDate = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
-    DECLARE @NextMonth DATE = DATEADD(MONTH, 1, @MonthDate);
-
-    DECLARE @OpenRid INT, @OpenStatus VARCHAR(20);
-    SELECT TOP 1 @OpenRid = ri.RequestInstanceId, @OpenStatus = ri.[Status]
-    FROM workflow.ROSTER_APPROVAL ra
-    JOIN workflow.REQUEST_INSTANCE ri ON ri.RequestInstanceId = ra.RequestInstanceId
-    WHERE ra.BranchId = @BranchId AND ra.MonthDate = @MonthDate
-      AND ri.[Status] IN ('Draft', 'Pending', 'OnHold')
-    ORDER BY ri.RequestInstanceId DESC;
-
-    DECLARE @ApprovedAt DATETIME2 = (
-        SELECT TOP 1 ri.ClosedAt
-        FROM workflow.ROSTER_APPROVAL ra
-        JOIN workflow.REQUEST_INSTANCE ri ON ri.RequestInstanceId = ra.RequestInstanceId
-        WHERE ra.BranchId = @BranchId AND ra.MonthDate = @MonthDate AND ri.[Status] = 'Approved'
-        ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);
-    /* script 125: the month's own approval counts when it is the later one (an approval recorded without a request) */
-    DECLARE @MonthApprovedAt DATETIME2 = (SELECT ApprovedAt FROM attendance.ROSTER_MONTH
-                                          WHERE BranchId = @BranchId AND MonthDate = @MonthDate AND [Status] = 'Approved');
-    IF @ApprovedAt IS NULL OR @MonthApprovedAt > @ApprovedAt
-        SET @ApprovedAt = @MonthApprovedAt;
-
-    DECLARE @LastChanged DATETIME2 = (
-        SELECT MAX(x.Utc) FROM (
-            SELECT MAX(sa.ModifiedUtc) AS Utc
-            FROM attendance.SHIFT_ASSIGNMENT sa
-            WHERE hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate) = @BranchId      -- script 85 (D7): the branch of the DAY
-              AND sa.WorkDate >= @MonthDate AND sa.WorkDate < @NextMonth
-            UNION ALL
-            SELECT LastChangedUtc FROM attendance.ROSTER_MONTH
-            WHERE BranchId = @BranchId AND MonthDate = @MonthDate) x
-        WHERE x.Utc IS NOT NULL);
-
-    SELECT rm.RosterMonthId, rm.BranchId, rm.MonthDate, rm.[Status], rm.ApprovedAt,
-           rm.RequestInstanceId, ri.[Status] AS RequestStatus,
-           @OpenRid     AS OpenRequestId,
-           @OpenStatus  AS OpenRequestStatus,
-           @ApprovedAt  AS LastApprovedAt,
-           CAST(CASE WHEN @ApprovedAt IS NULL THEN 0
-                     WHEN @LastChanged > @ApprovedAt THEN 1 ELSE 0 END AS BIT) AS ChangedSinceApproval,
-           @LastChanged AS LastChangedUtc,
-           rm.RederivedAt                                   -- 102: when attendance was last derived again for the month
-    FROM attendance.ROSTER_MONTH rm
-    LEFT JOIN workflow.REQUEST_INSTANCE ri ON ri.RequestInstanceId = rm.RequestInstanceId
-    WHERE rm.BranchId = @BranchId AND rm.MonthDate = @MonthDate;
+    DECLARE @At DATETIME2 = (SELECT MAX(rb.ApprovedAtUtc)
+                             FROM attendance.ROSTER_REBUILD_BRANCH rb
+                             JOIN attendance.ROSTER_REBUILD r ON r.RebuildId = rb.RebuildId
+                             WHERE rb.BranchId = @BranchId AND r.MonthDate = @MonthDate AND rb.Approved = 1);
+    IF @At IS NULL RETURN 0;
+    UPDATE attendance.ROSTER_MONTH
+    SET [Status] = 'Approved', ApprovedAt = @At
+    WHERE BranchId = @BranchId AND MonthDate = @MonthDate
+      AND ([Status] <> 'Approved' OR ApprovedAt IS NULL OR ApprovedAt < @At);
     RETURN 0;
 END;
 GO
 
-
-/* ---------------------------------------------------------------- 8. putting a month up for approval */
-/* Unchanged from 85 except:
-   - 102 (WF-7 / ROS-14): the submitter must hold EMP_VIEW_ALL or manage the branch;
-   - 102 (WF-7): the request stays filed against the submitter (RaisedBy = the caller, as before), but its
-     BranchManager steps are resolved against the ROSTER'S branch. The engine resolves "branch manager" from the
-     requester's own branch, so HR (or anybody based elsewhere) submitting a branch's month had it signed by the
-     manager of their own branch. A step the engine resolved to somebody else is pointed at the roster branch's
-     manager - pending, or skipped with the engine's own reasons when that post is vacant or is the requester - and
-     the request moves to its first step still needing a signature (approved automatically when none is left).
-     When the submitter belongs to the branch nothing changes: the engine already resolved it that way.
-   - the one-open-request rule and the changed-since check run inside the transaction, under an application lock
-     on the branch-month: two submissions at the same moment cannot both pass them;
-   - 102 (ROS-7): the approval measured against is the latest APPROVED request's.
-   - script 125: the approval measured against is the later of that request and the month's own approval. */
-CREATE OR ALTER PROCEDURE [workflow].[usp_RosterApproval_Create]
-    @EmployeeId     INT,
-    @RaisedByUserId INT,
-    @BranchId       INT,
-    @MonthDate      DATE,           -- any day; normalised to the 1st
-    @Title          NVARCHAR(150) = NULL
+/* ---------------------------------------------------------------- 10. the plan checked against the saved month */
+CREATE OR ALTER FUNCTION attendance.fn_RosterRebuild_AttributionGaps (@MonthDate DATE, @BranchId INT)
+RETURNS @gap TABLE (
+    EmployeeId   INT  NOT NULL,
+    WorkDate     DATE NOT NULL,
+    BranchId     INT  NOT NULL,
+    PlanPunches  INT  NOT NULL,     -- the punches the plan gives the day
+    SavedPunches INT  NOT NULL,     -- the punches attendance.fn_AttributedWorkDate gives it on the roster as saved now
+    PRIMARY KEY (EmployeeId, WorkDate)
+)
 AS
 BEGIN
+    /* script 125. Read-only. The plan re-implements the overnight rule of attendance.fn_AttributedWorkDate, whose
+       production text is not in the repository; this asks the function itself. Run after a rebuild was saved: every day
+       of the month (@BranchId NULL = every active branch) whose punch count in the plan differs from the punches the
+       function gives it (repeats inside PunchDebounceMinutes counted once, as both read them). Empty = the rebuilt
+       roster and the attendance worked out from it agree. */
+    DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
+    DECLARE @DebounceSec INT = 60 * ISNULL(TRY_CAST((SELECT SettingValue FROM core.SETTING WHERE SettingKey = 'PunchDebounceMinutes') AS INT), 0);
+    IF @DebounceSec < 0 SET @DebounceSec = 0;
+
+    DECLARE @pl TABLE (EmployeeId INT NOT NULL, WorkDate DATE NOT NULL, BranchId INT NOT NULL, PunchCount INT NOT NULL,
+                       PRIMARY KEY (EmployeeId, WorkDate));
+    INSERT INTO @pl (EmployeeId, WorkDate, BranchId, PunchCount)
+    SELECT EmployeeId, WorkDate, BranchId, PunchCount FROM attendance.fn_RosterRebuild_Plan(@From, @BranchId, NULL);
+    IF NOT EXISTS (SELECT 1 FROM @pl) RETURN;
+    DECLARE @To DATE = (SELECT MAX(WorkDate) FROM @pl);
+
+    DECLARE @p TABLE (EmployeeId INT NOT NULL, RawLogId BIGINT NOT NULL, T DATETIME2 NOT NULL, Kept BIT NOT NULL DEFAULT 1,
+                      WorkDate DATE NULL, PRIMARY KEY (EmployeeId, T, RawLogId));
+    INSERT INTO @p (EmployeeId, RawLogId, T)
+    SELECT r.EmployeeId, r.RawLogId, r.PunchTimeUtc
+    FROM attendance.RAW_DEVICE_LOG r
+    WHERE r.EmployeeId IN (SELECT DISTINCT EmployeeId FROM @pl)
+      AND r.PunchTimeUtc >= CAST(DATEADD(DAY, -1, @From) AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 2, @To) AS DATETIME2);
+    UPDATE p SET Kept = CASE WHEN x.Prev IS NULL OR DATEDIFF(SECOND, x.Prev, p.T) > @DebounceSec THEN 1 ELSE 0 END
+    FROM @p p
+    JOIN (SELECT EmployeeId, RawLogId, T, LAG(T) OVER (PARTITION BY EmployeeId ORDER BY T, RawLogId) AS Prev FROM @p) x
+      ON x.EmployeeId = p.EmployeeId AND x.RawLogId = p.RawLogId AND x.T = p.T;
+    UPDATE @p SET WorkDate = attendance.fn_AttributedWorkDate(EmployeeId, T) WHERE Kept = 1;
+
+    INSERT INTO @gap (EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches)
+    SELECT pl.EmployeeId, pl.WorkDate, pl.BranchId, pl.PunchCount, c.Cnt
+    FROM @pl pl
+    CROSS APPLY (SELECT COUNT(*) AS Cnt FROM @p p WHERE p.EmployeeId = pl.EmployeeId AND p.WorkDate = pl.WorkDate AND p.Kept = 1) c
+    WHERE pl.PunchCount <> c.Cnt;
+    RETURN;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_CheckAttribution
+    @MonthDate DATE,
+    @BranchId  INT = NULL
+AS
+BEGIN
+    /* script 125. Read-only, for the test VM and for support: the days of a rebuilt month where the plan and the
+       attendance place punches on different days (attendance.fn_RosterRebuild_AttributionGaps). No row = aligned. */
     SET NOCOUNT ON;
-    SET XACT_ABORT ON;
-    DECLARE @msg NVARCHAR(400);
-    SET @MonthDate = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
-    DECLARE @NextMonth DATE = DATEADD(MONTH, 1, @MonthDate);
-
-    IF NOT EXISTS (SELECT 1 FROM hr.BRANCH WHERE BranchId = @BranchId)
-    BEGIN RAISERROR('Branch not found.', 16, 1); RETURN 1; END
-
-    DECLARE @SeesAll BIT, @CallerEmp INT;
-    SELECT @SeesAll = SeesAll, @CallerEmp = CallerEmployeeId FROM hr.fn_CallerScope(@RaisedByUserId);
-    IF @SeesAll = 0 AND NOT EXISTS (SELECT 1 FROM hr.BRANCH WHERE BranchId = @BranchId AND ManagerEmployeeId = @CallerEmp)
-    BEGIN RAISERROR('You can only plan rosters for the branches you manage.', 16, 1); RETURN 1; END
-
-    IF NOT EXISTS (SELECT 1
-                   FROM attendance.SHIFT_ASSIGNMENT sa
-                   JOIN hr.EMPLOYEE e ON e.EmployeeId = sa.EmployeeId AND e.IsDeleted = 0
-                   WHERE hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate) = @BranchId      -- script 85 (D7): the branch of the DAY
-                     AND sa.WorkDate >= @MonthDate AND sa.WorkDate < @NextMonth)
-    BEGIN
-        SET @msg = N'No roster rows exist for that branch and month ' + NCHAR(8212) + N' build the roster first.';
-        RAISERROR(@msg, 16, 1); RETURN 1;
-    END
-
-    BEGIN TRAN;
-
-    DECLARE @lk INT, @LockName NVARCHAR(255) = CONCAT(N'workflow.roster-approval:', @BranchId, N':', CONVERT(CHAR(7), @MonthDate, 120));
-    EXEC @lk = sp_getapplock @Resource = @LockName, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 15000;
-    IF @lk < 0
-    BEGIN ROLLBACK; RAISERROR('Another submission of this roster is in progress. Try again in a moment.', 16, 1); RETURN 1; END
-
-    /* (a) one open request at a time */
-    DECLARE @OpenRid INT = (
-        SELECT TOP 1 ri.RequestInstanceId
-        FROM workflow.ROSTER_APPROVAL ra WITH (UPDLOCK, HOLDLOCK)
-        JOIN workflow.REQUEST_INSTANCE ri ON ri.RequestInstanceId = ra.RequestInstanceId
-        WHERE ra.BranchId = @BranchId AND ra.MonthDate = @MonthDate
-          AND ri.[Status] IN ('Draft', 'Pending', 'OnHold')
-        ORDER BY ri.RequestInstanceId DESC);
-    IF @OpenRid IS NOT NULL
-    BEGIN ROLLBACK; RAISERROR('This roster is already waiting for approval (request #%d).', 16, 1, @OpenRid); RETURN 1; END
-
-    /* (b) after an approval, only a CHANGED roster may go up again (102, ROS-7: the latest APPROVED request) */
-    DECLARE @ApprovedAt DATETIME2 = (
-        SELECT TOP 1 ri.ClosedAt
-        FROM workflow.ROSTER_APPROVAL ra
-        JOIN workflow.REQUEST_INSTANCE ri ON ri.RequestInstanceId = ra.RequestInstanceId
-        WHERE ra.BranchId = @BranchId AND ra.MonthDate = @MonthDate AND ri.[Status] = 'Approved'
-        ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);
-    /* script 125: the month's own approval counts when it is the later one (an approval recorded without a request) */
-    DECLARE @MonthApprovedAt DATETIME2 = (SELECT ApprovedAt FROM attendance.ROSTER_MONTH
-                                          WHERE BranchId = @BranchId AND MonthDate = @MonthDate AND [Status] = 'Approved');
-    IF @ApprovedAt IS NULL OR @MonthApprovedAt > @ApprovedAt
-        SET @ApprovedAt = @MonthApprovedAt;
-
-    IF @ApprovedAt IS NOT NULL
-    BEGIN
-        DECLARE @Changed BIT = CASE WHEN EXISTS (
-                SELECT 1 FROM attendance.SHIFT_ASSIGNMENT sa
-                WHERE hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate) = @BranchId
-                  AND sa.WorkDate >= @MonthDate AND sa.WorkDate < @NextMonth
-                  AND sa.ModifiedUtc > @ApprovedAt)
-            OR EXISTS (
-                SELECT 1 FROM attendance.ROSTER_MONTH rm
-                WHERE rm.BranchId = @BranchId AND rm.MonthDate = @MonthDate
-                  AND rm.LastChangedUtc > @ApprovedAt)
-            THEN 1 ELSE 0 END;
-        IF @Changed = 0
-        BEGIN
-            ROLLBACK;
-            DECLARE @When VARCHAR(20) = CONVERT(VARCHAR(11), @ApprovedAt, 106);   -- '19 Aug 2026'
-            RAISERROR('This roster was approved on %s and has not changed since.', 16, 1, @When);
-            RETURN 1;
-        END
-    END
-
-    /* usp_Request_Submit returns SIX columns - the capture table must match. */
-    DECLARE @T TABLE (RequestInstanceId    INT,
-                      [Status]             VARCHAR(20),
-                      CurrentStepNo        INT,
-                      WorkflowDefinitionId INT,
-                      WorkflowVersion      INT,
-                      MinRequesterTier     INT);
-    INSERT INTO @T
-    EXEC workflow.usp_Request_Submit
-         @RequestTypeCode = 'ROSTER_APPROVAL',
-         @EmployeeId      = @EmployeeId,
-         @RaisedByUserId  = @RaisedByUserId,
-         @Title           = @Title;
-
-    DECLARE @Rid INT = (SELECT TOP 1 RequestInstanceId FROM @T);
-    IF @Rid IS NULL
-    BEGIN ROLLBACK; RAISERROR('The workflow engine refused the submission.', 16, 1); RETURN 1; END
-
-    INSERT INTO workflow.ROSTER_APPROVAL (RequestInstanceId, BranchId, MonthDate)
-    VALUES (@Rid, @BranchId, @MonthDate);
-
-    /* 102 (WF-7): the branch manager who signs is the ROSTER branch's */
-    DECLARE @SubjectUser INT = (SELECT UserId FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId);
-    DECLARE @MgrUser INT = (SELECT m.UserId
-                            FROM hr.BRANCH b
-                            JOIN hr.EMPLOYEE m ON m.EmployeeId = b.ManagerEmployeeId AND m.IsDeleted = 0
-                            WHERE b.BranchId = @BranchId);
-    DECLARE @fix TABLE (StepNo INT PRIMARY KEY, NewStatus VARCHAR(20) NOT NULL, NewReason NVARCHAR(300) NULL, WasStatus VARCHAR(20) NOT NULL);
-    INSERT INTO @fix (StepNo, NewStatus, NewReason, WasStatus)
-    SELECT si.StepNo,
-           CASE WHEN @MgrUser IS NOT NULL AND @MgrUser <> ISNULL(@SubjectUser, -1) THEN 'Pending'
-                WHEN si.FallbackRoleId IS NOT NULL THEN 'Pending'                      -- a deputy covers the step
-                ELSE 'Skipped' END,
-           CASE WHEN @MgrUser IS NOT NULL AND @MgrUser <> ISNULL(@SubjectUser, -1) THEN NULL
-                WHEN si.FallbackRoleId IS NOT NULL THEN NULL
-                WHEN @MgrUser IS NULL THEN N'No approver could be resolved (post vacant or no login).'
-                ELSE N'Approver is the requester - nobody approves their own request.' END,
-           si.[Status]
-    FROM workflow.REQUEST_STEP_INSTANCE si
-    WHERE si.RequestInstanceId = @Rid
-      AND si.ApproverType = 'BranchManager'
-      AND si.[Status] IN ('Pending', 'Skipped')
-      AND ISNULL(si.ResolvedUserId, -1) <> ISNULL(@MgrUser, -1);
-    IF EXISTS (SELECT 1 FROM @fix)
-    BEGIN
-        UPDATE si
-        SET ResolvedUserId = @MgrUser, [Status] = f.NewStatus, SkipReason = f.NewReason
-        FROM workflow.REQUEST_STEP_INSTANCE si
-        JOIN @fix f ON f.StepNo = si.StepNo
-        WHERE si.RequestInstanceId = @Rid;
-
-        DELETE s
-        FROM workflow.WORKFLOW_SIGNATURE s
-        JOIN @fix f ON f.StepNo = s.StepNo
-        WHERE s.RequestInstanceId = @Rid AND s.[Action] = 'Skipped' AND f.NewStatus <> 'Skipped';
-
-        INSERT INTO workflow.WORKFLOW_SIGNATURE (RequestInstanceId, StepNo, [Action], ActedByUserId, Comment)
-        SELECT @Rid, f.StepNo, 'Skipped', NULL, f.NewReason
-        FROM @fix f
-        WHERE f.NewStatus = 'Skipped' AND f.WasStatus <> 'Skipped';
-
-        DECLARE @Next INT = (SELECT MIN(StepNo) FROM workflow.REQUEST_STEP_INSTANCE
-                             WHERE RequestInstanceId = @Rid AND [Status] = 'Pending');
-        IF @Next IS NULL
-            UPDATE workflow.REQUEST_INSTANCE
-            SET [Status] = 'Approved', CurrentStepNo = NULL, ClosedAt = ISNULL(ClosedAt, SYSUTCDATETIME()),
-                ClosedReason = ISNULL(ClosedReason, 'Approved automatically: every step was skipped.')
-            WHERE RequestInstanceId = @Rid;
-        ELSE
-            UPDATE workflow.REQUEST_INSTANCE
-            SET [Status] = 'Pending', CurrentStepNo = @Next, ClosedAt = NULL, ClosedReason = NULL
-            WHERE RequestInstanceId = @Rid;
-    END
-
-    /* month state, pointing at the live request. An APPROVED month stays Approved while the
-       re-approval is open (75); anything else becomes PendingApproval. */
-    MERGE attendance.ROSTER_MONTH AS t
-    USING (SELECT @BranchId AS BranchId, @MonthDate AS MonthDate) AS s
-       ON t.BranchId = s.BranchId AND t.MonthDate = s.MonthDate
-    WHEN MATCHED THEN UPDATE SET [Status] = CASE WHEN t.[Status] = 'Approved' THEN 'Approved' ELSE 'PendingApproval' END,
-                                 RequestInstanceId = @Rid
-    WHEN NOT MATCHED THEN INSERT (BranchId, MonthDate, [Status], RequestInstanceId)
-                          VALUES (s.BranchId, s.MonthDate, 'PendingApproval', @Rid);
-
-    /* auto-approve path: effects again now that the payload exists (idempotent). The API re-derives the month
-       afterwards (attendance.usp_Roster_RederiveForRequest), outside this transaction. */
-    IF (SELECT [Status] FROM workflow.REQUEST_INSTANCE WHERE RequestInstanceId = @Rid) = 'Approved'
-        EXEC workflow.usp_Request_ApplyApprovalEffects @RequestInstanceId = @Rid;
-
-    COMMIT;
-
-    SELECT ri.RequestInstanceId, ri.[Status], ri.CurrentStepNo
-    FROM workflow.REQUEST_INSTANCE ri WHERE ri.RequestInstanceId = @Rid;
+    SELECT g.EmployeeId, e.FullName, g.BranchId, g.WorkDate, g.PlanPunches, g.SavedPunches
+    FROM attendance.fn_RosterRebuild_AttributionGaps(@MonthDate, @BranchId) g
+    JOIN hr.EMPLOYEE e ON e.EmployeeId = g.EmployeeId
+    ORDER BY g.WorkDate, e.FullName, g.EmployeeId;
     RETURN 0;
 END;
 GO
 
-/* ---------------------------------------------------------------- 10. the finish: derive again, excuse (the marker) */
+/* ---------------------------------------------------------------- 11. the finish: derive again, excuse, check */
 CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_Finish
     @RebuildId    INT,
-    @CallerUserId INT = NULL,
-    @Quiet        BIT = 0          -- 1 = no result set (it captures attendance.usp_Anomaly_DecideAll with INSERT...EXEC, so
-                                   -- it cannot itself be captured: trap 14 - read attendance.ROSTER_REBUILD instead)
+    @CallerUserId INT = NULL,       -- NULL = the system (the nightly net): the excuses are filed under who asked for the rebuild
+    @Quiet        BIT = 0           -- 1 = no result set of its own
 AS
 BEGIN
-    /* script 125. For each branch-month of the commit that it approved or changed: attendance.usp_Roster_RederiveMonth
-       (the days up to yesterday measured against the new roster; paid and manual days are skipped there). When the
-       commit asked for it: attendance.usp_Anomaly_DecideAll 'Excuse' for each branch-month - every undecided late
-       arrival, early departure and half-day absence of the month; missing punches have no minutes to excuse and are
-       counted instead. Stamps the run and returns one row (none with @Quiet = 1). Safe to run again (the nightly safety net re-derives an
-       approved month that was not derived since its approval). */
+    /* script 125. For each branch-month the commit approved: attendance.usp_Roster_RederiveMonth (the days up to
+       yesterday measured against the new roster; paid and manual days are skipped there) - unless the month was
+       already derived since that approval (a finish run again, or the nightly safety net first). When the commit asked
+       for it: attendance.usp_Anomaly_DecideAll 'Excuse' for each branch-month - every undecided late arrival, early
+       departure and half-day absence of the month; missing punches have no minutes to excuse and are counted instead.
+       DecideAll is RUN, not captured: its result set goes through to the caller (trap 14 - an INSERT...EXEC around it
+       breaks as soon as anything it calls captures a procedure, and production holds bodies the repository has not);
+       what it excused is counted by the note it files. Then the saved month is checked against
+       attendance.fn_AttributedWorkDate (DaysToCheck). Stamps the run and returns its row (none with @Quiet = 1;
+       read attendance.ROSTER_REBUILD). Safe to run again: the API's "Try again" and the nightly net
+       (attendance.usp_RosterRebuild_FinishPending) run it for a run whose finish never completed. Do not capture it. */
     SET NOCOUNT ON;
-    DECLARE @Month DATE, @Excuse BIT, @MonthEnd DATE, @Ym CHAR(7), @Y INT, @Mo INT;
-    SELECT @Month = MonthDate, @Excuse = ExcuseLateEarly FROM attendance.ROSTER_REBUILD WHERE RebuildId = @RebuildId;
+    DECLARE @Month DATE, @Excuse BIT, @AskedBy INT, @RunBranch INT, @MonthEnd DATE, @Ym CHAR(7), @Y INT, @Mo INT;
+    SELECT @Month = MonthDate, @Excuse = ExcuseLateEarly, @AskedBy = RequestedByUserId, @RunBranch = BranchId
+    FROM attendance.ROSTER_REBUILD WHERE RebuildId = @RebuildId;
     IF @Month IS NULL
     BEGIN RAISERROR('That roster rebuild was not found.', 16, 1); RETURN 1; END
     IF attendance.fn_RosterRebuild_May(@CallerUserId) = 0
     BEGIN RAISERROR('You do not have the permission to rebuild a roster from attendance.', 16, 1); RETURN 1; END
     SELECT @MonthEnd = EOMONTH(@Month), @Ym = CONVERT(CHAR(7), @Month, 120), @Y = YEAR(@Month), @Mo = MONTH(@Month);
+    DECLARE @DecidedBy INT = ISNULL(@CallerUserId, @AskedBy);
 
     DECLARE @Note NVARCHAR(300) = CONCAT(N'Excused when the roster was rebuilt from attendance (#', @RebuildId, N').');
-    DECLARE @Rederived INT = 0, @Excused INT = 0, @n INT, @rc INT, @B INT, @Rederive BIT;
-    DECLARE @dec TABLE (Decided INT, Skipped INT, DaysRecomputed INT);
+    DECLARE @Rederived INT = 0, @n INT, @rc INT, @B INT, @Rederive BIT;
 
     BEGIN TRY
         DECLARE b_cur CURSOR LOCAL FAST_FORWARD FOR
-            SELECT BranchId, CASE WHEN Approved = 1 OR DaysChanged > 0 THEN 1 ELSE 0 END
-            FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId ORDER BY BranchId;
+            SELECT rb.BranchId,
+                   CASE WHEN (rb.Approved = 1 OR rb.DaysChanged > 0)
+                             AND NOT EXISTS (SELECT 1 FROM attendance.ROSTER_MONTH rm
+                                             WHERE rm.BranchId = rb.BranchId AND rm.MonthDate = @Month
+                                               AND rm.RederivedAt >= rb.ApprovedAtUtc) THEN 1 ELSE 0 END
+            FROM attendance.ROSTER_REBUILD_BRANCH rb WHERE rb.RebuildId = @RebuildId ORDER BY rb.BranchId;
         OPEN b_cur; FETCH NEXT FROM b_cur INTO @B, @Rederive;
         WHILE @@FETCH_STATUS = 0
         BEGIN
@@ -1258,11 +1255,9 @@ BEGIN
             END
             IF @Excuse = 1
             BEGIN
-                DELETE FROM @dec;
-                INSERT INTO @dec (Decided, Skipped, DaysRecomputed)
-                EXEC attendance.usp_Anomaly_DecideAll @PeriodYearMonth = @Ym, @Decision = 'Excuse', @BranchId = @B,
-                                                      @Note = @Note, @DecidedByUserId = @CallerUserId;
-                SET @Excused += ISNULL((SELECT SUM(Decided) FROM @dec), 0);
+                EXEC @rc = attendance.usp_Anomaly_DecideAll @PeriodYearMonth = @Ym, @Decision = 'Excuse', @BranchId = @B,
+                                                            @Note = @Note, @DecidedByUserId = @DecidedBy;
+                IF ISNULL(@rc, 0) <> 0 RAISERROR('The late arrivals and early departures could not be excused.', 16, 1);
             END
             FETCH NEXT FROM b_cur INTO @B, @Rederive;
         END
@@ -1276,8 +1271,12 @@ BEGIN
         THROW;
     END CATCH;
 
-    /* what is left for a person on the branch-months of the commit (the branch of the day, as decide-all reads it) */
-    DECLARE @LateEarlyLeft INT, @MissingLeft INT;
+    /* what this rebuild excused (by its note), and what is left for a person on its branch-months (the branch of the
+       day, as decide-all reads it) */
+    DECLARE @Excused INT, @LateEarlyLeft INT, @MissingLeft INT, @ToCheck INT;
+    SELECT @Excused = COUNT(*)
+    FROM attendance.ATTENDANCE_ANOMALY an
+    WHERE an.WorkDate BETWEEN @Month AND @MonthEnd AND an.Decision = 'Excused' AND an.Note = @Note;
     SELECT @LateEarlyLeft = SUM(CASE WHEN an.[Type] IN ('LateArrival', 'EarlyDeparture', 'HalfDayAbsence') THEN 1 ELSE 0 END),
            @MissingLeft   = SUM(CASE WHEN an.[Type] = 'MissingPunch' THEN 1 ELSE 0 END)
     FROM attendance.ATTENDANCE_ANOMALY an
@@ -1286,15 +1285,149 @@ BEGIN
     WHERE an.WorkDate BETWEEN @Month AND @MonthEnd AND an.Decision IS NULL
       AND ISNULL(a.BranchId, e.BranchId) IN (SELECT BranchId FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId);
 
+    /* the saved month against the function that attributes punches (a failure here never fails the finish) */
+    BEGIN TRY
+        SELECT @ToCheck = COUNT(*)
+        FROM attendance.fn_RosterRebuild_AttributionGaps(@Month, @RunBranch) g
+        WHERE g.BranchId IN (SELECT BranchId FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId);
+    END TRY
+    BEGIN CATCH
+        SET @ToCheck = NULL;
+    END CATCH;
+
     UPDATE attendance.ROSTER_REBUILD
-    SET FinishedAtUtc = SYSUTCDATETIME(), DaysRederived = @Rederived, AnomaliesExcused = @Excused,
-        LateEarlyLeft = ISNULL(@LateEarlyLeft, 0), MissingPunchesLeft = ISNULL(@MissingLeft, 0), FinishError = NULL
+    SET FinishedAtUtc = SYSUTCDATETIME(), DaysRederived = ISNULL(DaysRederived, 0) + @Rederived, AnomaliesExcused = @Excused,
+        LateEarlyLeft = ISNULL(@LateEarlyLeft, 0), MissingPunchesLeft = ISNULL(@MissingLeft, 0), DaysToCheck = @ToCheck,
+        FinishError = NULL
     WHERE RebuildId = @RebuildId;
 
     IF ISNULL(@Quiet, 0) = 0
-        SELECT r.RebuildId, r.MonthDate, r.DaysChanged, r.DaysChosen, r.BranchesApproved, r.ExcuseLateEarly,
-               r.DaysRederived, r.AnomaliesExcused, r.LateEarlyLeft, r.MissingPunchesLeft
+        SELECT r.RebuildId, r.MonthDate, r.FromDate, r.ToDate, r.DaysChanged, r.DaysChosen, r.BranchesApproved,
+               (SELECT COUNT(*) FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = r.RebuildId) AS Branches,
+               r.ExcuseLateEarly, r.DaysRederived, r.AnomaliesExcused, r.LateEarlyLeft, r.MissingPunchesLeft, r.DaysToCheck
         FROM attendance.ROSTER_REBUILD r WHERE r.RebuildId = @RebuildId;
+    RETURN 0;
+END;
+GO
+
+/* ---------------------------------------------------------------- 12. three reads patched in place */
+/* THE LIVE TEXT IS EDITED, NOT REPLACED (trap 13 / CON-7): each procedure keeps whatever production holds; a short block
+   marked "script 125 (rebuild approval)" is inserted right after one statement it is known by, which the guard at the
+   top found exactly once. Then CREATE becomes ALTER and the text is run.
+   - attendance.usp_RosterMonth_Get (the banner) and workflow.usp_RosterApproval_Create (submitting again) measure
+     "changed since approval" against the later of the latest approved request and the month's own approval while the
+     month is Approved (they read the month's own only when no request ever approved it): a rebuilt month does not read
+     changed, and a later change still does.
+   - workflow.usp_Reversal_UndoEffects (retract, reopen, withdraw of an approved request): after its roster arm set the
+     month back to the approval that still stands among the requests, attendance.usp_RosterRebuild_KeepApproval lets the
+     owner's approval stand too. */
+IF OBJECT_ID('tempdb..#rb125_patch') IS NOT NULL DROP PROCEDURE #rb125_patch;
+GO
+CREATE PROCEDURE #rb125_patch
+    @Object NVARCHAR(256),
+    @Anchor NVARCHAR(400),
+    @Insert NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @Marker NVARCHAR(60) = N'script 125 (rebuild approval)';
+    DECLARE @def NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID(@Object));
+    IF @def IS NULL BEGIN RAISERROR('125: %s is missing. Nothing more was applied.', 16, 1, @Object); RETURN 1; END
+    IF CHARINDEX(@Marker, @def) > 0 BEGIN PRINT CONCAT(@Object, ' already carries script 125''s block'); RETURN 0; END
+    IF (DATALENGTH(@def) - DATALENGTH(REPLACE(@def, @Anchor, N''))) / DATALENGTH(@Anchor) <> 1
+    BEGIN RAISERROR('125: the statement script 125 edits in %s is not there exactly once. Nothing more was applied; tell the developer.', 16, 1, @Object); RETURN 1; END
+
+    DECLARE @at INT = CHARINDEX(@Anchor, @def) + DATALENGTH(@Anchor) / 2;
+    SET @def = STUFF(@def, @at, 0, @Insert);
+
+    /* the module's own CREATE: the first word after the leading blanks and comments (block comments nest) */
+    DECLARE @i INT = 1, @len INT = DATALENGTH(@def) / 2, @depth INT;
+    WHILE @i <= @len
+    BEGIN
+        IF SUBSTRING(@def, @i, 1) IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13)) SET @i += 1;
+        ELSE IF SUBSTRING(@def, @i, 2) = N'--'
+        BEGIN
+            SET @i = CHARINDEX(NCHAR(10), @def, @i);
+            IF @i = 0 SET @i = @len + 1;
+        END
+        ELSE IF SUBSTRING(@def, @i, 2) = N'/*'
+        BEGIN
+            SELECT @depth = 1, @i += 2;
+            WHILE @depth > 0 AND @i <= @len
+            BEGIN
+                IF SUBSTRING(@def, @i, 2) = N'/*' SELECT @depth += 1, @i += 2;
+                ELSE IF SUBSTRING(@def, @i, 2) = N'*/' SELECT @depth -= 1, @i += 2;
+                ELSE SET @i += 1;
+            END
+        END
+        ELSE BREAK;
+    END
+    IF UPPER(SUBSTRING(@def, @i, 6)) <> N'CREATE' OR SUBSTRING(@def, @i + 6, 1) NOT IN (NCHAR(32), NCHAR(9), NCHAR(10), NCHAR(13))
+    BEGIN RAISERROR('125: the text of %s does not start with CREATE. Nothing more was applied; tell the developer.', 16, 1, @Object); RETURN 1; END
+    SET @def = STUFF(@def, @i, 6, N'ALTER');
+    EXEC sp_executesql @def;
+    PRINT CONCAT(@Object, ': script 125''s block inserted');
+    RETURN 0;
+END;
+GO
+
+DECLARE @rc INT, @nl NCHAR(1) = NCHAR(10);
+DECLARE @Measure NVARCHAR(MAX) = CONCAT(@nl,
+    N'    /* script 125 (rebuild approval): the month''s own approval counts when it is the later one (the owner''s, recorded', @nl,
+    N'       without a request when the roster was rebuilt from attendance) */', @nl,
+    N'    DECLARE @rb125MonthAt DATETIME2 = (SELECT ApprovedAt FROM attendance.ROSTER_MONTH', @nl,
+    N'                                       WHERE BranchId = @BranchId AND MonthDate = @MonthDate AND [Status] = ''Approved'');', @nl,
+    N'    IF @rb125MonthAt > @ApprovedAt SET @ApprovedAt = @rb125MonthAt;');
+DECLARE @Keep NVARCHAR(MAX) = CONCAT(@nl,
+    N'            /* script 125 (rebuild approval): the owner''s approval recorded when the roster was rebuilt from attendance', @nl,
+    N'               stands like an approved request */', @nl,
+    N'            EXEC attendance.usp_RosterRebuild_KeepApproval @BranchId = @RaBranch, @MonthDate = @RaMonth;');
+
+EXEC @rc = #rb125_patch @Object = N'attendance.usp_RosterMonth_Get',
+                        @Anchor = N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', @Insert = @Measure;
+IF @rc = 0
+    EXEC @rc = #rb125_patch @Object = N'workflow.usp_RosterApproval_Create',
+                            @Anchor = N'ORDER BY ri.ClosedAt DESC, ri.RequestInstanceId DESC);', @Insert = @Measure;
+IF @rc = 0
+    EXEC @rc = #rb125_patch @Object = N'workflow.usp_Reversal_UndoEffects',
+                            @Anchor = N'WHERE BranchId = @RaBranch AND MonthDate = @RaMonth;', @Insert = @Keep;
+IF @rc <> 0 SET NOEXEC ON;
+GO
+DROP PROCEDURE #rb125_patch;
+GO
+
+/* ---------------------------------------------------------------- 13. the nightly net (the marker: the LAST object) */
+CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_FinishPending
+AS
+BEGIN
+    /* script 125. Run by the nightly job after the roster safety net: every rebuild of the last 62 days (older than half
+       an hour) whose finish never completed - the month derived again if it was not since, the late arrivals, early
+       departures and half-day absences excused when the owner asked for it. Each run on its own; a failure is counted
+       and left for the next night. The result sets of attendance.usp_Anomaly_DecideAll come first; the last one is
+       RunsFinished, RunsFailed, FirstError. */
+    SET NOCOUNT ON;
+    DECLARE @Done INT = 0, @Failed INT = 0, @FirstError NVARCHAR(400) = NULL, @Id INT;
+    DECLARE r_cur CURSOR LOCAL STATIC FOR
+        SELECT RebuildId FROM attendance.ROSTER_REBUILD
+        WHERE FinishedAtUtc IS NULL
+          AND CreatedAtUtc >= DATEADD(DAY, -62, SYSUTCDATETIME()) AND CreatedAtUtc < DATEADD(MINUTE, -30, SYSUTCDATETIME())
+        ORDER BY RebuildId;
+    OPEN r_cur; FETCH NEXT FROM r_cur INTO @Id;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        BEGIN TRY
+            EXEC attendance.usp_RosterRebuild_Finish @RebuildId = @Id, @CallerUserId = NULL, @Quiet = 1;
+            SET @Done += 1;
+        END TRY
+        BEGIN CATCH
+            IF XACT_STATE() <> 0 ROLLBACK;
+            SET @Failed += 1;
+            IF @FirstError IS NULL SET @FirstError = LEFT(CONCAT(N'#', @Id, N': ', ERROR_MESSAGE()), 400);
+        END CATCH;
+        FETCH NEXT FROM r_cur INTO @Id;
+    END
+    CLOSE r_cur; DEALLOCATE r_cur;
+    SELECT @Done AS RunsFinished, @Failed AS RunsFailed, @FirstError AS FirstError;
     RETURN 0;
 END;
 GO
