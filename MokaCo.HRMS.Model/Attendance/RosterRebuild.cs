@@ -123,13 +123,21 @@ public class RosterRebuildDay
     /// Paid, Manual, Pinned, Dismissed, Decided, Holiday, NoShift (left alone); Leave, HalfDayLeave; Worked, OtherShift,
     /// WorkedRestDay, WorkedNoRow, WorkedHoliday (2 or more punches); to confirm: OnePunch, NightNoIn (one punch early the
     /// next morning: a night whose IN punch is missing), PrevNightOut (the 1st's one punch early in the morning, of a night
-    /// worker: the out of the month before's last night; a rest day suggested) and LongDay (punches longer than any of the
-    /// branch's shifts by more than 4 hours); NoPunches, Rest.
+    /// worker: the out of the month before's last night; a rest day suggested), PrevNightOutWorked (the 1st worked too: its
+    /// first punch is that out, set aside in <see cref="PrevNightOutPunch"/>, and the day read from its other punches) and
+    /// LongDay (punches longer than any of the branch's shifts by more than 4 hours); NoPunches, Rest.
     /// </summary>
     public string Reason { get; set; } = string.Empty;
     public bool Changed { get; set; }
     public bool NeedsConfirm { get; set; }
     public bool LeftAlone { get; set; }
+
+    /// <summary>
+    /// The 1st only (PrevNightOutWorked): its first punch, early in the morning, set aside as the end of the month before's
+    /// last night - not counted in <see cref="PunchCount"/>. Once saved it still counts with the 1st (the day before is not
+    /// a night), so the finish names the day to check. Null otherwise.
+    /// </summary>
+    public DateTime? PrevNightOutPunch { get; set; }
 }
 
 /// <summary>
@@ -224,6 +232,12 @@ public class RosterRebuildDayToCheck
     /// punch to the day before or after, so the day may need nothing.
     /// </summary>
     public bool NextToConfirmed { get; set; }
+
+    /// <summary>
+    /// The day is the 1st whose first punch the preview set aside as the end of the month before's last night
+    /// (PrevNightOutWorked): it still counts with the 1st, which is then entered by hand with its own times.
+    /// </summary>
+    public bool PrevNightOut { get; set; }
 }
 
 /// <summary>attendance.usp_RosterRebuild_FinishPending's row (the nightly net).</summary>

@@ -19,7 +19,14 @@
      from last month's night of the end of one of the branch's nights: probably the OUT of the night of the last day of
                              the month before, which this month cannot change (the night before the 1st keeps its row).
                              To confirm with a REST DAY suggested (PrevNightOut): the shift starting nearest the punch was a
-                             morning the person never worked.
+                             morning the person never worked. The finish notes on the day's missing punch that it is a rest
+                             day to enter on Daily attendance.
+     the 1st worked, its     the same, and the 1st's next punch is within an hour of the start of one of the branch's nights:
+     first punch from        the first punch is set aside as that night's OUT (as a night saved on the day before would take
+     last month's night      it) and the 1st is read from its other punches, to confirm (PrevNightOutWorked). Left with the
+                             1st, it made the 1st a 16-hour day and every night after it the same until a rest day. Once
+                             saved, the 1st's record still holds the punch (the day before is not a night): the finish names
+                             the day to check, leaves its excuses undone and notes it for HR.
      a night without its IN  a day with no punch of its own, of a person who works nights, before a day that begins
                              within an hour of the end of one of the branch's nights and either runs longer than the
                              branch's limit or holds that one punch alone: the punch is the night's OUT, the day a night
@@ -694,6 +701,7 @@ RETURNS @plan TABLE (
     LeftAlone        BIT          NOT NULL DEFAULT 0,
     Changed          BIT          NOT NULL DEFAULT 0,
     NightNoIn        BIT          NOT NULL DEFAULT 0,    -- a night whose IN punch is missing: its one punch is the next morning's
+    PrevNightOutPunch DATETIME2   NULL,                  -- the 1st only: its first punch, set aside as last month's night's out
     PlanHash         VARCHAR(64)  NULL,                  -- the same on every row: the fingerprint of the whole plan
     PRIMARY KEY (EmployeeId, WorkDate)
 )
@@ -704,7 +712,9 @@ BEGIN
        Reasons: Paid, Manual, Pinned, Dismissed, Decided, Holiday, NoShift (left alone); Leave, HalfDayLeave;
        Worked, OtherShift, WorkedRestDay, WorkedNoRow, WorkedHoliday (2+ punches); to confirm: OnePunch, NightNoIn (one
        punch, early the next morning: a night whose IN is missing), PrevNightOut (the 1st's one punch, early in the
-       morning, of a night worker: the out of last month's last night, a rest day suggested) and LongDay (punches running
+       morning, of a night worker: the out of last month's last night, a rest day suggested), PrevNightOutWorked (the 1st
+       worked too: its first punch is that out, set aside - PrevNightOutPunch - and the day read from the others) and
+       LongDay (punches running
        longer than any of the branch's shifts by more than 4 hours - a double shift, or a night split the wrong way);
        NoPunches, Rest (no punch: a rest day). */
     DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
@@ -891,6 +901,7 @@ BEGIN
                       Dist INT NOT NULL DEFAULT 0, Long INT NOT NULL DEFAULT 0, NextNight BIT NOT NULL DEFAULT 0,
                       PRIMARY KEY (EmployeeId, K));
     DECLARE @ch TABLE (EmployeeId INT PRIMARY KEY, K INT NOT NULL);
+    DECLARE @pn TABLE (EmployeeId INT PRIMARY KEY, T DATETIME2 NOT NULL, NextT DATETIME2 NOT NULL);   -- the 1st's punch set aside
 
     DECLARE @D DATE = DATEADD(DAY, -1, @From), @Next DATE;
     WHILE @D <= @To
@@ -922,6 +933,39 @@ BEGIN
         UPDATE w SET AttrEnd = DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime), CAST(@Next AS DATETIME2))
         FROM @w w JOIN attendance.SHIFT s ON s.ShiftId = w.AttrShiftId AND s.CrossesMidnight = 1
         WHERE w.WorkDate = @D;
+
+        /* THE 1st'S FIRST PUNCH FROM LAST MONTH'S NIGHT, THE 1st WORKED TOO: the day before the 1st is not saved as a night
+           (that month is not rebuilt here), the person works nights (@nw), the 1st is a day the plan works out, its first
+           punch is within @Hours of the end of one of the branch's nights (as PrevNightOut's, below) and its next punch
+           within an hour of the start of one of them: the out of last month's last night, then the IN of the 1st's own
+           night. Left with the 1st, that punch made the 1st a day from 06:05 to 21:55, the next morning's out went to the
+           2nd, and every night after it was read the same way round until a rest day (verification of 29 Nov: on
+           1 December every night worker who worked both 31 October and 1 November, unless October's roster has that
+           night). The punch (and its repeats) is set aside as the day before's - as a night saved there would take it -
+           and the 1st is read from its other punches, to confirm (PrevNightOutWorked). The 1st's lone punch (nothing
+           after it that day) stays the 1st's: PrevNightOut, below. */
+        IF @D = DATEADD(DAY, -1, @From)
+        BEGIN
+            INSERT INTO @pn (EmployeeId, T, NextT)
+            SELECT w.EmployeeId, a.F1, b.F2
+            FROM @w w
+            JOIN @w f ON f.WorkDate = @Next AND f.EmployeeId = w.EmployeeId AND f.Kept = 0 AND f.BranchId IS NOT NULL
+            CROSS APPLY (SELECT MIN(q.T) AS F1 FROM @p q WHERE q.EmployeeId = w.EmployeeId AND q.CalDay = @Next AND q.Kept = 1) a
+            CROSS APPLY (SELECT MIN(q.T) AS F2 FROM @p q WHERE q.EmployeeId = w.EmployeeId AND q.CalDay = @Next AND q.Kept = 1 AND q.T > a.F1) b
+            WHERE w.WorkDate = @D AND w.AttrEnd IS NULL AND b.F2 IS NOT NULL
+              AND w.EmployeeId IN (SELECT EmployeeId FROM @nw)
+              AND EXISTS (SELECT 1 FROM @bs bs
+                          JOIN attendance.SHIFT s ON s.ShiftId = bs.ShiftId AND s.CrossesMidnight = 1
+                          WHERE bs.BranchId = f.BranchId
+                            AND a.F1 <= DATEADD(HOUR, @Hours, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime), CAST(@Next AS DATETIME2))))
+              AND EXISTS (SELECT 1 FROM @bs bs
+                          JOIN attendance.SHIFT s ON s.ShiftId = bs.ShiftId AND s.CrossesMidnight = 1
+                          WHERE bs.BranchId = f.BranchId
+                            AND ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.StartTime), CAST(@Next AS DATETIME2)), b.F2)) <= 60);
+            UPDATE p SET Assigned = @D
+            FROM @p p JOIN @pn n ON n.EmployeeId = p.EmployeeId
+            WHERE p.CalDay = @Next AND p.Assigned IS NULL AND p.T >= n.T AND p.T < n.NextT;
+        END
 
         /* A NIGHT WHOSE IN PUNCH IS MISSING: a day without a punch of its own that would become a rest day, of a person
            who works nights (@nw), before a day whose first punch is within an hour of the end of one of the branch's
@@ -1054,6 +1098,9 @@ BEGIN
     JOIN @w w ON w.WorkDate = pl.WorkDate AND w.EmployeeId = pl.EmployeeId
     CROSS APPLY (SELECT COUNT(*) AS C, MIN(p.T) AS F, MAX(p.T) AS L FROM @p p
                  WHERE p.EmployeeId = pl.EmployeeId AND p.Assigned = pl.WorkDate AND p.Kept = 1) x;
+    UPDATE pl SET PrevNightOutPunch = n.T
+    FROM @plan pl JOIN @pn n ON n.EmployeeId = pl.EmployeeId
+    WHERE pl.WorkDate = @From;
 
     /* a day to confirm keeps what an earlier rebuild set for it, while nothing moved since (same punches, same row) */
     UPDATE pl SET PrevChoice = 1
@@ -1063,7 +1110,8 @@ BEGIN
                  WHERE rd.EmployeeId = pl.EmployeeId AND rd.WorkDate = pl.WorkDate
                  ORDER BY rd.RebuildDayId DESC) rd
     WHERE pl.PunchCount >= 1 AND pl.CurExists = 1
-      AND rd.Reason IN ('OnePunch', 'NightNoIn', 'PrevNightOut', 'LongDay') AND rd.PunchCount = pl.PunchCount AND rd.FirstPunch = pl.FirstPunch
+      AND rd.Reason IN ('OnePunch', 'NightNoIn', 'PrevNightOut', 'PrevNightOutWorked', 'LongDay')
+      AND rd.PunchCount = pl.PunchCount AND rd.FirstPunch = pl.FirstPunch
       AND rd.AfterIsRestDay = pl.CurIsRestDay AND ISNULL(rd.AfterShiftId, -1) = ISNULL(pl.CurShiftId, -1);
 
     /* rule D5's other fallback: the shift the person worked most that month */
@@ -1094,6 +1142,15 @@ BEGIN
 
     UPDATE @plan SET Reason = 'HalfDayLeave', NewExists = 1, NewIsRestDay = 0, NewShiftId = SuggestedShiftId
     WHERE Reason = '' AND HalfDayLeave = 1 AND PunchCount >= 1 AND SuggestedShiftId IS NOT NULL;
+
+    /* the 1st worked, its first punch set aside as last month's night's out (above): to confirm, the shift its other
+       punches fit suggested (PrevNightOutWorked). Once saved, the 1st's record still holds that punch - the day before
+       is not a night - so the finish names the day to check and notes it for HR (or last month's last day is saved as a
+       night first, and the month rebuilt again) */
+    UPDATE @plan SET Reason = 'PrevNightOutWorked', NeedsConfirm = 1, NewExists = 1,
+        NewShiftId = CASE WHEN PrevChoice = 1 THEN CurShiftId ELSE SuggestedShiftId END,
+        NewIsRestDay = CASE WHEN PrevChoice = 1 THEN CurIsRestDay ELSE 0 END
+    WHERE Reason = '' AND PrevNightOutPunch IS NOT NULL AND PunchCount >= 1 AND SuggestedShiftId IS NOT NULL;
 
     /* punches running longer than any of the branch's shifts by more than 4 hours: to confirm (a double shift, or a
        night split the wrong way - the person knows) */
@@ -1155,7 +1212,8 @@ BEGIN
         SELECT CONVERT(VARCHAR(64), HASHBYTES('SHA2_256',
                    STRING_AGG(CAST(CONCAT(EmployeeId, ',', WorkDate, ',', BranchId, ',', CurExists, ',', CurShiftId, ',', CurIsRestDay, ',',
                                           NewShiftId, ',', NewIsRestDay, ',', NeedsConfirm, ',', PunchCount, ',',
-                                          CONVERT(VARCHAR(27), FirstPunch, 126), ',', CONVERT(VARCHAR(27), LastPunch, 126), ',', Reason) AS NVARCHAR(MAX)), N'|')
+                                          CONVERT(VARCHAR(27), FirstPunch, 126), ',', CONVERT(VARCHAR(27), LastPunch, 126), ',', Reason, ',',
+                                          CONVERT(VARCHAR(27), PrevNightOutPunch, 126)) AS NVARCHAR(MAX)), N'|')
                    WITHIN GROUP (ORDER BY EmployeeId, WorkDate)), 2)
         FROM @plan);
     UPDATE @plan SET PlanHash = @Hash;
@@ -1268,7 +1326,7 @@ BEGIN
            CurExists, CurShiftId, CurIsRestDay, RecStatus,
            PunchCount, FirstPunch, LastPunch, SuggestedShiftId,
            NewExists, NewShiftId, NewIsRestDay,
-           Reason, Changed, NeedsConfirm, LeftAlone
+           Reason, Changed, NeedsConfirm, LeftAlone, PrevNightOutPunch
     FROM #rb125_plan
     ORDER BY EmployeeId, WorkDate;
 
@@ -1691,7 +1749,8 @@ BEGIN
     DECLARE @Rederived INT = 0, @n INT, @rc INT, @B INT, @Rederive BIT;
     DECLARE @NxEmp INT, @NxDay DATE, @NxAtt BIGINT;
     DECLARE @nx TABLE (EmployeeId INT NOT NULL PRIMARY KEY);
-    DECLARE @nn TABLE (AttendanceId BIGINT NOT NULL PRIMARY KEY, EmployeeId INT NOT NULL, WorkDate DATE NOT NULL);
+    DECLARE @nn TABLE (AttendanceId BIGINT NOT NULL PRIMARY KEY, EmployeeId INT NOT NULL, WorkDate DATE NOT NULL,
+                       Why CHAR(1) NOT NULL, Note NVARCHAR(300) NULL);       -- N night, L lone punch, P the 1st's punch set aside
     SET @Next = DATEADD(DAY, 1, @RunTo);
 
     BEGIN TRY
@@ -1776,33 +1835,72 @@ BEGIN
         END
         CLOSE b_cur; DEALLOCATE b_cur;
 
-        /* a night whose IN punch is missing (this run's NightNoIn day) that still holds its one punch alone, its missing
-           punch undecided: its "late arrival" (the next morning's out punch read as the IN) is the missing IN, not
-           lateness. The excuse is taken back - as a changed punch takes a decision back - and the day worked out again */
+        /* WHAT THE EXCUSE-ALL MUST NOT EXCUSE is taken back - as a changed punch takes a decision back - with a note saying
+           why, and the day worked out again:
+           - a LATE ARRIVAL ON A LONE PUNCH: a day with ONE punch, nearer the shift's end than its start, its missing punch
+             undecided (the test of usp_Anomaly_Decide's block "script 125 (late arrival on a lone punch)"): the punch is
+             the day's OUT, so the "late arrival" is the missing IN, not lateness. A night whose IN punch is missing (this
+             run's NightNoIn: the next morning's out read as its IN) is one, with its own note; an evening or a morning
+             whose IN was forgotten is another (verification of 29 Nov: an evening's lone 22:55 had its 7h55m "late
+             arrival" excused, while a night of the same shape was left for HR).
+           - THE 1st WHOSE FIRST PUNCH THE PLAN SET ASIDE as last month's night's out (this run's PrevNightOutWorked) while
+             its record still holds it - the day before is not a night, so the punch still counts with the 1st: the day is
+             measured from it (an "early departure" of the whole shift, a missing punch). Every undecided row of that day
+             gets the note, the missing punch too.
+           And without an excuse to take back: the 1st saved as a rest day from its lone punch (this run's PrevNightOut)
+           keeps that punch and an undecided missing punch with no shift - the note says it is a rest day to enter on
+           Daily attendance, where the page offers nothing else for it. */
+        INSERT INTO @nn (AttendanceId, EmployeeId, WorkDate, Why, Note)
+        SELECT a.AttendanceId, a.EmployeeId, a.WorkDate, 'P',
+               CONCAT(N'Roster rebuilt from attendance (#', @RebuildId, N'): the first punch of this day, ',
+                      CONVERT(VARCHAR(5), a.FirstInUtc, 108), N', is the end of last month''s last night. Enter this day on Daily attendance with its own times.')
+        FROM attendance.ROSTER_REBUILD_DAY d
+        JOIN attendance.ATTENDANCE_RECORD a ON a.EmployeeId = d.EmployeeId AND a.WorkDate = d.WorkDate AND a.IsManual = 0
+        WHERE d.RebuildId = @RebuildId AND d.Reason = 'PrevNightOutWorked' AND a.FirstInUtc < d.FirstPunch;
+        INSERT INTO @nn (AttendanceId, EmployeeId, WorkDate, Why, Note)
+        SELECT a.AttendanceId, a.EmployeeId, a.WorkDate, 'R',
+               CONCAT(N'Roster rebuilt from attendance (#', @RebuildId, N'): this day''s one punch, ',
+                      CONVERT(VARCHAR(5), COALESCE(a.FirstInUtc, a.LastOutUtc), 108), N', is the end of last month''s last night. Enter this day as a rest day on Daily attendance.')
+        FROM attendance.ROSTER_REBUILD_DAY d
+        JOIN attendance.ATTENDANCE_RECORD a ON a.EmployeeId = d.EmployeeId AND a.WorkDate = d.WorkDate AND a.IsManual = 0
+        WHERE d.RebuildId = @RebuildId AND d.Reason = 'PrevNightOut' AND d.AfterIsRestDay = 1
+          AND COALESCE(a.FirstInUtc, a.LastOutUtc) IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM @nn x WHERE x.AttendanceId = a.AttendanceId);
         IF @Excuse = 1
-        BEGIN
-            INSERT INTO @nn (AttendanceId, EmployeeId, WorkDate)
-            SELECT DISTINCT a.AttendanceId, a.EmployeeId, a.WorkDate
+            INSERT INTO @nn (AttendanceId, EmployeeId, WorkDate, Why, Note)
+            SELECT DISTINCT a.AttendanceId, a.EmployeeId, a.WorkDate,
+                   CASE WHEN n.IsNight = 1 THEN 'N' ELSE 'L' END,
+                   CASE WHEN n.IsNight = 1
+                        THEN CONCAT(N'Not excused when the roster was rebuilt from attendance (#', @RebuildId,
+                                    N'): the night''s IN punch is missing - its one punch is the next morning''s. Enter the missing IN.')
+                        ELSE CONCAT(N'Not excused when the roster was rebuilt from attendance (#', @RebuildId,
+                                    N'): the day''s one punch is nearer the shift''s end than its start - it is the time out, and the time in is missing. Enter the missing IN.') END
             FROM attendance.ATTENDANCE_ANOMALY an
             JOIN attendance.ATTENDANCE_RECORD a ON a.AttendanceId = an.AttendanceId AND a.IsManual = 0
+            JOIN attendance.ATTENDANCE_ANOMALY m ON m.AttendanceId = a.AttendanceId AND m.[Type] = 'MissingPunch' AND m.Decision IS NULL
+            CROSS APPLY (SELECT CASE WHEN EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
+                                                  WHERE d.RebuildId = @RebuildId AND d.EmployeeId = a.EmployeeId AND d.WorkDate = a.WorkDate
+                                                    AND d.Reason = 'NightNoIn') THEN 1 ELSE 0 END AS IsNight) n
             WHERE an.WorkDate BETWEEN @Month AND @MonthEnd AND an.Decision = 'Excused' AND an.Note = @Note
-              AND EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
-                          WHERE d.RebuildId = @RebuildId AND d.EmployeeId = a.EmployeeId AND d.WorkDate = a.WorkDate AND d.Reason = 'NightNoIn')
-              AND EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY m
-                          WHERE m.AttendanceId = a.AttendanceId AND m.[Type] = 'MissingPunch' AND m.Decision IS NULL);
-            UPDATE an
-            SET an.Decision = NULL, an.DecidedByUserId = NULL, an.DecidedAt = NULL, an.UpdatedAt = SYSUTCDATETIME(),
-                an.Note = CONCAT(N'Not excused when the roster was rebuilt from attendance (#', @RebuildId,
-                                 N'): the night''s IN punch is missing - its one punch is the next morning''s. Enter the missing IN.')
-            FROM attendance.ATTENDANCE_ANOMALY an
-            JOIN @nn x ON x.AttendanceId = an.AttendanceId
-            WHERE an.Decision = 'Excused' AND an.Note = @Note;
-            WHILE EXISTS (SELECT 1 FROM @nn)
-            BEGIN
-                SELECT TOP 1 @NxEmp = EmployeeId, @NxDay = WorkDate FROM @nn ORDER BY WorkDate, EmployeeId;
-                EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @NxEmp, @WorkDate = @NxDay;
-                DELETE FROM @nn WHERE EmployeeId = @NxEmp AND WorkDate = @NxDay;
-            END
+              AND NOT EXISTS (SELECT 1 FROM @nn x WHERE x.AttendanceId = a.AttendanceId)
+              AND (n.IsNight = 1
+                   OR (an.[Type] = 'LateArrival' AND (a.FirstInUtc IS NULL OR a.LastOutUtc IS NULL)
+                       AND ABS(DATEDIFF(SECOND, COALESCE(a.FirstInUtc, a.LastOutUtc), COALESCE(m.ShiftEndUtc, an.ShiftEndUtc)))
+                         < ABS(DATEDIFF(SECOND, COALESCE(a.FirstInUtc, a.LastOutUtc), COALESCE(m.ShiftStartUtc, an.ShiftStartUtc)))));
+        /* the excuses taken back (this run's, by its note: a night's and the 1st's every one, a lone punch's late arrival),
+           and the note on every undecided row of the 1st's two kinds that has none */
+        UPDATE an
+        SET an.Decision = NULL, an.DecidedByUserId = NULL, an.DecidedAt = NULL, an.UpdatedAt = SYSUTCDATETIME(), an.Note = x.Note
+        FROM attendance.ATTENDANCE_ANOMALY an
+        JOIN @nn x ON x.AttendanceId = an.AttendanceId
+        WHERE (an.Decision = 'Excused' AND an.Note = @Note AND (x.Why IN ('N', 'P') OR an.[Type] = 'LateArrival'))
+           OR (an.Decision IS NULL AND an.Note IS NULL AND x.Why IN ('P', 'R'));
+        DELETE FROM @nn WHERE Why = 'R';                 -- nothing of theirs was excused: nothing to work out again
+        WHILE EXISTS (SELECT 1 FROM @nn)
+        BEGIN
+            SELECT TOP 1 @NxEmp = EmployeeId, @NxDay = WorkDate FROM @nn ORDER BY WorkDate, EmployeeId;
+            EXEC attendance.usp_Attendance_ComputeDay @EmployeeId = @NxEmp, @WorkDate = @NxDay;
+            DELETE FROM @nn WHERE EmployeeId = @NxEmp AND WorkDate = @NxDay;
         END
     END TRY
     BEGIN CATCH
@@ -1943,7 +2041,9 @@ BEGIN
        and the punches it has now - the result names them, each a link to Daily attendance; NextToConfirmed: the day or
        the day before or after it was one of the run's days to confirm (one punch, a night whose IN is missing, a day
        too long), whose shift - chosen, kept from an earlier rebuild or as proposed - can move a punch to the day before
-       or after: the result then says the day may need nothing. Only the branches the caller sees. Read-only. */
+       or after: the result then says the day may need nothing. PrevNightOut: the day is the 1st whose first punch the
+       plan set aside as last month's night's out (PrevNightOutWorked) - it still counts with the 1st, so the day is
+       entered by hand with its own times (the result says so). Only the branches the caller sees. Read-only. */
     SET NOCOUNT ON;
     IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @RebuildId)
     BEGIN RAISERROR('That roster rebuild was not found.', 16, 1); RETURN 1; END
@@ -1956,7 +2056,10 @@ BEGIN
            CAST(CASE WHEN EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
                                   WHERE d.RebuildId = c.RebuildId AND d.EmployeeId = c.EmployeeId
                                     AND d.WorkDate BETWEEN DATEADD(DAY, -1, c.WorkDate) AND DATEADD(DAY, 1, c.WorkDate)
-                                    AND d.Reason IN ('OnePunch', 'NightNoIn', 'PrevNightOut', 'LongDay')) THEN 1 ELSE 0 END AS BIT) AS NextToConfirmed
+                                    AND d.Reason IN ('OnePunch', 'NightNoIn', 'PrevNightOut', 'LongDay')) THEN 1 ELSE 0 END AS BIT) AS NextToConfirmed,
+           CAST(CASE WHEN EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY d
+                                  WHERE d.RebuildId = c.RebuildId AND d.EmployeeId = c.EmployeeId AND d.WorkDate = c.WorkDate
+                                    AND d.Reason = 'PrevNightOutWorked') THEN 1 ELSE 0 END AS BIT) AS PrevNightOut
     FROM attendance.ROSTER_REBUILD_CHECK c
     JOIN hr.EMPLOYEE e ON e.EmployeeId = c.EmployeeId
     WHERE c.RebuildId = @RebuildId

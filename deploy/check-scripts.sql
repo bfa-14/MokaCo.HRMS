@@ -98,8 +98,10 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                       AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
                                                       AND CHARINDEX(N'script 125 (late arrival on a lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
                                                       AND EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND minor_id = 0 AND name = N'MokaCo125ViewGrants'
-                                                                    AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK')), 1, 0),
-       N'usp_RosterRebuild_GetDaysToCheck; its block in usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, its two in usp_Anomaly_Decide; the view grants made once');
+                                                                    AND major_id = OBJECT_ID('attendance.ROSTER_REBUILD_CHECK'))
+                                                      AND CHARINDEX(N'PrevNightOutWorked', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_RosterRebuild_Plan')), N'')) > 0
+                                                      AND CHARINDEX(N'WHAT THE EXCUSE-ALL MUST NOT EXCUSE', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterRebuild_Finish')), N'')) > 0, 1, 0),
+       N'usp_RosterRebuild_GetDaysToCheck; its blocks in usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide (two); the view grants; the 29 Nov plan and finish');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

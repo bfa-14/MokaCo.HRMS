@@ -127,7 +127,8 @@ public static class Scripts
         // The last procedure the script creates, after it edits four procedures in place (usp_RosterMonth_Get,
         // usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide): a run that stopped half-way still reads
         // as missing. check-scripts.sql also reads the four edited procedures for the script's blocks (usp_Anomaly_Decide
-        // carries two), so a database with an earlier copy of 125 reads it as missing there.
+        // carries two) and the plan and the finish for their latest rules (the 1st's punch set aside as last month's night's
+        // out, the excuses taken back), so a database with an earlier copy of 125 reads it as missing there.
         new(RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck"),
     ];
 }
