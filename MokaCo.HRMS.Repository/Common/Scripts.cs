@@ -60,6 +60,12 @@ public static class Scripts
     public const string RosterLeaders123 = "docs/123_roster_leaders.sql";
 
     /// <summary>
+    /// Rebuild a past month's roster from attendance (the owner's action, permission ROSTER_REBUILD): the plan, its
+    /// preview, the commit that writes it, logs it and approves the month, and the finish that derives the days again.
+    /// </summary>
+    public const string RosterRebuild125 = "docs/125_roster_rebuild_from_attendance.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -107,5 +113,7 @@ public static class Scripts
         // The last procedure the script creates: a run that stopped half-way, or an earlier copy of the script (before
         // the picker's candidates), still reads as missing.
         new(RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates"),
+        // The last procedure the script creates: a run that stopped half-way still reads as missing.
+        new(RosterRebuild125, "attendance.usp_RosterRebuild_Finish"),
     ];
 }
