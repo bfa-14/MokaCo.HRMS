@@ -24,4 +24,10 @@ public class User
     public int? CreatedBy { get; set; }
     public DateTime? ModifiedAt { get; set; }
     public int? ModifiedBy { get; set; }
+
+    /// <summary>
+    /// Not a column: set by the sign-in from the account's roles just before the token is written. True when the
+    /// account holds the Owner or Admin role (script 126): the token then carries <see cref="FullAccessRoles.ClaimType"/>.
+    /// </summary>
+    public bool FullAccess { get; set; }
 }

@@ -4,6 +4,7 @@ using MokaCo.HRMS.Repository.Security;
 using MokaCo.HRMS.Services.Auth;
 using MokaCo.HRMS.Services.Core;
 using MokaCo.HRMS.Services.HR;
+using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Services.Security;
 
@@ -26,6 +27,7 @@ public class UserService : IUserService
 
     public async Task<int> CreateAsync(CreateUserRequest request, int createdBy)
     {
+        await CheckOwnerRoleAsync(null, request.RoleIds, createdBy);
         var hash = _hasher.Hash(request.Password);
         var userId = await _users.CreateAsync(request.Username, hash, request.IsActive, createdBy);
         foreach (var roleId in request.RoleIds)
@@ -125,7 +127,45 @@ public class UserService : IUserService
     /// </summary>
     public const int MinPasswordLength = 8;
 
-    /// <summary>"User not found." → 404; "Role #9 does not exist." / the last-Admin guard → 400, wording intact.</summary>
-    public Task<IEnumerable<UserRoleItem>> SetRolesAsync(int userId, IEnumerable<int> roleIds, int actedBy)
-        => ReferenceDataSqlErrors.MapAsync(() => _users.SetRolesAsync(userId, roleIds, actedBy));
+    /// <summary>
+    /// "User not found." → 404; "Role #9 does not exist." / the last-Admin guard → 400, wording intact; the Owner role
+    /// given or taken by somebody who is not the Owner → 403 (script 126).
+    ///
+    /// TAKING THE OWNER OR ADMIN ROLE AWAY ENDS THE ACCOUNT'S SESSIONS: their token's full-access claim passes every
+    /// check until it expires, so without this they would keep every permission for the rest of it.
+    /// </summary>
+    public async Task<IEnumerable<UserRoleItem>> SetRolesAsync(int userId, IEnumerable<int> roleIds, int actedBy)
+    {
+        var wanted = roleIds.ToList();
+        await CheckOwnerRoleAsync(userId, wanted, actedBy);
+        var hadFullAccess = FullAccessRoles.AnyFullAccess(await _users.GetRoleNamesAsync(userId));
+
+        var roles = (await ReferenceDataSqlErrors.MapAsync(() => _users.SetRolesAsync(userId, wanted, actedBy))).ToList();
+
+        if (hadFullAccess && !FullAccessRoles.AnyFullAccess(roles.Select(r => r.Name)))
+            await EndSessionsAsync(userId);
+        return roles;
+    }
+
+    /// <summary>
+    /// Only the Owner gives or takes the Owner role (security.usp_User_AssertOwnerRoleChange, script 126): the Admin
+    /// manages users for good, and the last approval on the salaries is the Owner's alone. Asked before anything is
+    /// written, for a new account (<paramref name="userId"/> null) as for an existing one. While script 126 is not
+    /// applied there is nothing to ask, as before it.
+    /// </summary>
+    private async Task CheckOwnerRoleAsync(int? userId, IEnumerable<int> roleIds, int actedBy)
+    {
+        string? refusal;
+        try
+        {
+            refusal = await _users.CheckOwnerRoleChangeAsync(userId, roleIds, actedBy);
+        }
+        catch (MissingScriptException missing)
+        {
+            _missingScript?.FellBack(missing, "anybody who manages users can give or take the Owner role");
+            return;
+        }
+        if (refusal is not null)
+            throw new WorkflowException(403, refusal);
+    }
 }

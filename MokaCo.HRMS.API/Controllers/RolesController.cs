@@ -3,7 +3,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Model.Security;
+using MokaCo.HRMS.Repository.Common;
 using MokaCo.HRMS.Repository.Security;
+using MokaCo.HRMS.Services.Core;
 using System.Security.Claims;
 
 namespace MokaCo.HRMS.Api.Controllers;
@@ -47,36 +49,99 @@ public class RolesController : ControllerBase
     [HasPermission("WORKFLOW_CONFIGURE")]
     public async Task<IActionResult> GetApprovers() => Ok(await _roles.GetApproversAsync());
 
+    /// <summary>
+    /// The permission ids a role grants. The Owner and Admin roles (script 126) grant EVERY permission, ticked rows or
+    /// not, so the page shows every box ticked for them - a code added later included.
+    /// </summary>
     [HttpGet("{id:int}/permissions")]
     [HasPermission("ROLE_MANAGE")]
     public async Task<IActionResult> GetRolePermissions(int id)
-        => Ok(await _roles.GetPermissionIdsAsync(id));
+    {
+        var role = await _roles.GetByIdAsync(id);
+        if (role?.FullAccess == true)
+            return Ok((await _permissions.GetAllAsync()).Select(p => p.PermissionId).Order().ToList());
+        return Ok(await _roles.GetPermissionIdsAsync(id));
+    }
+
     private int CurrentUserId =>
     int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub")!);
 
+    /// <summary>
+    /// Replaces what a role grants. REFUSED for the Owner and Admin roles (409, <see cref="FullAccessRoles.CannotChange"/>):
+    /// they always hold every permission (script 126), so there is nothing to tick or untick - the procedure refuses
+    /// them too. While script 126 is not applied the replace from before it runs, after the same check here.
+    /// </summary>
     [HttpPut("{id:int}/permissions")]
     [HasPermission("ROLE_MANAGE")]
     public async Task<IActionResult> SetRolePermissions(int id, [FromBody] int[] permissionIds)
     {
-        await _roles.SetPermissionsAsync(id, permissionIds ?? Array.Empty<int>(), CurrentUserId);
+        var role = await _roles.GetByIdAsync(id);
+        if (role is null)
+            return NotFound(new { error = "Role not found." });
+        if (role.FullAccess)
+            return Conflict(new { error = FullAccessRoles.CannotChange });
+
+        var ids = permissionIds ?? Array.Empty<int>();
+        try
+        {
+            await _roles.SavePermissionsAsync(id, ids, CurrentUserId);
+        }
+        catch (MissingScriptException missing)
+        {
+            HttpContext.RequestServices?.GetService<MissingScriptWarning>()
+                ?.FellBack(missing, "role permissions are saved with the replace from before it");
+            await _roles.SetPermissionsAsync(id, ids, CurrentUserId);
+        }
+        catch (SqlException ex) when (ex.Number == 50000)
+        {
+            // A RAISERROR from the procedure (the two full-access roles, a permission that no longer exists).
+            return Conflict(new { error = ex.Message });
+        }
         await NotifyRolesAsync();
         return NoContent();
     }
 
+    /// <summary>
+    /// A new role. A name of the Owner or Admin role ("admin", "System Admin", ...) is refused: it would hold every
+    /// permission (script 126) without anybody ticking a box.
+    /// </summary>
     [HttpPost]
     [HasPermission("ROLE_MANAGE")]
     public async Task<IActionResult> Create([FromBody] RoleRequest request)
     {
-        var id = await _roles.CreateAsync(request.Name, CurrentUserId);
+        var name = request.Name ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+            return BadRequest(new { error = "Role name is required." });
+        if (FullAccessRoles.IsFullAccess(name.Trim()))
+            return BadRequest(new { error = FullAccessRoles.ReservedName });
+
+        var id = await _roles.CreateAsync(name, CurrentUserId);
         await NotifyRolesAsync();
         return CreatedAtAction(nameof(GetRoles), new { id }, new { roleId = id });
     }
 
+    /// <summary>
+    /// Renames a role (system roles are never renamed: the repository's guard). The Owner and Admin roles keep their
+    /// names, and no role may take one of theirs (script 126): either would move every permission with a rename. "Keep"
+    /// means the same name but for the case of its letters (FullAccessRoles.SameName; saved without spaces at either end),
+    /// so neither can take the other's name: "Owner" -> "Administrator", then "Admin" -> "Owner" would make the Admin's
+    /// role the one payroll approval admits; and "Ow ner", still full access, would be a role payroll approval (which
+    /// compares the exact name 'Owner') admits nobody through.
+    /// </summary>
     [HttpPut("{id:int}")]
     [HasPermission("ROLE_MANAGE")]
     public async Task<IActionResult> Update(int id, [FromBody] RoleRequest request)
     {
-        await _roles.UpdateAsync(id, request.Name, CurrentUserId);
+        var name = request.Name ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+            return BadRequest(new { error = "Role name is required." });
+        var role = await _roles.GetByIdAsync(id);
+        if (role?.FullAccess == true && !FullAccessRoles.SameName(role.Name, name))
+            return BadRequest(new { error = FullAccessRoles.KeepName });
+        if (role?.FullAccess != true && FullAccessRoles.IsFullAccess(name.Trim()))
+            return BadRequest(new { error = FullAccessRoles.ReservedName });
+
+        await _roles.UpdateAsync(id, role?.FullAccess == true ? name.Trim() : name, CurrentUserId);
         await NotifyRolesAsync();
         return NoContent();
     }
