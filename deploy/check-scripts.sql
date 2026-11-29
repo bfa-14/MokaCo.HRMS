@@ -109,7 +109,10 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                       AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0, 1, 0),
        N'attendance.usp_RosterRebuild_GetDaysToCheck (an earlier copy of 125 lacks it); usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide carry its block'),
  (126, N'126_owner_admin_full_access.sql',         @fa126,
-       N'security.usp_Role_SavePermissions, and no check it edited holds its old text (security.fn_FullAccess_Pending): a later script put one back, run 126 again');
+       N'security.usp_Role_SavePermissions, and no check it edited holds its old text (security.fn_FullAccess_Pending): a later script put one back, run 126 again'),
+ (127, N'127_sis_payroll_posting.sql',             IIF(OBJECT_ID('payroll.usp_SisPosting_GetForRun') IS NOT NULL
+                                                       AND CHARINDEX(N'RetryAfterUtc', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_SisPosting_GetForRun')), N'')) > 0, 1, 0),
+       N'payroll.usp_SisPosting_GetForRun returns RetryAfterUtc (an earlier copy of the script did not)');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

@@ -82,6 +82,12 @@ public static class Scripts
     public const string OwnerAdminFullAccess126 = "docs/126_owner_admin_full_access.sql";
 
     /// <summary>
+    /// Each approved payroll run posted to the SIS expenses: the SIS link (settings, encrypted SIS user, branch map), the
+    /// run's employment cost per branch, the posting log, the permission SIS_LINK_ADMIN.
+    /// </summary>
+    public const string SisPayrollPosting127 = "docs/127_sis_payroll_posting.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -140,5 +146,7 @@ public static class Scripts
         // half-way still reads as missing. check-scripts.sql also asks security.fn_FullAccess_Pending() whether a later
         // script put an old check back (a function: the API's login may not see it, so it is not the marker).
         new(OwnerAdminFullAccess126, "security.usp_Role_SavePermissions"),
+        // The last procedure the script creates: a run that stopped half-way still reads as missing.
+        new(SisPayrollPosting127, "payroll.usp_SisPosting_GetForRun"),
     ];
 }
