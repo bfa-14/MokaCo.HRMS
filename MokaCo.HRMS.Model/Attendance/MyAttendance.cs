@@ -12,6 +12,12 @@ public class MyAttendance
     public string Month { get; set; } = string.Empty;
     /// <summary>The company's today (Beirut).</summary>
     public DateTime Today { get; set; }
+
+    /// <summary>
+    /// Set to "No salary, attendance or roster" (script 124): no attendance and no roster at all, so the lists below are
+    /// empty and the page says so in one line (no "Something wrong?", no next days).
+    /// </summary>
+    public bool IsExempt { get; set; }
     public List<MyPunch> TodayPunches { get; set; } = new();
     public List<MyAttendanceDay> NextDays { get; set; } = new();
     public List<MyAttendanceDay> Days { get; set; } = new();

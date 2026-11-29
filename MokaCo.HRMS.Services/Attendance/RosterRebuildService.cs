@@ -34,7 +34,7 @@ public class RosterRebuildService : IRosterRebuildService
     public const string BadMonth = "The month must look like 2026-11.";
     public const string NoPreview = "Open the preview first.";
     public const string ChosenTwice = "The same day was chosen twice.";
-    public const string ShiftOrRest = "Choose an active shift or a rest day for each day with one punch.";
+    public const string ShiftOrRest = "Choose an active shift or a rest day for each day to confirm.";
     public const string NotFound = "That roster rebuild was not found.";
     public const string NotAvailable =
         "Rebuilding a roster from attendance is not available yet: the database update for it has not been applied.";
@@ -81,7 +81,9 @@ public class RosterRebuildService : IRosterRebuildService
             _logger?.LogWarning(ex,
                 "Roster rebuild {RebuildId}: saved and approved, but the month could not be worked out again (or its late arrivals excused) now; the page offers Try again and the nightly run finishes it.",
                 committed.RebuildId);
+            return result;
         }
+        await NameDaysToCheck(result, callerUserId);
         return result;
     }
 
@@ -108,7 +110,26 @@ public class RosterRebuildService : IRosterRebuildService
             ExcuseLateEarly = finished.ExcuseLateEarly,
         };
         Apply(result, finished);
+        await NameDaysToCheck(result, callerUserId);
         return result;
+    }
+
+    /// <summary>
+    /// The days to check, named (the count alone did not say which). Read only when there are some; a failure to read
+    /// them never fails the action: the count still says how many, and the page says to look on Daily attendance.
+    /// </summary>
+    private async Task NameDaysToCheck(RosterRebuildResult result, int? callerUserId)
+    {
+        if (result.DaysToCheck is not > 0)
+            return;
+        try
+        {
+            result.DaysToCheckList = (await _repo.GetDaysToCheckAsync(result.RebuildId, callerUserId)).ToList();
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Roster rebuild {RebuildId}: its days to check could not be read; the result gives their count only.", result.RebuildId);
+        }
     }
 
     /// <summary>The nightly net: every recent run whose finish never completed (attendance.usp_RosterRebuild_FinishPending).</summary>

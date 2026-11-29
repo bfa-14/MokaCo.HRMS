@@ -126,6 +126,6 @@ public static class Scripts
         new(OwnerExemption124, "hr.usp_Employee_SetExempt"),
         // The last procedure the script creates, after it edits three procedures in place: a run that stopped half-way
         // still reads as missing. check-scripts.sql also reads the three edited procedures for the script's block.
-        new(RosterRebuild125, "attendance.usp_RosterRebuild_FinishPending"),
+        new(RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck"),
     ];
 }

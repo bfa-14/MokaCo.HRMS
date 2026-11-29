@@ -18,7 +18,7 @@
    Phase 3: an unchanged rebuilt month cannot be submitted again ("has not changed since").
    Phase 4, the refusals: an open roster request (withdraw it), a plan that moved since the preview, a choice on a day
    that has not one punch, a caller without the permission, a month that has not started, a row changed or added
-   while the commit was writing (simulated by a trigger), a chosen shift that is not one of the branch's.
+   while the commit was writing (simulated by a trigger), a chosen shift that is not active.
    Phase 5, nights: a night left 70 minutes late before an evening (the morning punch is the night's, the next day is
    the evening); a night then a morning the same day (the night does not take the morning's first punch); a pinned
    morning worked as a night (the kept row, not the suggestion, decides: the morning punch stays on the next day, to
@@ -31,6 +31,15 @@
    no day for him and the attribution check lists nothing; a choice for one of his days is refused.
    Phase 8: a working row without a shift (IsRestDay 0, ShiftId NULL) is rewritten by the commit, not refused as a row
    "changed since the preview" (the NULL-safe check of what the plan read).
+   Phase 9: the branch's shifts are every source together (a staffing row for one shift keeps the roster's other one) and
+   the shifts the punches fit when no listed one does: a branch with no staffing requirements whose roster knew only the
+   morning gets the night and the evening its people worked (the list used to be the roster's alone: every night became
+   a morning and an evening); a shift that is not the branch's may be chosen for a one-punch day; nothing to check after.
+   Phase 10: a night whose IN punch is missing (once, and twice in a row) is a night with one punch to confirm instead of
+   a 16-hour "morning" and every night after it the same; nights that end as the morning starts keep their out punch; a
+   double shift after a rest day (somebody who works no nights) is a day too long to confirm; after the commit nothing
+   is to check; a roster row changed afterwards makes a finish name the day to check, which only a holder of the
+   permission may read.
    Runs on a dev database: each phase in a transaction that is rolled back; seeded rows start with 'QA3 '. Uses the
    PREVIOUS month (every day of it is in the past). Prints 'ok rebuild_from_attendance', or raises the first wrong
    result. Needs 124 and 125.
@@ -535,7 +544,7 @@ BEGIN
         ELSE IF @case = 3 /* a choice on a day that has no single punch */
         BEGIN
             SET @choices = CONCAT(N'[{"employeeId":', @E, N',"workDate":"', CONVERT(CHAR(10), DATEADD(DAY, 1, @PM), 120), N'","shiftId":', @Mor, N',"isRestDay":false}]');
-            SET @expect = N'A shift can only be chosen for a day with one punch.';
+            SET @expect = N'A shift can only be chosen for a day the preview asks to confirm.';
         END
         ELSE IF @case = 4 /* nobody's permission */
             SET @expect = N'You do not have the permission to rebuild a roster from attendance.';
@@ -555,10 +564,11 @@ BEGIN
             EXEC (@trg);
             SET @expect = N'The roster or the attendance changed since the preview was opened. Open the preview again.';
         END
-        ELSE              /* a chosen shift that is not one of the branch's (an active shift nobody works there) */
+        ELSE              /* a chosen shift that is not active (any ACTIVE shift may be chosen, the branch's or not: phase 9) */
         BEGIN
+            UPDATE attendance.SHIFT SET IsActive = 0 WHERE ShiftId = @Other;
             SET @choices = CONCAT(N'[{"employeeId":', @E, N',"workDate":"', CONVERT(CHAR(10), @PM, 120), N'","shiftId":', @Other, N',"isRestDay":false}]');
-            SET @expect = N'Choose one of the branch''s shifts or a rest day for each day with one punch.';
+            SET @expect = N'Choose an active shift or a rest day for each day to confirm.';
         END
 
         DECLARE @Month DATE = CASE WHEN @case = 5 THEN DATEADD(MONTH, 2, @PM) ELSE @PM END;
@@ -894,7 +904,7 @@ BEGIN TRY
                                                  @ExcuseLateEarly = 0, @CallerUserId = @Owner;
     END TRY
     BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
-    IF ISNULL(@err, N'') <> N'A shift can only be chosen for a day with one punch.'
+    IF ISNULL(@err, N'') <> N'A shift can only be chosen for a day the preview asks to confirm.'
     BEGIN
         SET @msg = CONCAT('FAIL rebuild_from_attendance (exempt): a choice for X should be refused, got ', ISNULL(@err, 'no refusal'));
         RAISERROR(@msg, 16, 1);
@@ -969,6 +979,306 @@ BEGIN TRY
        OR NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY WHERE RebuildId = @rid AND WorkDate = @d2 AND BeforeExists = 1
                       AND BeforeShiftId IS NULL AND BeforeIsRestDay = 0 AND AfterShiftId = @Mor)
         RAISERROR('FAIL rebuild_from_attendance (no shift): the rows without a shift should be rewritten and logged.', 16, 1);
+
+    IF @@TRANCOUNT > 0 ROLLBACK;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    DECLARE @failure NVARCHAR(4000) = ERROR_MESSAGE();
+    RAISERROR(@failure, 16, 1);
+END CATCH;
+GO
+/* ---- Phase 9: the branch's shifts are every source together, and the shifts the punches fit when no listed one does ---- */
+SET NOCOUNT ON;
+SET XACT_ABORT OFF;
+SET QUOTED_IDENTIFIER ON;
+BEGIN TRAN;
+BEGIN TRY
+    DECLARE @msg NVARCHAR(2000), @h VARCHAR(64), @rid INT, @d DATE, @err NVARCHAR(2000) = NULL;
+    DECLARE @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
+    DECLARE @PM DATE = DATEADD(MONTH, -1, DATEFROMPARTS(YEAR(@Today), MONTH(@Today), 1));
+    DECLARE @PMEnd DATE = EOMONTH(@PM);
+    DECLARE @Dep INT = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+    DECLARE @Pos INT = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+    UPDATE core.SETTING SET SettingValue = '4' WHERE SettingKey = 'OvernightAttributionHours';
+    INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'qa3.rb.owner9', N'x', 1);
+    DECLARE @Owner INT = SCOPE_IDENTITY();
+    INSERT INTO security.USER_ROLE (UserId, RoleId) SELECT @Owner, RoleId FROM security.[ROLE] WHERE Name = N'Owner';
+    INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild Lists', 1);
+    DECLARE @B INT = SCOPE_IDENTITY();
+    /* hours no other shift of the database has, so the punches fit these and nothing else */
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB9 Morning', '07:10', '15:10', NULL, 0, 0, 1);
+    DECLARE @Mor INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB9 Evening', '15:10', '23:10', NULL, 0, 0, 1);
+    DECLARE @Eve INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB9 Night', '23:10', '07:10', NULL, 1, 0, 1);
+    DECLARE @Nig INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB9 Split', '11:40', '19:40', NULL, 0, 0, 1);
+    DECLARE @Spl INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB9 Other', '10:40', '18:40', NULL, 0, 0, 1);
+    DECLARE @Oth INT = SCOPE_IDENTITY();
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+    VALUES (@B, @Dep, @Pos, N'QA3 Lists J', '2020-01-01'), (@B, @Dep, @Pos, N'QA3 Lists R', '2020-01-01'), (@B, @Dep, @Pos, N'QA3 Lists L', '2020-01-01');
+    DECLARE @J INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 Lists J' AND BranchId = @B),
+            @R INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 Lists R' AND BranchId = @B),
+            @L INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 Lists L' AND BranchId = @B);
+    DECLARE @Dev INT = (SELECT TOP 1 DeviceId FROM attendance.DEVICE ORDER BY DeviceId);
+    IF @Dev IS NULL BEGIN INSERT INTO attendance.DEVICE (SerialNumber, BranchId) VALUES ('QA3-RB-0009', @B); SET @Dev = SCOPE_IDENTITY(); END
+    DECLARE @d9 DATE = DATEADD(DAY, 8, @PM);
+
+    /* the opening month's roster knew only the morning (every 7th day a rest day); J worked nights, R evenings, L mornings;
+       J's night of the 9th has no out punch (one punch, to confirm) */
+    DECLARE @p TABLE (E INT NOT NULL, T DATETIME2 NOT NULL);
+    SET @d = @PM;
+    WHILE @d <= @PMEnd
+    BEGIN
+        INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay)
+        SELECT e.Id, CASE WHEN DATEDIFF(DAY, @PM, @d) % 7 = 6 THEN NULL ELSE @Mor END, @d, CASE WHEN DATEDIFF(DAY, @PM, @d) % 7 = 6 THEN 1 ELSE 0 END
+        FROM (VALUES (@J), (@R), (@L)) e(Id);
+        IF DATEDIFF(DAY, @PM, @d) % 7 <> 6
+        BEGIN
+            INSERT INTO @p VALUES (@J, DATEADD(MINUTE, 23 * 60 + 5, CAST(@d AS DATETIME2))),
+                                  (@R, DATEADD(MINUTE, 15 * 60 + 5, CAST(@d AS DATETIME2))), (@R, DATEADD(MINUTE, 23 * 60 + 15, CAST(@d AS DATETIME2))),
+                                  (@L, DATEADD(MINUTE, 7 * 60 + 5, CAST(@d AS DATETIME2))), (@L, DATEADD(MINUTE, 15 * 60 + 15, CAST(@d AS DATETIME2)));
+            IF @d <> @d9 INSERT INTO @p VALUES (@J, DATEADD(MINUTE, 7 * 60 + 15, CAST(DATEADD(DAY, 1, @d) AS DATETIME2)));
+        END
+        SET @d = DATEADD(DAY, 1, @d);
+    END
+    INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+    SELECT @Dev, 'QA3RB9', E, T, 0, 'Device', CONCAT('QA3-RB9-', NEWID()), 0 FROM @p;
+
+    /* the branch's shifts: the morning from its roster, the night and the evening because the punches fit them (a list
+       from the roster alone gave every night as a morning and an evening) */
+    DECLARE @bs TABLE (ShiftId INT, Source VARCHAR(10));
+    INSERT INTO @bs SELECT ShiftId, Source FROM attendance.fn_RosterRebuild_BranchShifts(@B, @PM);
+    IF (SELECT COUNT(*) FROM @bs) <> 3
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Mor AND Source = 'Roster')
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Nig AND Source = 'Punches')
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Eve AND Source = 'Punches')
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (lists): the branch''s shifts should be the morning (Roster), the night and the evening (Punches), got ',
+                             STRING_AGG(CONCAT(s.Name, ' (', b.Source, ')'), ', '))
+        FROM @bs b JOIN attendance.SHIFT s ON s.ShiftId = b.ShiftId;
+        RAISERROR(@msg, 16, 1);
+    END
+
+    /* J's working days are nights with both punches, R's evenings, L's mornings; nothing is too long */
+    SELECT * INTO #plan FROM attendance.fn_RosterRebuild_Plan(@PM, @B, @Owner);
+    SELECT TOP 1 @msg = CONCAT('FAIL rebuild_from_attendance (lists): ', e.FullName, ' on ', CONVERT(CHAR(10), p.WorkDate, 120), ' got ', p.Reason, '/',
+                               ISNULL(s.Name, 'no shift'), '/', p.PunchCount, ' punch(es)')
+    FROM #plan p JOIN hr.EMPLOYEE e ON e.EmployeeId = p.EmployeeId LEFT JOIN attendance.SHIFT s ON s.ShiftId = p.NewShiftId
+    WHERE DATEDIFF(DAY, @PM, p.WorkDate) % 7 <> 6
+      AND NOT (p.EmployeeId = @J AND p.WorkDate = @d9)
+      AND NOT (p.EmployeeId = @J AND p.WorkDate = @PMEnd AND p.Reason IN ('OtherShift', 'OnePunch') AND p.NewShiftId = @Nig)
+      AND (p.PunchCount <> 2 OR p.Reason = 'LongDay'
+           OR p.NewShiftId <> CASE p.EmployeeId WHEN @J THEN @Nig WHEN @R THEN @Eve ELSE @Mor END)
+    ORDER BY p.EmployeeId, p.WorkDate;
+    IF @@ROWCOUNT > 0 RAISERROR(@msg, 16, 1);
+    IF NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @J AND WorkDate = @d9 AND Reason = 'OnePunch' AND NeedsConfirm = 1 AND NewShiftId = @Nig)
+        RAISERROR('FAIL rebuild_from_attendance (lists): J''s 9th (one punch) should be to confirm, suggested the night.', 16, 1);
+
+    /* every source together: a staffing row for the morning and a roster row on the split shift keep the others listed */
+    INSERT INTO attendance.STAFFING_REQUIREMENT (BranchId, DayOfWeek, ShiftId, MinOnDuty, IsActive) VALUES (@B, NULL, @Mor, 1, 1);
+    UPDATE attendance.SHIFT_ASSIGNMENT SET ShiftId = @Spl WHERE EmployeeId = @L AND WorkDate = DATEADD(DAY, 1, @PM);
+    DELETE FROM @bs;
+    INSERT INTO @bs SELECT ShiftId, Source FROM attendance.fn_RosterRebuild_BranchShifts(@B, @PM);
+    IF (SELECT COUNT(*) FROM @bs) <> 4
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Mor AND Source = 'Staffing')
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Spl AND Source = 'Roster')
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Nig AND Source = 'Punches')
+       OR NOT EXISTS (SELECT 1 FROM @bs WHERE ShiftId = @Eve AND Source = 'Punches')
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (lists): with a staffing row the list should still hold every source, got ',
+                             STRING_AGG(CONCAT(s.Name, ' (', b.Source, ')'), ', '))
+        FROM @bs b JOIN attendance.SHIFT s ON s.ShiftId = b.ShiftId;
+        RAISERROR(@msg, 16, 1);
+    END
+
+    /* a shift that is not the branch's may be chosen for a day to confirm (the picker offers it after the branch's) */
+    TRUNCATE TABLE #plan;
+    INSERT INTO #plan SELECT * FROM attendance.fn_RosterRebuild_Plan(@PM, @B, @Owner);
+    SELECT TOP 1 @h = PlanHash FROM #plan;
+    DECLARE @choices NVARCHAR(MAX) = CONCAT(N'[{"employeeId":', @J, N',"workDate":"', CONVERT(CHAR(10), @d9, 120), N'","shiftId":', @Oth, N',"isRestDay":false}]');
+    DECLARE @c TABLE (RebuildId INT, MonthDate DATE, FromDate DATE, ToDate DATE, DaysChanged INT, DaysChosen INT, BranchesApproved INT, Branches INT, ExcuseLateEarly BIT);
+    BEGIN TRY
+        INSERT INTO @c EXEC attendance.usp_RosterRebuild_Commit @MonthDate = @PM, @BranchId = @B, @PlanHash = @h, @ChoicesJson = @choices,
+                                                                @ExcuseLateEarly = 0, @CallerUserId = @Owner;
+    END TRY
+    BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+    IF @err IS NOT NULL
+    BEGIN
+        SET @msg = CONCAT('FAIL rebuild_from_attendance (lists): the commit with a shift that is not the branch''s was refused: ', @err);
+        RAISERROR(@msg, 16, 1);
+    END
+    SELECT @rid = RebuildId FROM @c;
+    IF NOT EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @J AND WorkDate = @d9 AND ShiftId = @Oth AND IsRestDay = 0)
+       OR EXISTS (SELECT 1 FROM attendance.SHIFT_ASSIGNMENT WHERE EmployeeId = @J AND WorkDate BETWEEN @PM AND @PMEnd AND WorkDate <> @d9
+                  AND DATEDIFF(DAY, @PM, WorkDate) % 7 <> 6 AND ISNULL(ShiftId, -1) <> @Nig)
+        RAISERROR('FAIL rebuild_from_attendance (lists): J should be on the night every working day but the 9th (the shift chosen).', 16, 1);
+    EXEC attendance.usp_RosterRebuild_Finish @RebuildId = @rid, @CallerUserId = @Owner, @Quiet = 1;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid AND FinishedAtUtc IS NOT NULL AND DaysToCheck = 0)
+       OR EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_CHECK WHERE RebuildId = @rid)
+        RAISERROR('FAIL rebuild_from_attendance (lists): after the finish the attendance should agree with the plan (no day to check).', 16, 1);
+
+    IF @@TRANCOUNT > 0 ROLLBACK;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    DECLARE @failure NVARCHAR(4000) = ERROR_MESSAGE();
+    RAISERROR(@failure, 16, 1);
+END CATCH;
+GO
+
+/* ---- Phase 10: a night whose IN punch is missing, a night that ends as the morning starts, a day too long; the days to check named ---- */
+SET NOCOUNT ON;
+SET XACT_ABORT OFF;
+SET QUOTED_IDENTIFIER ON;
+BEGIN TRAN;
+BEGIN TRY
+    DECLARE @msg NVARCHAR(2000), @h VARCHAR(64), @rid INT, @d DATE, @err NVARCHAR(2000) = NULL;
+    DECLARE @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
+    DECLARE @PM DATE = DATEADD(MONTH, -1, DATEFROMPARTS(YEAR(@Today), MONTH(@Today), 1));
+    DECLARE @PMEnd DATE = EOMONTH(@PM);
+    DECLARE @Dep INT = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId);
+    DECLARE @Pos INT = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+    UPDATE core.SETTING SET SettingValue = '4' WHERE SettingKey = 'OvernightAttributionHours';
+    INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'qa3.rb.owner10', N'x', 1);
+    DECLARE @Owner INT = SCOPE_IDENTITY();
+    INSERT INTO security.USER_ROLE (UserId, RoleId) SELECT @Owner, RoleId FROM security.[ROLE] WHERE Name = N'Owner';
+    INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild Missing In', 1);
+    DECLARE @B INT = SCOPE_IDENTITY();
+    /* three shifts end to end (the night ends as the morning starts), on hours no other shift of the database has */
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB10 Morning', '07:10', '15:10', NULL, 0, 0, 1);
+    DECLARE @Mor INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB10 Evening', '15:10', '23:10', NULL, 0, 0, 1);
+    DECLARE @Eve INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.SHIFT (Name, StartTime, EndTime, GraceMinutes, CrossesMidnight, BreakMinutes, IsActive)
+    VALUES (N'QA3 RB10 Night', '23:10', '07:10', NULL, 1, 0, 1);
+    DECLARE @Nig INT = SCOPE_IDENTITY();
+    INSERT INTO attendance.STAFFING_REQUIREMENT (BranchId, DayOfWeek, ShiftId, MinOnDuty, IsActive)
+    VALUES (@B, NULL, @Mor, 1, 1), (@B, NULL, @Eve, 1, 1), (@B, NULL, @Nig, 1, 1);
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+    VALUES (@B, @Dep, @Pos, N'QA3 MissingIn J', '2020-01-01'), (@B, @Dep, @Pos, N'QA3 MissingIn D', '2020-01-01');
+    DECLARE @J INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 MissingIn J' AND BranchId = @B),
+            @Db INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 MissingIn D' AND BranchId = @B);
+    DECLARE @Dev INT = (SELECT TOP 1 DeviceId FROM attendance.DEVICE ORDER BY DeviceId);
+    IF @Dev IS NULL BEGIN INSERT INTO attendance.DEVICE (SerialNumber, BranchId) VALUES ('QA3-RB-0010', @B); SET @Dev = SCOPE_IDENTITY(); END
+    DECLARE @d7 DATE = DATEADD(DAY, 7, @PM), @d12 DATE = DATEADD(DAY, 11, @PM), @d13 DATE = DATEADD(DAY, 12, @PM),
+            @d16 DATE = DATEADD(DAY, 15, @PM), @d17 DATE = DATEADD(DAY, 16, @PM), @d18 DATE = DATEADD(DAY, 17, @PM);
+
+    /* the draft: the morning for both (every 7th day a rest day). J works nights - 23:05 to 07:15 the next morning - and
+       forgot the IN of the 12th (only its 07:15 out on the 13th), and the INs of the 16th and the 17th, two nights in a
+       row. D works mornings and, after the rest day of the 7th (index 6), a double shift on the 8th from 07:05 to 23:15. */
+    DECLARE @p TABLE (E INT NOT NULL, T DATETIME2 NOT NULL);
+    SET @d = @PM;
+    WHILE @d <= @PMEnd
+    BEGIN
+        INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay)
+        SELECT e.Id, CASE WHEN DATEDIFF(DAY, @PM, @d) % 7 = 6 THEN NULL ELSE @Mor END, @d, CASE WHEN DATEDIFF(DAY, @PM, @d) % 7 = 6 THEN 1 ELSE 0 END
+        FROM (VALUES (@J), (@Db)) e(Id);
+        IF DATEDIFF(DAY, @PM, @d) % 7 <> 6
+        BEGIN
+            IF @d NOT IN (@d12, @d16, @d17) INSERT INTO @p VALUES (@J, DATEADD(MINUTE, 23 * 60 + 5, CAST(@d AS DATETIME2)));
+            INSERT INTO @p VALUES (@J, DATEADD(MINUTE, 7 * 60 + 15, CAST(DATEADD(DAY, 1, @d) AS DATETIME2))),
+                                  (@Db, DATEADD(MINUTE, 7 * 60 + 5, CAST(@d AS DATETIME2))),
+                                  (@Db, DATEADD(MINUTE, CASE WHEN @d = @d7 THEN 23 * 60 + 15 ELSE 15 * 60 + 15 END, CAST(@d AS DATETIME2)));
+        END
+        SET @d = DATEADD(DAY, 1, @d);
+    END
+    INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed)
+    SELECT @Dev, 'QA3RB10', E, T, 0, 'Device', CONCAT('QA3-RB10-', NEWID()), 0 FROM @p;
+
+    SELECT * INTO #plan FROM attendance.fn_RosterRebuild_Plan(@PM, @B, @Owner);
+    /* J: every working day a night with its two punches (the out at 07:15, after the morning's start, still the night's:
+       a 16-hour "morning" from 07:15 to 23:05 is the split that does not agree); the 12th one punch to confirm, the
+       night whose IN is missing, its punch the 13th's 07:15; the 13th a night again */
+    SELECT TOP 1 @msg = CONCAT('FAIL rebuild_from_attendance (missing in): J on ', CONVERT(CHAR(10), p.WorkDate, 120), ' got ', p.Reason, '/',
+                               ISNULL(s.Name, 'no shift'), '/', p.PunchCount, ' punch(es) from ', CONVERT(CHAR(16), p.FirstPunch, 120))
+    FROM #plan p LEFT JOIN attendance.SHIFT s ON s.ShiftId = p.NewShiftId
+    WHERE p.EmployeeId = @J AND DATEDIFF(DAY, @PM, p.WorkDate) % 7 <> 6 AND p.WorkDate NOT IN (@d12, @d16, @d17)
+      AND (p.PunchCount <> 2 OR p.NewShiftId <> @Nig OR p.NeedsConfirm = 1
+           OR p.FirstPunch <> DATEADD(MINUTE, 23 * 60 + 5, CAST(p.WorkDate AS DATETIME2)))
+    ORDER BY p.WorkDate;
+    IF @@ROWCOUNT > 0 RAISERROR(@msg, 16, 1);
+    IF NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @J AND WorkDate = @d12 AND Reason = 'NightNoIn' AND NightNoIn = 1 AND NeedsConfirm = 1
+                   AND NewShiftId = @Nig AND PunchCount = 1 AND FirstPunch = DATEADD(MINUTE, 7 * 60 + 15, CAST(@d13 AS DATETIME2)))
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (missing in): J''s 12th should be a night whose IN is missing (to confirm), got ',
+                             p.Reason, '/', s.Name, '/', p.PunchCount, ' punch(es) from ', CONVERT(CHAR(16), p.FirstPunch, 120))
+        FROM #plan p LEFT JOIN attendance.SHIFT s ON s.ShiftId = p.NewShiftId WHERE p.EmployeeId = @J AND p.WorkDate = @d12;
+        RAISERROR(@msg, 16, 1);
+    END
+    /* two INs missing in a row: two nights to confirm, each with the next morning's punch */
+    IF (SELECT COUNT(*) FROM #plan WHERE EmployeeId = @J AND Reason = 'NightNoIn' AND NeedsConfirm = 1 AND NewShiftId = @Nig AND PunchCount = 1
+          AND ((WorkDate = @d16 AND FirstPunch = DATEADD(MINUTE, 7 * 60 + 15, CAST(@d17 AS DATETIME2)))
+            OR (WorkDate = @d17 AND FirstPunch = DATEADD(MINUTE, 7 * 60 + 15, CAST(@d18 AS DATETIME2))))) <> 2
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (missing in): J''s 16th and 17th should be nights whose IN is missing, got ',
+                             STRING_AGG(CONCAT(CONVERT(CHAR(10), p.WorkDate, 120), ' ', p.Reason, '/', s.Name, '/', p.PunchCount), '; '))
+        FROM #plan p LEFT JOIN attendance.SHIFT s ON s.ShiftId = p.NewShiftId WHERE p.EmployeeId = @J AND p.WorkDate IN (@d16, @d17);
+        RAISERROR(@msg, 16, 1);
+    END
+    /* D: the rest day stays one (D works no nights), the double shift is a day too long, to confirm, on the morning */
+    IF NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @Db AND WorkDate = DATEADD(DAY, -1, @d7) AND PunchCount = 0 AND NewIsRestDay = 1)
+       OR NOT EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @Db AND WorkDate = @d7 AND Reason = 'LongDay' AND NeedsConfirm = 1
+                      AND NewShiftId = @Mor AND PunchCount = 2)
+        RAISERROR('FAIL rebuild_from_attendance (missing in): D''s double shift should be a day too long to confirm, the rest day before it a rest day.', 16, 1);
+    IF EXISTS (SELECT 1 FROM #plan WHERE EmployeeId = @Db AND WorkDate <> @d7 AND (Reason IN ('LongDay', 'NightNoIn') OR NeedsConfirm = 1))
+        RAISERROR('FAIL rebuild_from_attendance (missing in): only D''s double shift is to confirm.', 16, 1);
+
+    /* confirmed as suggested: saved, worked out again, and the attendance agrees with the plan everywhere */
+    SELECT TOP 1 @h = PlanHash FROM #plan;
+    DECLARE @c TABLE (RebuildId INT, MonthDate DATE, FromDate DATE, ToDate DATE, DaysChanged INT, DaysChosen INT, BranchesApproved INT, Branches INT, ExcuseLateEarly BIT);
+    INSERT INTO @c EXEC attendance.usp_RosterRebuild_Commit @MonthDate = @PM, @BranchId = @B, @PlanHash = @h, @ExcuseLateEarly = 0, @CallerUserId = @Owner;
+    SELECT @rid = RebuildId FROM @c;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY WHERE RebuildId = @rid AND EmployeeId = @J AND WorkDate = @d12 AND Reason = 'NightNoIn' AND AfterShiftId = @Nig)
+       OR NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_DAY WHERE RebuildId = @rid AND EmployeeId = @Db AND WorkDate = @d7 AND Reason = 'LongDay' AND Changed = 0)
+        RAISERROR('FAIL rebuild_from_attendance (missing in): the two days to confirm should be logged.', 16, 1);
+    EXEC attendance.usp_RosterRebuild_Finish @RebuildId = @rid, @CallerUserId = @Owner, @Quiet = 1;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid AND FinishedAtUtc IS NOT NULL AND DaysToCheck = 0)
+       OR EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD_CHECK WHERE RebuildId = @rid)
+    BEGIN
+        SELECT TOP 1 @msg = CONCAT('FAIL rebuild_from_attendance (missing in): the attendance places punches elsewhere than the plan, first employee ',
+                                   g.EmployeeId, ' on ', CONVERT(CHAR(10), g.WorkDate, 120), ': plan ', g.PlanPunches, ', attendance ', g.SavedPunches)
+        FROM attendance.fn_RosterRebuild_AttributionGaps(@PM, @B) g ORDER BY g.WorkDate;
+        RAISERROR(@msg, 16, 1);
+    END
+    IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @J AND WorkDate = @d13
+                   AND FirstInUtc = DATEADD(MINUTE, 23 * 60 + 5, CAST(@d13 AS DATETIME2))
+                   AND LastOutUtc = DATEADD(MINUTE, 7 * 60 + 15, CAST(DATEADD(DAY, 1, @d13) AS DATETIME2)))
+        RAISERROR('FAIL rebuild_from_attendance (missing in): J''s 13th should be the night from 23:05 to 07:15.', 16, 1);
+
+    /* the days to check are named: a roster row changed by hand afterwards (the 13th a morning) moves the 13th's 07:15
+       off the 12th, and a finish run again names the 12th (the 13th keeps two punches, 07:15 and 23:05) */
+    UPDATE attendance.SHIFT_ASSIGNMENT SET ShiftId = @Mor WHERE EmployeeId = @J AND WorkDate = @d13;
+    EXEC attendance.usp_RosterRebuild_Finish @RebuildId = @rid, @CallerUserId = @Owner, @Quiet = 1;
+    DECLARE @named TABLE (EmployeeId INT, FullName NVARCHAR(200), BranchId INT, WorkDate DATE, PlanPunches INT, SavedPunches INT);
+    INSERT INTO @named EXEC attendance.usp_RosterRebuild_GetDaysToCheck @RebuildId = @rid, @CallerUserId = @Owner;
+    IF (SELECT DaysToCheck FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid) <> (SELECT COUNT(*) FROM @named)
+       OR NOT EXISTS (SELECT 1 FROM @named WHERE EmployeeId = @J AND FullName = N'QA3 MissingIn J' AND WorkDate = @d12 AND BranchId = @B
+                      AND PlanPunches = 1 AND SavedPunches = 0)
+    BEGIN
+        SELECT @msg = CONCAT('FAIL rebuild_from_attendance (missing in): the days to check should name J''s 12th (plan 1, saved 0); count ',
+                             (SELECT DaysToCheck FROM attendance.ROSTER_REBUILD WHERE RebuildId = @rid), ', named: ',
+                             (SELECT STRING_AGG(CONCAT(FullName, ' ', CONVERT(CHAR(10), WorkDate, 120), ' ', PlanPunches, '/', SavedPunches), '; ') FROM @named));
+        RAISERROR(@msg, 16, 1);
+    END
+    /* somebody without the permission reads nothing (the refusal comes last: trap 21) */
+    INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'qa3.rb.nobody10', N'x', 1);
+    DECLARE @Nobody INT = SCOPE_IDENTITY();
+    BEGIN TRY
+        EXEC attendance.usp_RosterRebuild_GetDaysToCheck @RebuildId = @rid, @CallerUserId = @Nobody;
+    END TRY
+    BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH;
+    IF ISNULL(@err, N'') <> N'You do not have the permission to rebuild a roster from attendance.'
+        RAISERROR('FAIL rebuild_from_attendance (missing in): the days to check should be refused without the permission.', 16, 1);
 
     IF @@TRANCOUNT > 0 ROLLBACK;
 END TRY

@@ -11,7 +11,10 @@ public class RosterRebuildPreviewRequest
     public int? BranchId { get; set; }
 }
 
-/// <summary>A one-punch day the person confirmed or changed: a shift, or a rest day (ShiftId null).</summary>
+/// <summary>
+/// A day to confirm (one punch, a night whose IN is missing, a day too long) the person changed: any active shift, or a
+/// rest day (ShiftId null).
+/// </summary>
 public class RosterRebuildChoice
 {
     public int EmployeeId { get; set; }
@@ -91,6 +94,9 @@ public class RosterRebuildEmployee
 
     /// <summary>Days with no roster row that get one.</summary>
     public int DaysAdded { get; set; }
+
+    /// <summary>Days with at least one punch. 0 = no punch all month (not on the fingerprint device?): every working day becomes a rest day.</summary>
+    public int PunchedDays { get; set; }
 }
 
 /// <summary>Result set 4: one employee-day — the row now, the punches, the row proposed and why.</summary>
@@ -115,7 +121,9 @@ public class RosterRebuildDay
 
     /// <summary>
     /// Paid, Manual, Pinned, Dismissed, Decided, Holiday, NoShift (left alone); Leave, HalfDayLeave; Worked, OtherShift,
-    /// WorkedRestDay, WorkedNoRow, WorkedHoliday (2 or more punches); OnePunch (to confirm); NoPunches, Rest.
+    /// WorkedRestDay, WorkedNoRow, WorkedHoliday (2 or more punches); to confirm: OnePunch, NightNoIn (one punch early the
+    /// next morning: a night whose IN punch is missing) and LongDay (punches longer than any of the branch's shifts by
+    /// more than 4 hours); NoPunches, Rest.
     /// </summary>
     public string Reason { get; set; } = string.Empty;
     public bool Changed { get; set; }
@@ -123,7 +131,10 @@ public class RosterRebuildDay
     public bool LeftAlone { get; set; }
 }
 
-/// <summary>Result set 5: a shift the days of a branch may take (the one-punch picker), with its hours on the 1st.</summary>
+/// <summary>
+/// Result set 5: per branch, every active shift with its hours on the 1st — the branch's shifts (what a day may be given)
+/// first, then the others (Source "Other"; the picker of a day to confirm offers them after the branch's).
+/// </summary>
 public class RosterRebuildShift
 {
     public int BranchId { get; set; }
@@ -133,7 +144,11 @@ public class RosterRebuildShift
     public TimeSpan EndTime { get; set; }
     public bool CrossesMidnight { get; set; }
 
-    /// <summary>Where the list came from: Staffing, Roster, Worked or Active.</summary>
+    /// <summary>
+    /// Why the shift is the branch's: Staffing (its staffing requirements), Roster (rostered there that month or the two
+    /// before), Worked (its records), Punches (the punches fit it and no listed shift), Active (nothing listed: every active
+    /// shift); Other = not one of the branch's shifts.
+    /// </summary>
     public string Source { get; set; } = string.Empty;
 }
 
@@ -185,6 +200,24 @@ public class RosterRebuildFinished
     public int? DaysToCheck { get; set; }
 }
 
+/// <summary>
+/// attendance.usp_RosterRebuild_GetDaysToCheck's row: a day whose punches the attendance places differently from the
+/// preview, as the run's last finish found it.
+/// </summary>
+public class RosterRebuildDayToCheck
+{
+    public int EmployeeId { get; set; }
+    public string FullName { get; set; } = string.Empty;
+    public int BranchId { get; set; }
+    public DateTime WorkDate { get; set; }
+
+    /// <summary>The punches the preview gave the day.</summary>
+    public int PlanPunches { get; set; }
+
+    /// <summary>The punches the attendance gives it on the roster as saved.</summary>
+    public int SavedPunches { get; set; }
+}
+
 /// <summary>attendance.usp_RosterRebuild_FinishPending's row (the nightly net).</summary>
 public class RosterRebuildPendingResult
 {
@@ -216,6 +249,12 @@ public class RosterRebuildResult
 
     /// <summary>Days whose punches the attendance places differently from the plan (0 expected; null = not checked).</summary>
     public int? DaysToCheck { get; set; }
+
+    /// <summary>
+    /// Those days, named (who, which day, the punches before and now) for the branches the caller sees; empty when there
+    /// are none or they could not be read (the count above still says how many).
+    /// </summary>
+    public List<RosterRebuildDayToCheck> DaysToCheckList { get; set; } = [];
 
     /// <summary>The run's month and the days it covered (from the 1st to yesterday in a month still running).</summary>
     public DateTime FromDate { get; set; }

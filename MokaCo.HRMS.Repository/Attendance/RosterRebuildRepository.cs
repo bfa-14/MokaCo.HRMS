@@ -81,6 +81,17 @@ public class RosterRebuildRepository : IRosterRebuildRepository
             return await LastRowAsync<RosterRebuildPendingResult>(grid) ?? new RosterRebuildPendingResult();
         });
 
+    public Task<IReadOnlyList<RosterRebuildDayToCheck>> GetDaysToCheckAsync(int rebuildId, int? callerUserId)
+        => MissingScriptException.GuardAsync(Scripts.RosterRebuild125, "attendance.usp_RosterRebuild_GetDaysToCheck", async () =>
+        {
+            using var db = _factory.Create();
+            var rows = await db.QueryAsync<RosterRebuildDayToCheck>(
+                "attendance.usp_RosterRebuild_GetDaysToCheck",
+                new { RebuildId = rebuildId, CallerUserId = callerUserId },
+                commandType: CommandType.StoredProcedure);
+            return (IReadOnlyList<RosterRebuildDayToCheck>)rows.ToList();
+        });
+
     /// <summary>
     /// The finish RUNS attendance.usp_Anomaly_DecideAll instead of capturing it (trap 14: an INSERT...EXEC around it breaks
     /// as soon as anything it calls captures a procedure), so decide-all's own result sets come first: the answer is the

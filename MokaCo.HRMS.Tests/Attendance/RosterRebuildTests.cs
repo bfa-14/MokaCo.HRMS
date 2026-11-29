@@ -194,6 +194,47 @@ public class RosterRebuildTests
         Assert.Null(result.DaysToCheck);
     }
 
+    [Fact]
+    public async Task The_days_to_check_are_named_after_the_commit_and_only_read_when_there_are_some()
+    {
+        var repo = new Mock<IRosterRebuildRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.CommitAsync(It.IsAny<DateTime>(), 3, "ABC123", null, true, Caller)).ReturnsAsync(Committed(7));
+        repo.Setup(r => r.FinishAsync(7, Caller)).ReturnsAsync(new RosterRebuildFinished { RebuildId = 7, DaysToCheck = 2 });
+        repo.Setup(r => r.GetDaysToCheckAsync(7, Caller)).ReturnsAsync([
+            new RosterRebuildDayToCheck { EmployeeId = 4, FullName = "Lina Saad", WorkDate = new DateTime(2026, 11, 10), PlanPunches = 1, SavedPunches = 2 },
+            new RosterRebuildDayToCheck { EmployeeId = 4, FullName = "Lina Saad", WorkDate = new DateTime(2026, 11, 11), PlanPunches = 3, SavedPunches = 2 },
+        ]);
+        var service = new RosterRebuildService(repo.Object);
+
+        var result = await service.CommitAsync(Request(), Caller);
+
+        Assert.Equal(2, result.DaysToCheck);
+        Assert.Equal([new DateTime(2026, 11, 10), new DateTime(2026, 11, 11)], result.DaysToCheckList.Select(d => d.WorkDate));
+
+        // None to check: nothing more is read.
+        repo.Setup(r => r.FinishAsync(8, Caller)).ReturnsAsync(new RosterRebuildFinished { RebuildId = 8, DaysToCheck = 0 });
+        var none = await service.FinishAsync(8, Caller);
+        Assert.Empty(none.DaysToCheckList);
+        repo.Verify(r => r.GetDaysToCheckAsync(8, It.IsAny<int?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Days_to_check_that_cannot_be_read_leave_the_count_and_never_fail_the_action()
+    {
+        var repo = new Mock<IRosterRebuildRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.CommitAsync(It.IsAny<DateTime>(), 3, "ABC123", null, true, Caller)).ReturnsAsync(Committed(7));
+        repo.Setup(r => r.FinishAsync(7, Caller)).ReturnsAsync(new RosterRebuildFinished { RebuildId = 7, DaysToCheck = 3 });
+        repo.Setup(r => r.GetDaysToCheckAsync(7, Caller)).ThrowsAsync(new TimeoutException("slow"));
+        var log = new ListLogger<RosterRebuildService>();
+
+        var result = await new RosterRebuildService(repo.Object, log).CommitAsync(Request(), Caller);
+
+        Assert.True(result.Finished);
+        Assert.Equal(3, result.DaysToCheck);
+        Assert.Empty(result.DaysToCheckList);
+        Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning && l.Text.Contains("7"));
+    }
+
     /* ---- "Try again" and the nightly net ---- */
 
     [Fact]
@@ -206,10 +247,15 @@ public class RosterRebuildTests
             DaysChanged = 41, DaysChosen = 2, BranchesApproved = 3, Branches = 3, ExcuseLateEarly = true,
             DaysRederived = 0, AnomaliesExcused = 55, LateEarlyLeft = 0, MissingPunchesLeft = 6, DaysToCheck = 1,
         });
+        repo.Setup(r => r.GetDaysToCheckAsync(12, Caller)).ReturnsAsync([
+            new RosterRebuildDayToCheck { EmployeeId = 4, FullName = "Lina Saad", BranchId = 3, WorkDate = new DateTime(2026, 11, 10), PlanPunches = 1, SavedPunches = 2 },
+        ]);
 
         var result = await new RosterRebuildService(repo.Object).FinishAsync(12, Caller);
 
         Assert.True(result.Finished);
+        var named = Assert.Single(result.DaysToCheckList);
+        Assert.Equal(("Lina Saad", new DateTime(2026, 11, 10), 1, 2), (named.FullName, named.WorkDate, named.PlanPunches, named.SavedPunches));
         Assert.Equal((12, 41, 2, 3, 3, true), (result.RebuildId, result.DaysChanged, result.DaysChosen, result.BranchesApproved, result.Branches, result.ExcuseLateEarly));
         Assert.Equal((55, 0, 6, 1), (result.AnomaliesExcused, result.LateEarlyLeft, result.MissingPunchesLeft, result.DaysToCheck));
         Assert.Equal(new DateTime(2026, 11, 30), result.ToDate);
@@ -254,8 +300,8 @@ public class RosterRebuildTests
     [InlineData("You do not have the permission to rebuild a roster from attendance.", 403)]
     [InlineData("You can only plan rosters for the branches you manage.", 403)]
     [InlineData("That roster rebuild was not found.", 404)]
-    [InlineData("A shift can only be chosen for a day with one punch.", 400)]
-    [InlineData("Choose one of the branch's shifts or a rest day for each day with one punch.", 400)]
+    [InlineData("A shift can only be chosen for a day the preview asks to confirm.", 400)]
+    [InlineData("Choose an active shift or a rest day for each day to confirm.", 400)]
     [InlineData("Choose a month that has started: only days up to yesterday can be rebuilt from attendance.", 400)]
     [InlineData("Nobody worked in that branch that month: there is nothing to rebuild.", 400)]
     [InlineData("Branch not found.", 400)]
@@ -481,6 +527,7 @@ public class RosterRebuildTests
         var inMonth = DateTime.DaysInMonth(month.Year, month.Month);
         Assert.Equal(1, summary.Employees);
         Assert.Equal(worker, Assert.Single(employees).EmployeeId);
+        Assert.Equal(1, employees[0].PunchedDays);      // the 2nd only (0 = no punch all month: flagged on the page)
         Assert.DoesNotContain(days, d => d.EmployeeId == owner);
         Assert.Equal(inMonth, days.Count);
 
@@ -529,6 +576,40 @@ public class RosterRebuildTests
         Assert.True(night.RunsFinished >= 1, $"finished {night.RunsFinished}, failed {night.RunsFailed}: {night.FirstError}");
         Assert.NotNull(await db.QuerySingleAsync<DateTime?>(
             "SELECT FinishedAtUtc FROM attendance.ROSTER_REBUILD WHERE RebuildId = @id", new { id = committed.RebuildId }, tx));
+        await tx.RollbackAsync();
+    }
+
+    [DbFact]
+    public async Task The_days_to_check_map_by_name_for_who_may_and_are_refused_for_anyone_else_inside_a_transaction_rolled_back()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var (rebuild, employee) = await db.QuerySingleAsync<(int Rebuild, int Employee)>(
+            """
+            INSERT INTO hr.BRANCH (Name, IsActive) VALUES (N'QA3 Rebuild Check', 1); DECLARE @B INT = SCOPE_IDENTITY();
+            INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate)
+            SELECT @B, (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT), (SELECT TOP 1 PositionId FROM hr.[POSITION]), N'QA3 Rebuild Check E', '2020-01-01';
+            DECLARE @E INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.ROSTER_REBUILD (MonthDate, BranchId, FromDate, ToDate, RequestedByUserId, PlanHash, ExcuseLateEarly)
+            VALUES ('2026-10-01', @B, '2026-10-01', '2026-10-31', NULL, 'x', 0);
+            DECLARE @R INT = SCOPE_IDENTITY();
+            INSERT INTO attendance.ROSTER_REBUILD_CHECK (RebuildId, EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches)
+            VALUES (@R, @E, '2026-10-11', @B, 3, 2), (@R, @E, '2026-10-10', @B, 1, 2);
+            SELECT @R AS Rebuild, @E AS Employee;
+            """, transaction: tx);
+
+        var days = (await db.QueryAsync<RosterRebuildDayToCheck>("attendance.usp_RosterRebuild_GetDaysToCheck",
+            new { RebuildId = rebuild, CallerUserId = (int?)null }, tx, commandType: System.Data.CommandType.StoredProcedure)).ToList();
+
+        Assert.Equal([new DateTime(2026, 10, 10), new DateTime(2026, 10, 11)], days.Select(d => d.WorkDate));
+        Assert.All(days, d => Assert.Equal((employee, "QA3 Rebuild Check E"), (d.EmployeeId, d.FullName)));
+        Assert.Equal((1, 2), (days[0].PlanPunches, days[0].SavedPunches));
+        var nobody = await db.QuerySingleAsync<int>(
+            "INSERT INTO security.[USER] (Username, PasswordHash, IsActive) OUTPUT INSERTED.UserId VALUES (N'qa3.rb.check.nobody', N'x', 1);", transaction: tx);
+        var refused = await Assert.ThrowsAsync<SqlException>(() => db.QueryAsync<RosterRebuildDayToCheck>("attendance.usp_RosterRebuild_GetDaysToCheck",
+            new { RebuildId = rebuild, CallerUserId = nobody }, tx, commandType: System.Data.CommandType.StoredProcedure));
+        Assert.Equal("You do not have the permission to rebuild a roster from attendance.", refused.Message);
         await tx.RollbackAsync();
     }
 

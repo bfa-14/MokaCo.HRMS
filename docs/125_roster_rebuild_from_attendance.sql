@@ -12,9 +12,16 @@
      2 or more punches       a WORKING row on the branch's shift whose start (its hours in force that day,
                              attendance.fn_ShiftHoursOn) is nearest the first punch. A rest day that was worked, a
                              day with no row and a worked public holiday become working days the same way.
-     exactly 1 punch         the same suggestion, listed for a person to confirm or change (another of the branch's
-                             shifts, or a rest day). A choice made by an earlier rebuild is kept while the day still has
-                             the same punch.
+     exactly 1 punch         the same suggestion, listed for a person to confirm or change (any active shift - the
+                             branch's are offered first - or a rest day). A choice made by an earlier rebuild is kept while
+                             the day still has the same punch.
+     a night without its IN  a day with no punch of its own, of a person who works nights, before a day that begins
+                             within an hour of the end of one of the branch's nights and either runs longer than the
+                             branch's limit or holds that one punch alone: the punch is the night's OUT, the day a night
+                             with one punch, to confirm (NightNoIn). Left alone, a forgotten IN turned the next day into a
+                             16-hour morning, and every night after it the same until a rest day.
+     a day too long          2 or more punches running longer than the branch's longest shift by more than 4 hours: to
+                             confirm, like a one-punch day (LongDay: a double shift, or a night split the wrong way).
      no punch                a REST DAY (in the opening month: no absence, no deduction).
      left alone              days in a paid period, days with a manual attendance record, pinned days (auto-roster
                              "keep when regenerating"), days somebody decided by hand ("not on roster": dismissed as
@@ -38,8 +45,13 @@
    production text of fn_AttributedWorkDate is not in the repository (the stand-in's is inferred), so after the finish
    attendance.fn_RosterRebuild_AttributionGaps asks the function itself, on the saved month: ROSTER_REBUILD.DaysToCheck
    counts the days that differ (0 expected), attendance.usp_RosterRebuild_CheckAttribution lists them.
-   The branch's shifts: its staffing requirements (STAFFING_REQUIREMENT), else the shifts rostered in it (this month
-   and the two before), else the shifts its staff worked (ATTENDANCE_RECORD.RelatedShiftId), else every active shift.
+   Two splits that both agree with themselves (a night that ends as the morning starts: 23:00-07:00, 07:00-15:00) are
+   told apart first by the one that leaves no day too long.
+   The branch's shifts: ALL of its staffing requirements (STAFFING_REQUIREMENT), the shifts rostered in it (this month
+   and the two before) and the shifts its staff worked (ATTENDANCE_RECORD.RelatedShiftId) - a list from the first of
+   these alone missed a shift people worked (a roster with no night made every night a morning and an evening) - and the
+   active shifts the punches fit when no listed shift does ('Punches'); with none of those, every active shift. The
+   preview names each shift's source.
 
    NEW OBJECTS
      permission ROSTER_REBUILD    "Rebuild a month's roster from attendance" (card Attendance), granted once, on
@@ -79,6 +91,13 @@
                                         are not excused: they are counted); checks the attribution. Re-runnable: the
                                         API's "Try again" (POST api/roster/rebuild/{id}/finish) and the nightly net.
      attendance.usp_RosterRebuild_FinishPending   the nightly net: finishes every recent run whose finish never completed.
+     attendance.ROSTER_REBUILD_CHECK    the days to check of a run, as its last finish found them (written again by each
+                                        finish of the run).
+     attendance.usp_RosterRebuild_GetDaysToCheck  @RebuildId, @CallerUserId -> those days named (who, which day, the
+                                        punches before and now): the result lists them, each a link to Daily attendance.
+   The permission's first application also grants ATTENDANCE_VIEW to the Owner and Admin roles that lack it: the button
+   is on the Roster page, which the web opens with ATTENDANCE_VIEW (the stand-in's Owner role had neither) - with
+   REPORT_VIEW, which every role holding ATTENDANCE_VIEW holds (script 103, QA3 PAY-12).
 
    HOW THE MONTH IS APPROVED, AND WHY THIS WAY. Without a workflow request: ROSTER_MONTH.Status = 'Approved',
    ApprovedAt = the commit's moment (never earlier than the last row it wrote), RequestInstanceId = NULL; the commit
@@ -101,7 +120,8 @@
      approval stands like an approved request. A reversal of a request older than the rebuild never touches the month
      (the month no longer points at it).
 
-   The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_FinishPending, the LAST object this script creates.
+   The deploy guard (Scripts.Required): attendance.usp_RosterRebuild_GetDaysToCheck, the LAST object this script creates
+   (an earlier copy of 125, from before the merge or before the review of 29 Nov, lacks it and reads as missing).
    PEOPLE SET TO "NO SALARY, ATTENDANCE OR ROSTER" (script 124, hr.EMPLOYEE.IsExempt) ARE NEVER REBUILT: the plan leaves
    them out, so the preview never lists them (their punches stay in RAW_DEVICE_LOG), a choice for one of their days is
    refused like any day that is not a one-punch day of the plan, the commit writes and logs nothing for them, and the
@@ -154,7 +174,9 @@ INSERT INTO @own (Name, OwnColumn) VALUES
     (N'attendance.fn_RosterRebuild_AttributionGaps', NULL),
     (N'attendance.usp_RosterRebuild_CheckAttribution', NULL),
     (N'attendance.usp_RosterRebuild_Finish', NULL),
-    (N'attendance.usp_RosterRebuild_FinishPending', NULL);
+    (N'attendance.usp_RosterRebuild_FinishPending', NULL),
+    (N'attendance.ROSTER_REBUILD_CHECK', N'SavedPunches'),
+    (N'attendance.usp_RosterRebuild_GetDaysToCheck', NULL);
 SELECT @foreign = STRING_AGG(o.Name, N', ')
 FROM @own o
 WHERE OBJECT_ID(o.Name) IS NOT NULL
@@ -204,6 +226,24 @@ BEGIN
     WHERE p.Code = 'ROSTER_REBUILD' AND r.Name IN (N'Owner', N'Admin')
       AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
     PRINT CONCAT('ROSTER_REBUILD: default role grants made now: ', @@ROWCOUNT);
+
+    /* the button is on the Roster page, which the web opens with ATTENDANCE_VIEW: a role given the rebuild here can
+       reach it (the stand-in's Owner role had neither, so the owner could not get to the button) */
+    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId)
+    SELECT r.RoleId, p.PermissionId
+    FROM security.[ROLE] r
+    CROSS JOIN security.PERMISSION p
+    WHERE p.Code = 'ATTENDANCE_VIEW' AND r.Name IN (N'Owner', N'Admin')
+      AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
+    PRINT CONCAT('ATTENDANCE_VIEW (the Roster page) granted now to ', @@ROWCOUNT, ' of the roles Owner and Admin that lacked it');
+    /* and, as script 103 keeps it (QA3 PAY-12), REPORT_VIEW goes with ATTENDANCE_VIEW */
+    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId)
+    SELECT r.RoleId, p.PermissionId
+    FROM security.[ROLE] r
+    CROSS JOIN security.PERMISSION p
+    WHERE p.Code = 'REPORT_VIEW' AND r.Name IN (N'Owner', N'Admin')
+      AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
+    PRINT CONCAT('REPORT_VIEW (held with ATTENDANCE_VIEW, script 103) granted now to ', @@ROWCOUNT, ' of the roles Owner and Admin that lacked it');
 END
 ELSE PRINT 'permission ROSTER_REBUILD already there (its role grants are left as they are)';
 GO
@@ -279,6 +319,21 @@ BEGIN
     CREATE INDEX IX_ROSTER_REBUILD_DAY_Run ON attendance.ROSTER_REBUILD_DAY (RebuildId);
     PRINT 'table attendance.ROSTER_REBUILD_DAY created';
 END
+/* the days to check of a run, as its last finish found them (attendance.fn_RosterRebuild_AttributionGaps): written
+   again by each finish of the run, so not append-only - the result names them, a count alone did not say which */
+IF OBJECT_ID('attendance.ROSTER_REBUILD_CHECK') IS NULL
+BEGIN
+    CREATE TABLE attendance.ROSTER_REBUILD_CHECK (
+        RebuildId    INT  NOT NULL,
+        EmployeeId   INT  NOT NULL,
+        WorkDate     DATE NOT NULL,
+        BranchId     INT  NOT NULL,
+        PlanPunches  INT  NOT NULL,      -- the punches the preview gave the day
+        SavedPunches INT  NOT NULL,      -- the punches the attendance gives it on the saved roster
+        CONSTRAINT PK_ROSTER_REBUILD_CHECK PRIMARY KEY (RebuildId, EmployeeId, WorkDate)
+    );
+    PRINT 'table attendance.ROSTER_REBUILD_CHECK created';
+END
 GO
 
 /* Append-only (as attendance.SHIFT_CHANGE): the run row may only be completed by the finish, never deleted; the branch
@@ -339,40 +394,100 @@ END;
 GO
 
 /* ---------------------------------------------------------------- 4. the branch's shifts */
+/* A table function with statements of its own (an inline one recomputed the lists for every pair of punches: 40 s for
+   60 people). An earlier copy of this script made it inline, and an inline function cannot be altered into another
+   kind: that copy is dropped first (nothing refers to it WITH SCHEMABINDING). */
+IF OBJECTPROPERTY(OBJECT_ID('attendance.fn_RosterRebuild_BranchShifts'), 'IsInlineFunction') = 1
+    DROP FUNCTION attendance.fn_RosterRebuild_BranchShifts;
+GO
 CREATE OR ALTER FUNCTION attendance.fn_RosterRebuild_BranchShifts (@BranchId INT, @MonthDate DATE)
-RETURNS TABLE
-AS RETURN
-/* script 125: the shifts a rebuilt day of the branch may get, active ones only, from the first source that has any:
-   the branch's staffing requirements; else the shifts rostered in it (the month and the two before, branch of the
-   day); else the shifts its staff worked (ATTENDANCE_RECORD.RelatedShiftId, same months); else every active shift. */
-WITH req AS (
-    SELECT DISTINCT sr.ShiftId
-    FROM attendance.STAFFING_REQUIREMENT sr
-    JOIN attendance.SHIFT s ON s.ShiftId = sr.ShiftId AND s.IsActive = 1
-    WHERE sr.BranchId = @BranchId AND sr.IsActive = 1
-), ros AS (
-    SELECT DISTINCT sa.ShiftId
-    FROM attendance.SHIFT_ASSIGNMENT sa
-    JOIN attendance.SHIFT s ON s.ShiftId = sa.ShiftId AND s.IsActive = 1
-    WHERE sa.IsRestDay = 0
-      AND sa.WorkDate >= DATEADD(MONTH, -2, @MonthDate) AND sa.WorkDate <= EOMONTH(@MonthDate)
-      AND hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate) = @BranchId
-), wrk AS (
-    SELECT DISTINCT ar.RelatedShiftId AS ShiftId
-    FROM attendance.ATTENDANCE_RECORD ar
-    JOIN attendance.SHIFT s ON s.ShiftId = ar.RelatedShiftId AND s.IsActive = 1
-    WHERE ar.BranchId = @BranchId
-      AND ar.WorkDate >= DATEADD(MONTH, -2, @MonthDate) AND ar.WorkDate <= EOMONTH(@MonthDate)
-)
-SELECT req.ShiftId, CAST('Staffing' AS VARCHAR(10)) AS Source FROM req
-UNION ALL
-SELECT ros.ShiftId, CAST('Roster' AS VARCHAR(10)) FROM ros WHERE NOT EXISTS (SELECT 1 FROM req)
-UNION ALL
-SELECT wrk.ShiftId, CAST('Worked' AS VARCHAR(10)) FROM wrk
-WHERE NOT EXISTS (SELECT 1 FROM req) AND NOT EXISTS (SELECT 1 FROM ros)
-UNION ALL
-SELECT s.ShiftId, CAST('Active' AS VARCHAR(10)) FROM attendance.SHIFT s
-WHERE s.IsActive = 1 AND NOT EXISTS (SELECT 1 FROM req) AND NOT EXISTS (SELECT 1 FROM ros) AND NOT EXISTS (SELECT 1 FROM wrk);
+RETURNS @out TABLE (ShiftId INT NOT NULL PRIMARY KEY, Source VARCHAR(10) NOT NULL)
+AS
+BEGIN
+    /* script 125: the shifts a rebuilt day of the branch may get, active ones only. ALL of: the branch's staffing
+       requirements, the shifts rostered in it (the month and the two before, branch of the day) and the shifts its
+       staff worked (ATTENDANCE_RECORD.RelatedShiftId, same months) - Source names the first of these that lists the
+       shift. A list from one source only missed a shift people really worked (a roster with no night: every night was
+       rebuilt as a morning and an evening). To these come the active shifts the punches fit when no listed shift does
+       ('Punches'): at least two pairs of consecutive punches of the branch's staff that month, in within an hour of the
+       shift's start and out within two hours of its end, that fit none of the listed shifts so (a night nobody ever
+       rostered). With nothing listed at all: every active shift ('Active'). */
+    DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
+    DECLARE @MonthEnd DATE = EOMONTH(@From);
+    DECLARE @Back DATE = DATEADD(MONTH, -2, @From);
+
+    DECLARE @lst TABLE (ShiftId INT PRIMARY KEY, Rk INT NOT NULL);
+    INSERT INTO @lst (ShiftId, Rk)
+    SELECT x.ShiftId, MIN(x.Rk)
+    FROM (SELECT sr.ShiftId, 1 AS Rk
+          FROM attendance.STAFFING_REQUIREMENT sr
+          WHERE sr.BranchId = @BranchId AND sr.IsActive = 1
+          UNION ALL
+          SELECT sa.ShiftId, 2
+          FROM attendance.SHIFT_ASSIGNMENT sa
+          WHERE sa.IsRestDay = 0 AND sa.ShiftId IS NOT NULL AND sa.WorkDate >= @Back AND sa.WorkDate <= @MonthEnd
+            AND hr.fn_EmployeeBranchOn(sa.EmployeeId, sa.WorkDate) = @BranchId
+          UNION ALL
+          SELECT ar.RelatedShiftId, 3
+          FROM attendance.ATTENDANCE_RECORD ar
+          WHERE ar.BranchId = @BranchId AND ar.RelatedShiftId IS NOT NULL AND ar.WorkDate >= @Back AND ar.WorkDate <= @MonthEnd) x
+    JOIN attendance.SHIFT s ON s.ShiftId = x.ShiftId AND s.IsActive = 1
+    GROUP BY x.ShiftId;
+
+    IF NOT EXISTS (SELECT 1 FROM @lst)
+    BEGIN
+        INSERT INTO @out (ShiftId, Source) SELECT ShiftId, 'Active' FROM attendance.SHIFT WHERE IsActive = 1;
+        RETURN;
+    END
+    INSERT INTO @out (ShiftId, Source)
+    SELECT ShiftId, CASE Rk WHEN 1 THEN 'Staffing' WHEN 2 THEN 'Roster' ELSE 'Worked' END FROM @lst;
+
+    /* the pairs: each punch of the branch's staff that month (and the two mornings after it) with the person's next one */
+    DECLARE @pair TABLE (EmployeeId INT NOT NULL, T1 DATETIME2 NOT NULL, T2 DATETIME2 NOT NULL, PRIMARY KEY (EmployeeId, T1, T2));
+    INSERT INTO @pair (EmployeeId, T1, T2)
+    SELECT DISTINCT x.EmployeeId, x.T1, x.T2
+    FROM (SELECT r.EmployeeId, r.PunchTimeUtc AS T1,
+                 LEAD(r.PunchTimeUtc) OVER (PARTITION BY r.EmployeeId ORDER BY r.PunchTimeUtc, r.RawLogId) AS T2
+          FROM attendance.RAW_DEVICE_LOG r
+          JOIN hr.EMPLOYEE e ON e.EmployeeId = r.EmployeeId AND e.IsDeleted = 0 AND ISNULL(e.IsExempt, 0) = 0
+          WHERE r.PunchTimeUtc >= CAST(@From AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 2, @MonthEnd) AS DATETIME2)) x
+    WHERE x.T2 IS NOT NULL AND hr.fn_EmployeeBranchOn(x.EmployeeId, CAST(x.T1 AS DATE)) = @BranchId;
+    IF NOT EXISTS (SELECT 1 FROM @pair) RETURN;
+
+    /* every active shift's start and end on each day of the month (its hours in force that day) */
+    DECLARE @sh TABLE (ShiftId INT NOT NULL, D DATE NOT NULL, S DATETIME2 NOT NULL, E DATETIME2 NOT NULL, Listed BIT NOT NULL,
+                       PRIMARY KEY (D, ShiftId));
+    DECLARE @D DATE = @From;
+    WHILE @D <= DATEADD(DAY, 1, @MonthEnd)
+    BEGIN
+        INSERT INTO @sh (ShiftId, D, S, E, Listed)
+        SELECT s.ShiftId, @D, x.S,
+               DATEADD(MINUTE, DATEDIFF(MINUTE, h.StartTime, h.EndTime)
+                               + CASE WHEN h.CrossesMidnight = 1 OR h.EndTime <= h.StartTime THEN 1440 ELSE 0 END, x.S),
+               CASE WHEN EXISTS (SELECT 1 FROM @lst l WHERE l.ShiftId = s.ShiftId) THEN 1 ELSE 0 END
+        FROM attendance.SHIFT s
+        CROSS APPLY attendance.fn_ShiftHoursOn(s.ShiftId, @D) h
+        CROSS APPLY (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@D AS DATETIME2)) AS S) x
+        WHERE s.IsActive = 1 AND h.StandardMinutes > 0;
+        SET @D = DATEADD(DAY, 1, @D);
+    END
+
+    /* a pair fits a shift: in within 60 minutes of its start, out within 120 of its end. The shifts that fit best the
+       pairs no listed shift fits, twice or more, are the branch's too */
+    INSERT INTO @out (ShiftId, Source)
+    SELECT f.ShiftId, 'Punches'
+    FROM (SELECT p.EmployeeId, p.T1, sh.ShiftId,
+                 MAX(CAST(sh.Listed AS INT)) OVER (PARTITION BY p.EmployeeId, p.T1) AS AnyListed,
+                 ROW_NUMBER() OVER (PARTITION BY p.EmployeeId, p.T1
+                                    ORDER BY ABS(DATEDIFF(MINUTE, sh.S, p.T1)) + ABS(DATEDIFF(MINUTE, sh.E, p.T2)), sh.ShiftId) AS rn
+          FROM @pair p
+          JOIN @sh sh ON sh.D = CAST(p.T1 AS DATE)
+          WHERE ABS(DATEDIFF(MINUTE, sh.S, p.T1)) <= 60 AND ABS(DATEDIFF(MINUTE, sh.E, p.T2)) <= 120) f
+    WHERE f.rn = 1 AND f.AnyListed = 0
+    GROUP BY f.ShiftId
+    HAVING COUNT(*) >= 2;
+    RETURN;
+END;
 GO
 
 /* ---------------------------------------------------------------- 5. the plan: one row per employee-day */
@@ -405,6 +520,7 @@ RETURNS @plan TABLE (
     NeedsConfirm     BIT          NOT NULL DEFAULT 0,
     LeftAlone        BIT          NOT NULL DEFAULT 0,
     Changed          BIT          NOT NULL DEFAULT 0,
+    NightNoIn        BIT          NOT NULL DEFAULT 0,    -- a night whose IN punch is missing: its one punch is the next morning's
     PlanHash         VARCHAR(64)  NULL,                  -- the same on every row: the fingerprint of the whole plan
     PRIMARY KEY (EmployeeId, WorkDate)
 )
@@ -413,8 +529,10 @@ BEGIN
     /* script 125. Read-only. The days from the 1st of @MonthDate's month to min(yesterday in Beirut, its last day), of
        the branch @BranchId (NULL = every active branch the caller may see: EMP_VIEW_ALL, or the branches they manage).
        Reasons: Paid, Manual, Pinned, Dismissed, Decided, Holiday, NoShift (left alone); Leave, HalfDayLeave;
-       Worked, OtherShift, WorkedRestDay, WorkedNoRow, WorkedHoliday (2+ punches); OnePunch (to confirm);
-       NoPunches, Rest (no punch: a rest day). */
+       Worked, OtherShift, WorkedRestDay, WorkedNoRow, WorkedHoliday (2+ punches); to confirm: OnePunch, NightNoIn (one
+       punch, early the next morning: a night whose IN is missing) and LongDay (punches running longer than any of the
+       branch's shifts by more than 4 hours - a double shift, or a night split the wrong way); NoPunches, Rest (no punch:
+       a rest day). */
     DECLARE @From DATE = DATEFROMPARTS(YEAR(@MonthDate), MONTH(@MonthDate), 1);
     DECLARE @MonthEnd DATE = EOMONTH(@From);
     DECLARE @Today DATE = CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE);
@@ -435,9 +553,19 @@ BEGIN
     WHERE (@BranchId IS NULL AND b.IsActive = 1 OR b.BranchId = @BranchId)
       AND (@SeesAll = 1 OR b.ManagerEmployeeId = @CallerEmp);
 
-    DECLARE @bs TABLE (BranchId INT NOT NULL, ShiftId INT NOT NULL, PRIMARY KEY (BranchId, ShiftId));
-    INSERT INTO @bs (BranchId, ShiftId)
-    SELECT DISTINCT b.BranchId, s.ShiftId FROM @br b CROSS APPLY attendance.fn_RosterRebuild_BranchShifts(b.BranchId, @From) s;
+    /* the branch's shifts; Rk 1 = only the punches fit it (two shifts starting as near: the listed one) */
+    DECLARE @bs TABLE (BranchId INT NOT NULL, ShiftId INT NOT NULL, Rk INT NOT NULL, PRIMARY KEY (BranchId, ShiftId));
+    INSERT INTO @bs (BranchId, ShiftId, Rk)
+    SELECT b.BranchId, s.ShiftId, MIN(CASE WHEN s.Source = 'Punches' THEN 1 ELSE 0 END)
+    FROM @br b CROSS APPLY attendance.fn_RosterRebuild_BranchShifts(b.BranchId, @From) s
+    GROUP BY b.BranchId, s.ShiftId;
+
+    /* a day longer than this is to confirm (LongDay): the branch's longest shift (break included) and 4 hours more */
+    DECLARE @lim TABLE (BranchId INT PRIMARY KEY, LimitMin INT NOT NULL);
+    INSERT INTO @lim (BranchId, LimitMin)
+    SELECT bs.BranchId, MAX(h.StandardMinutes + h.BreakMinutes) + 240
+    FROM @bs bs CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @From) h
+    GROUP BY bs.BranchId;
 
     /* rule D5's last fallback: the branch's first shift (its earliest start) */
     DECLARE @bf TABLE (BranchId INT PRIMARY KEY, ShiftId INT NOT NULL);
@@ -538,14 +666,20 @@ BEGIN
        checks the saved month against the function itself afterwards.) ---- */
     DECLARE @w TABLE (WorkDate DATE NOT NULL, EmployeeId INT NOT NULL, BranchId INT NULL, Kept BIT NOT NULL,
                       PunchedShiftId INT NULL, EmptyShiftId INT NULL, FirstCand DATETIME2 NULL, SugShiftId INT NULL,
-                      AttrShiftId INT NULL, AttrEnd DATETIME2 NULL, PRIMARY KEY (WorkDate, EmployeeId));
-    INSERT INTO @w (WorkDate, EmployeeId, BranchId, Kept, PunchedShiftId, EmptyShiftId)
+                      AttrShiftId INT NULL, AttrEnd DATETIME2 NULL,
+                      MayRest BIT NOT NULL DEFAULT 0,       -- without a punch the day becomes a rest day
+                      Hyp TINYINT NOT NULL DEFAULT 0,       -- tried as a night whose IN punch is missing (1, 2: see below)
+                      NightNoIn BIT NOT NULL DEFAULT 0,     -- ... and kept as one
+                      PRIMARY KEY (WorkDate, EmployeeId));
+    INSERT INTO @w (WorkDate, EmployeeId, BranchId, Kept, PunchedShiftId, EmptyShiftId, MayRest)
     SELECT pl.WorkDate, pl.EmployeeId, pl.BranchId,
            CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 OR pl.OnLeave = 1 THEN 1 ELSE 0 END,
            CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 THEN c.Cur
                 WHEN pl.OnLeave = 1 THEN COALESCE(c.Cur, bf.ShiftId) END,
            CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 OR pl.Holiday = 1 THEN c.Cur
-                WHEN pl.OnLeave = 1 OR pl.HalfDayLeave = 1 THEN COALESCE(c.Cur, bf.ShiftId) END
+                WHEN pl.OnLeave = 1 OR pl.HalfDayLeave = 1 THEN COALESCE(c.Cur, bf.ShiftId) END,
+           CASE WHEN pl.Paid = 1 OR pl.IsManual = 1 OR pl.Pinned = 1 OR pl.Dismissed = 1 OR pl.Decided = 1 OR pl.OnLeave = 1
+                     OR pl.Holiday = 1 OR pl.HalfDayLeave = 1 THEN 0 ELSE 1 END
     FROM @plan pl
     LEFT JOIN @bf bf ON bf.BranchId = pl.BranchId
     CROSS APPLY (SELECT CASE WHEN pl.CurExists = 1 AND pl.CurIsRestDay = 0 THEN pl.CurShiftId END AS Cur) c;
@@ -558,17 +692,38 @@ BEGIN
                  WHERE sa.EmployeeId = e.EmployeeId AND sa.WorkDate = d.D) s
     WHERE NOT EXISTS (SELECT 1 FROM @plan pl WHERE pl.EmployeeId = e.EmployeeId AND pl.WorkDate = d.D);
 
+    /* the people who work nights: two or more pairs of punches that month, in within an hour of one of the branch's
+       nights' start and out within two hours of its end the next morning (only their days are tried for a missing IN:
+       a double shift from 07:00 to 23:00 after a rest day looks like a night's out and the next night's in) */
+    DECLARE @nw TABLE (EmployeeId INT PRIMARY KEY);
+    INSERT INTO @nw (EmployeeId)
+    SELECT x.EmployeeId
+    FROM (SELECT p.EmployeeId, p.T, LEAD(p.T) OVER (PARTITION BY p.EmployeeId ORDER BY p.T, p.RawLogId) AS T2
+          FROM @p p WHERE p.Kept = 1) x
+    WHERE x.T2 IS NOT NULL
+      AND EXISTS (SELECT 1 FROM @plan pl
+                  JOIN @bs bs ON bs.BranchId = pl.BranchId
+                  JOIN attendance.SHIFT s ON s.ShiftId = bs.ShiftId AND s.CrossesMidnight = 1
+                  WHERE pl.EmployeeId = x.EmployeeId AND pl.WorkDate = CAST(x.T AS DATE)
+                    AND ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.StartTime), CAST(CAST(x.T AS DATE) AS DATETIME2)), x.T)) <= 60
+                    AND ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime),
+                                                     CAST(DATEADD(DAY, 1, CAST(x.T AS DATE)) AS DATETIME2)), x.T2)) <= 120)
+    GROUP BY x.EmployeeId
+    HAVING COUNT(*) >= 2;
+
     DECLARE @wp TABLE (EmployeeId INT NOT NULL, Seq INT NOT NULL, T DATETIME2 NOT NULL, PRIMARY KEY (EmployeeId, Seq));
     DECLARE @k TABLE (EmployeeId INT NOT NULL, K INT NOT NULL, N INT NOT NULL, F DATETIME2 NULL, R INT NOT NULL, Own INT NOT NULL,
                       ShiftId INT NULL, TS DATETIME2 NULL, Ok BIT NOT NULL DEFAULT 0, Ones INT NOT NULL DEFAULT 0,
-                      Dist INT NOT NULL DEFAULT 0, PRIMARY KEY (EmployeeId, K));
+                      Dist INT NOT NULL DEFAULT 0, Long INT NOT NULL DEFAULT 0, NextNight BIT NOT NULL DEFAULT 0,
+                      PRIMARY KEY (EmployeeId, K));
+    DECLARE @ch TABLE (EmployeeId INT PRIMARY KEY, K INT NOT NULL);
 
     DECLARE @D DATE = DATEADD(DAY, -1, @From), @Next DATE;
     WHILE @D <= @To
     BEGIN
         SET @Next = DATEADD(DAY, 1, @D);
 
-        /* the day's first punch still free, and the branch's shift that starts nearest it */
+        /* the day's first punch still free, and the branch's shift that starts nearest it (as near: the listed one) */
         UPDATE w SET FirstCand = (SELECT MIN(p.T) FROM @p p
                                   WHERE p.EmployeeId = w.EmployeeId AND p.CalDay = @D AND p.Assigned IS NULL AND p.Kept = 1)
         FROM @w w WHERE w.WorkDate = @D;
@@ -580,7 +735,7 @@ BEGIN
                      CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @D) h
                      WHERE bs.BranchId = w.BranchId AND h.StandardMinutes > 0
                      ORDER BY ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@D AS DATETIME2)), w.FirstCand)),
-                              h.StandardMinutes DESC, bs.ShiftId) s
+                              bs.Rk, h.StandardMinutes DESC, bs.ShiftId) s
         WHERE w.WorkDate = @D AND w.FirstCand IS NOT NULL AND w.BranchId IS NOT NULL;
 
         /* the day keeps the punches still free on its own date */
@@ -593,6 +748,29 @@ BEGIN
         UPDATE w SET AttrEnd = DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime), CAST(@Next AS DATETIME2))
         FROM @w w JOIN attendance.SHIFT s ON s.ShiftId = w.AttrShiftId AND s.CrossesMidnight = 1
         WHERE w.WorkDate = @D;
+
+        /* A NIGHT WHOSE IN PUNCH IS MISSING: a day without a punch of its own that would become a rest day, of a person
+           who works nights (@nw), before a day whose first punch is within an hour of the end of one of the branch's
+           nights - that punch may be the night's OUT - and whose punches either (1) run longer than the branch's limit
+           (left alone, the next day became a 16-hour morning, and every night after it the same until a rest day) or (2)
+           are that one punch alone (two INs missing in a row, or the night before a rest day). The night is tried like a
+           saved one below and kept only when the split agrees with itself, the night takes nothing but punches within an
+           hour of its end, and the next day then either (1) starts within an hour of a night's start (out in the morning,
+           in again at night) or (2) has no punch left. The day is then one punch to confirm. */
+        UPDATE w SET Hyp = CASE WHEN nx.C = 1 THEN 2 ELSE 1 END, AttrShiftId = n.ShiftId, AttrEnd = n.EndAt
+        FROM @w w
+        JOIN @lim lm ON lm.BranchId = w.BranchId
+        CROSS APPLY (SELECT MIN(p.T) AS F, MAX(p.T) AS L, COUNT(*) AS C FROM @p p
+                     WHERE p.EmployeeId = w.EmployeeId AND p.CalDay = @Next AND p.Assigned IS NULL AND p.Kept = 1) nx
+        CROSS APPLY (SELECT TOP 1 s.ShiftId, e.EndAt
+                     FROM @bs bs
+                     JOIN attendance.SHIFT s ON s.ShiftId = bs.ShiftId AND s.CrossesMidnight = 1
+                     CROSS APPLY (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.EndTime), CAST(@Next AS DATETIME2)) AS EndAt) e
+                     WHERE bs.BranchId = w.BranchId AND ABS(DATEDIFF(MINUTE, e.EndAt, nx.F)) <= 60
+                     ORDER BY ABS(DATEDIFF(MINUTE, e.EndAt, nx.F)), bs.Rk, s.ShiftId) n
+        WHERE w.WorkDate = @D AND w.FirstCand IS NULL AND w.Kept = 0 AND w.MayRest = 1 AND w.AttrEnd IS NULL
+          AND w.EmployeeId IN (SELECT EmployeeId FROM @nw)
+          AND nx.F IS NOT NULL AND (nx.C = 1 OR DATEDIFF(MINUTE, nx.F, nx.L) > lm.LimitMin);
 
         /* a night: the small hours of the next day it may take (kept punches within @Hours of its end) */
         DELETE FROM @wp;
@@ -628,11 +806,15 @@ BEGIN
                          CROSS APPLY attendance.fn_ShiftHoursOn(bs.ShiftId, @Next) h
                          WHERE k.F IS NOT NULL AND nx.Kept = 0 AND bs.BranchId = nx.BranchId AND h.StandardMinutes > 0
                          ORDER BY ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), h.StartTime), CAST(@Next AS DATETIME2)), k.F)),
-                                  h.StandardMinutes DESC, bs.ShiftId) sg;
-            UPDATE k SET TS = DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.StartTime), CAST(@Next AS DATETIME2))
+                                  bs.Rk, h.StandardMinutes DESC, bs.ShiftId) sg;
+            UPDATE k SET TS = DATEADD(MINUTE, DATEDIFF(MINUTE, CAST('00:00' AS TIME), s.StartTime), CAST(@Next AS DATETIME2)),
+                         NextNight = ISNULL(s.CrossesMidnight, 0)
             FROM @k k JOIN attendance.SHIFT s ON s.ShiftId = k.ShiftId;
 
-            /* the split agrees with itself when the rule, against that shift, takes punch K and leaves punch K+1 */
+            /* the split agrees with itself when the rule, against that shift, takes punch K and leaves punch K+1. Long: a
+               day of the split (the next day with the punches it keeps, or the night up to its last punch) that runs longer
+               than the branch's limit - two splits that both agree with themselves are told apart by it first (a night
+               that ends as the morning starts: 23:00-07:00 then 07:00-15:00) */
             UPDATE k SET
                 Ok = CASE WHEN (k.K = 0 OR k.TS IS NULL
                                 OR (a.T < k.TS AND (a.T <= w.AttrEnd OR DATEDIFF(SECOND, a.T, k.TS) >= DATEDIFF(SECOND, w.AttrEnd, a.T))))
@@ -640,43 +822,74 @@ BEGIN
                                 OR (b.T < k.TS AND (b.T <= w.AttrEnd OR DATEDIFF(SECOND, b.T, k.TS) >= DATEDIFF(SECOND, w.AttrEnd, b.T)))))
                           THEN 1 ELSE 0 END,
                 Ones = CASE WHEN k.Own + k.K = 1 THEN 1 ELSE 0 END + CASE WHEN k.N - k.K + k.R = 1 THEN 1 ELSE 0 END,
-                Dist = CASE WHEN k.F IS NULL OR k.TS IS NULL THEN 0 ELSE ABS(DATEDIFF(MINUTE, k.F, k.TS)) END
+                Dist = CASE WHEN k.F IS NULL OR k.TS IS NULL THEN 0 ELSE ABS(DATEDIFF(MINUTE, k.F, k.TS)) END,
+                Long = CASE WHEN lm.LimitMin IS NOT NULL AND k.N - k.K + k.R >= 2 AND DATEDIFF(MINUTE, k.F, nl.L) > lm.LimitMin THEN 1 ELSE 0 END
+                     + CASE WHEN lm.LimitMin IS NOT NULL AND k.K > 0 AND DATEDIFF(MINUTE, ow.F, a.T) > lm.LimitMin THEN 1 ELSE 0 END
             FROM @k k
             JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = k.EmployeeId
+            LEFT JOIN @w nw ON nw.WorkDate = @Next AND nw.EmployeeId = k.EmployeeId
+            LEFT JOIN @lim lm ON lm.BranchId = COALESCE(w.BranchId, nw.BranchId)
             LEFT JOIN @wp a ON a.EmployeeId = k.EmployeeId AND a.Seq = k.K
-            LEFT JOIN @wp b ON b.EmployeeId = k.EmployeeId AND b.Seq = k.K + 1;
+            LEFT JOIN @wp b ON b.EmployeeId = k.EmployeeId AND b.Seq = k.K + 1
+            OUTER APPLY (SELECT MAX(p.T) AS L FROM @p p
+                         WHERE p.EmployeeId = k.EmployeeId AND p.CalDay = @Next AND p.Assigned IS NULL AND p.Kept = 1) nl
+            OUTER APPLY (SELECT MIN(p.T) AS F FROM @p p WHERE p.EmployeeId = k.EmployeeId AND p.Assigned = @D AND p.Kept = 1) ow;
+
+            /* the split chosen for each person: one that agrees with itself - no day too long, the fewest one-punch days,
+               the next day's first punch nearest its shift's start, the smallest K */
+            DELETE FROM @ch;
+            INSERT INTO @ch (EmployeeId, K)
+            SELECT x.EmployeeId, x.K
+            FROM (SELECT EmployeeId, K, ROW_NUMBER() OVER (PARTITION BY EmployeeId ORDER BY Long, Ones, Dist, K) AS rn
+                  FROM @k WHERE Ok = 1) x
+            WHERE x.rn = 1;
+
+            /* a night tried for a missing IN stays one only as described above; otherwise the day is left as it was */
+            DELETE ch
+            FROM @ch ch
+            JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = ch.EmployeeId AND w.Hyp > 0
+            LEFT JOIN @k k ON k.EmployeeId = ch.EmployeeId AND k.K = ch.K
+            LEFT JOIN @wp a1 ON a1.EmployeeId = ch.EmployeeId AND a1.Seq = 1
+            LEFT JOIN @wp ak ON ak.EmployeeId = ch.EmployeeId AND ak.Seq = ch.K
+            WHERE ch.K = 0
+               OR DATEDIFF(MINUTE, w.AttrEnd, a1.T) < -60 OR DATEDIFF(MINUTE, w.AttrEnd, ak.T) > 60
+               OR (w.Hyp = 1 AND (k.NextNight = 0 OR k.TS IS NULL OR k.F IS NULL OR ABS(DATEDIFF(MINUTE, k.F, k.TS)) > 60))
+               OR (w.Hyp = 2 AND k.F IS NOT NULL);
+            UPDATE w SET NightNoIn = 1, SugShiftId = w.AttrShiftId
+            FROM @w w JOIN @ch ch ON ch.EmployeeId = w.EmployeeId
+            WHERE w.WorkDate = @D AND w.Hyp > 0;
 
             /* the night takes its punches (the repeats of the last one too); no split agreeing with itself: none */
             UPDATE p SET Assigned = @D
             FROM @p p
-            JOIN (SELECT x.EmployeeId, x.K
-                  FROM (SELECT EmployeeId, K, ROW_NUMBER() OVER (PARTITION BY EmployeeId ORDER BY Ones, Dist, K) AS rn
-                        FROM @k WHERE Ok = 1) x
-                  WHERE x.rn = 1 AND x.K > 0) ch ON ch.EmployeeId = p.EmployeeId
+            JOIN @ch ch ON ch.EmployeeId = p.EmployeeId AND ch.K > 0
             JOIN @w w ON w.WorkDate = @D AND w.EmployeeId = p.EmployeeId
             LEFT JOIN @wp b ON b.EmployeeId = ch.EmployeeId AND b.Seq = ch.K + 1
             WHERE p.CalDay = @Next AND p.Assigned IS NULL AND p.T <= DATEADD(HOUR, @Hours, w.AttrEnd)
               AND (b.T IS NULL OR p.T < b.T);
         END
 
+        /* a night tried for a missing IN that was not kept leaves no trace */
+        UPDATE @w SET AttrShiftId = NULL, AttrEnd = NULL WHERE WorkDate = @D AND Hyp > 0 AND NightNoIn = 0;
+
         SET @D = @Next;
     END
 
-    UPDATE pl SET PunchCount = x.C, FirstPunch = x.F, LastPunch = x.L, SuggestedShiftId = w.SugShiftId
+    UPDATE pl SET PunchCount = x.C, FirstPunch = x.F, LastPunch = x.L, SuggestedShiftId = w.SugShiftId, NightNoIn = w.NightNoIn
     FROM @plan pl
     JOIN @w w ON w.WorkDate = pl.WorkDate AND w.EmployeeId = pl.EmployeeId
     CROSS APPLY (SELECT COUNT(*) AS C, MIN(p.T) AS F, MAX(p.T) AS L FROM @p p
                  WHERE p.EmployeeId = pl.EmployeeId AND p.Assigned = pl.WorkDate AND p.Kept = 1) x;
 
-    /* a one-punch day keeps what an earlier rebuild set for it, while nothing moved since (same punch, same row) */
+    /* a day to confirm keeps what an earlier rebuild set for it, while nothing moved since (same punches, same row) */
     UPDATE pl SET PrevChoice = 1
     FROM @plan pl
     CROSS APPLY (SELECT TOP 1 rd.Reason, rd.PunchCount, rd.FirstPunch, rd.AfterShiftId, rd.AfterIsRestDay
                  FROM attendance.ROSTER_REBUILD_DAY rd
                  WHERE rd.EmployeeId = pl.EmployeeId AND rd.WorkDate = pl.WorkDate
                  ORDER BY rd.RebuildDayId DESC) rd
-    WHERE pl.PunchCount = 1 AND pl.CurExists = 1
-      AND rd.Reason = 'OnePunch' AND rd.PunchCount = 1 AND rd.FirstPunch = pl.FirstPunch
+    WHERE pl.PunchCount >= 1 AND pl.CurExists = 1
+      AND rd.Reason IN ('OnePunch', 'NightNoIn', 'LongDay') AND rd.PunchCount = pl.PunchCount AND rd.FirstPunch = pl.FirstPunch
       AND rd.AfterIsRestDay = pl.CurIsRestDay AND ISNULL(rd.AfterShiftId, -1) = ISNULL(pl.CurShiftId, -1);
 
     /* rule D5's other fallback: the shift the person worked most that month */
@@ -708,6 +921,16 @@ BEGIN
     UPDATE @plan SET Reason = 'HalfDayLeave', NewExists = 1, NewIsRestDay = 0, NewShiftId = SuggestedShiftId
     WHERE Reason = '' AND HalfDayLeave = 1 AND PunchCount >= 1 AND SuggestedShiftId IS NOT NULL;
 
+    /* punches running longer than any of the branch's shifts by more than 4 hours: to confirm (a double shift, or a
+       night split the wrong way - the person knows) */
+    UPDATE pl SET Reason = 'LongDay', NeedsConfirm = 1, NewExists = 1,
+        NewShiftId = CASE WHEN pl.PrevChoice = 1 THEN pl.CurShiftId ELSE pl.SuggestedShiftId END,
+        NewIsRestDay = CASE WHEN pl.PrevChoice = 1 THEN pl.CurIsRestDay ELSE 0 END
+    FROM @plan pl
+    JOIN @lim lm ON lm.BranchId = pl.BranchId
+    WHERE pl.Reason = '' AND pl.PunchCount >= 2 AND pl.SuggestedShiftId IS NOT NULL
+      AND DATEDIFF(MINUTE, pl.FirstPunch, pl.LastPunch) > lm.LimitMin;
+
     UPDATE @plan SET NewExists = 1, NewIsRestDay = 0, NewShiftId = SuggestedShiftId,
         Reason = CASE WHEN Holiday = 1 THEN 'WorkedHoliday'
                       WHEN CurExists = 0 THEN 'WorkedNoRow'
@@ -716,7 +939,7 @@ BEGIN
                       ELSE 'OtherShift' END
     WHERE Reason = '' AND PunchCount >= 2 AND SuggestedShiftId IS NOT NULL;
 
-    UPDATE @plan SET Reason = 'OnePunch', NeedsConfirm = 1, NewExists = 1,
+    UPDATE @plan SET Reason = CASE WHEN NightNoIn = 1 THEN 'NightNoIn' ELSE 'OnePunch' END, NeedsConfirm = 1, NewExists = 1,
         NewShiftId = CASE WHEN PrevChoice = 1 THEN CurShiftId ELSE SuggestedShiftId END,
         NewIsRestDay = CASE WHEN PrevChoice = 1 THEN CurIsRestDay ELSE 0 END
     WHERE Reason = '' AND PunchCount = 1 AND SuggestedShiftId IS NOT NULL;
@@ -784,8 +1007,10 @@ CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_Preview
     @CallerUserId INT = NULL
 AS
 BEGIN
-    /* script 125. Five result sets: 1 the summary (PlanHash goes back with the commit), 2 the branches, 3 the employees,
-       4 the days, 5 the shifts each branch's days may take (the one-punch picker). */
+    /* script 125. Five result sets: 1 the summary (PlanHash goes back with the commit), 2 the branches, 3 the employees
+       (PunchedDays 0 = no punch all month: not on the fingerprint device?), 4 the days, 5 per branch every active shift
+       with its Source: the branch's shifts (Staffing, Roster, Worked, Punches or Active - what a day may be given) and
+       the others ('Other': the picker of a day to confirm offers them after the branch's). */
     SET NOCOUNT ON;
     DECLARE @rc INT;
     EXEC @rc = attendance.usp_RosterRebuild_Check @MonthDate = @MonthDate OUTPUT, @BranchId = @BranchId, @CallerUserId = @CallerUserId;
@@ -838,7 +1063,8 @@ BEGIN
            SUM(CAST(p.NeedsConfirm AS INT)) AS ToConfirm,
            SUM(CASE WHEN p.RecStatus = 'Absent' AND p.Changed = 1 AND p.NewIsRestDay = 1 THEN 1 ELSE 0 END) AS AbsencesCleared,
            SUM(CASE WHEN p.CurExists = 1 AND p.CurIsRestDay = 1 AND p.NewIsRestDay = 0 AND p.Changed = 1 THEN 1 ELSE 0 END) AS RestDaysWorked,
-           SUM(CASE WHEN p.CurExists = 0 AND p.Changed = 1 THEN 1 ELSE 0 END) AS DaysAdded
+           SUM(CASE WHEN p.CurExists = 0 AND p.Changed = 1 THEN 1 ELSE 0 END) AS DaysAdded,
+           SUM(CASE WHEN p.PunchCount > 0 THEN 1 ELSE 0 END) AS PunchedDays
     FROM #rb125_plan p
     JOIN hr.EMPLOYEE e ON e.EmployeeId = p.EmployeeId
     GROUP BY p.EmployeeId, e.FullName, p.BranchId
@@ -853,13 +1079,18 @@ BEGIN
     FROM #rb125_plan
     ORDER BY EmployeeId, WorkDate;
 
-    /* 5. the shifts each branch's days may take, with their hours on the 1st */
-    SELECT b.BranchId, s.ShiftId, s.Name, h.StartTime, h.EndTime, h.CrossesMidnight, bs.Source
+    /* 5. per branch, the shifts its days may take and then every other active shift, with their hours on the 1st */
+    SELECT b.BranchId, bs.ShiftId, bs.Source
+    INTO #rb125_bs
     FROM (SELECT DISTINCT BranchId FROM #rb125_plan) b
-    CROSS APPLY attendance.fn_RosterRebuild_BranchShifts(b.BranchId, @MonthDate) bs
-    JOIN attendance.SHIFT s ON s.ShiftId = bs.ShiftId
+    CROSS APPLY attendance.fn_RosterRebuild_BranchShifts(b.BranchId, @MonthDate) bs;
+    SELECT b.BranchId, s.ShiftId, s.Name, h.StartTime, h.EndTime, h.CrossesMidnight, ISNULL(bs.Source, 'Other') AS Source
+    FROM (SELECT DISTINCT BranchId FROM #rb125_plan) b
+    CROSS JOIN attendance.SHIFT s
+    LEFT JOIN #rb125_bs bs ON bs.BranchId = b.BranchId AND bs.ShiftId = s.ShiftId
     CROSS APPLY attendance.fn_ShiftHoursOn(s.ShiftId, @MonthDate) h
-    ORDER BY b.BranchId, h.StartTime, s.ShiftId;
+    WHERE s.IsActive = 1 OR bs.ShiftId IS NOT NULL
+    ORDER BY b.BranchId, CASE WHEN bs.ShiftId IS NULL THEN 1 ELSE 0 END, h.StartTime, s.ShiftId;
     RETURN 0;
 END;
 GO
@@ -873,10 +1104,12 @@ CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_Commit
     @CallerUserId    INT = NULL
 AS
 BEGIN
-    /* script 125. Writes the plan (with the choices made for the one-punch days), logs every day, files the decision
-       of each "not on roster" day it adds, and approves the branch-months. A refusal changes nothing (inside a
-       caller's transaction it rolls back to its own savepoint). One result row. The months are derived again by
-       attendance.usp_RosterRebuild_Finish, outside this transaction. */
+    /* script 125. Writes the plan (with the choices made for the days to confirm), logs every day, files the decision
+       of each "not on roster" day it adds, and approves the branch-months. A refusal writes nothing, but it runs with
+       XACT_ABORT ON and refuses with RAISERROR: inside a caller's transaction, once the refusal is caught, that
+       transaction can no longer be committed (trap 21) - a SQL caller puts refusals last. (The API calls it outside any
+       transaction.) One result row. The months are derived again by attendance.usp_RosterRebuild_Finish, outside this
+       transaction. */
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     DECLARE @rc INT, @msg NVARCHAR(400);
@@ -888,7 +1121,9 @@ BEGIN
     DECLARE @To DATE = CASE WHEN DATEADD(DAY, -1, @Today) < @MonthEnd THEN DATEADD(DAY, -1, @Today) ELSE @MonthEnd END;
     DECLARE @MonthText VARCHAR(20) = CONCAT(DATENAME(MONTH, @MonthDate), ' ', YEAR(@MonthDate));
 
-    /* the choices for the one-punch days, read before anything is locked */
+    /* the choices for the days to confirm (one punch, a night without its IN, a day too long), read before anything is
+       locked. Any active shift may be chosen: the picker offers the branch's shifts first, then the others - the person
+       knows a shift the branch's list may lack. */
     CREATE TABLE #choice (EmployeeId INT NULL, WorkDate DATE NULL, ShiftId INT NULL, IsRestDay BIT NULL);
     IF NULLIF(LTRIM(@ChoicesJson), N'') IS NOT NULL
     BEGIN
@@ -904,7 +1139,7 @@ BEGIN
         BEGIN RAISERROR('The same day was chosen twice.', 16, 1); RETURN 1; END
         IF EXISTS (SELECT 1 FROM #choice c
                    WHERE c.IsRestDay = 0 AND NOT EXISTS (SELECT 1 FROM attendance.SHIFT s WHERE s.ShiftId = c.ShiftId AND s.IsActive = 1))
-        BEGIN RAISERROR('Choose an active shift or a rest day for each day with one punch.', 16, 1); RETURN 1; END
+        BEGIN RAISERROR('Choose an active shift or a rest day for each day to confirm.', 16, 1); RETURN 1; END
         UPDATE #choice SET ShiftId = NULL WHERE IsRestDay = 1;
     END
 
@@ -966,15 +1201,7 @@ BEGIN
 
     IF @Refusal IS NULL AND EXISTS (SELECT 1 FROM #choice c
                                     WHERE NOT EXISTS (SELECT 1 FROM #rb125_plan p WHERE p.EmployeeId = c.EmployeeId AND p.WorkDate = c.WorkDate AND p.NeedsConfirm = 1))
-        SET @Refusal = N'A shift can only be chosen for a day with one punch.';
-
-    /* a chosen shift is one of the shifts the branch's days may take (the picker lists only those) */
-    IF @Refusal IS NULL AND EXISTS (SELECT 1 FROM #choice c
-                                    JOIN #rb125_plan p ON p.EmployeeId = c.EmployeeId AND p.WorkDate = c.WorkDate
-                                    WHERE c.IsRestDay = 0
-                                      AND NOT EXISTS (SELECT 1 FROM attendance.fn_RosterRebuild_BranchShifts(p.BranchId, @MonthDate) bs
-                                                      WHERE bs.ShiftId = c.ShiftId))
-        SET @Refusal = N'Choose one of the branch''s shifts or a rest day for each day with one punch.';
+        SET @Refusal = N'A shift can only be chosen for a day the preview asks to confirm.';
 
     IF @Refusal IS NOT NULL
     BEGIN
@@ -1293,15 +1520,25 @@ BEGIN
     WHERE an.WorkDate BETWEEN @Month AND @MonthEnd AND an.Decision IS NULL
       AND ISNULL(a.BranchId, e.BranchId) IN (SELECT BranchId FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId);
 
-    /* the saved month against the function that attributes punches (a failure here never fails the finish) */
+    /* the saved month against the function that attributes punches (a failure here never fails the finish); the days
+       are kept for the result to name (attendance.usp_RosterRebuild_GetDaysToCheck) */
+    DECLARE @gap TABLE (EmployeeId INT NOT NULL, WorkDate DATE NOT NULL, BranchId INT NOT NULL, PlanPunches INT NOT NULL,
+                        SavedPunches INT NOT NULL, PRIMARY KEY (EmployeeId, WorkDate));
     BEGIN TRY
-        SELECT @ToCheck = COUNT(*)
+        INSERT INTO @gap (EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches)
+        SELECT g.EmployeeId, g.WorkDate, g.BranchId, g.PlanPunches, g.SavedPunches
         FROM attendance.fn_RosterRebuild_AttributionGaps(@Month, @RunBranch) g
         WHERE g.BranchId IN (SELECT BranchId FROM attendance.ROSTER_REBUILD_BRANCH WHERE RebuildId = @RebuildId);
+        SET @ToCheck = (SELECT COUNT(*) FROM @gap);
     END TRY
     BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK;
+        DELETE FROM @gap;
         SET @ToCheck = NULL;
     END CATCH;
+    DELETE FROM attendance.ROSTER_REBUILD_CHECK WHERE RebuildId = @RebuildId;
+    INSERT INTO attendance.ROSTER_REBUILD_CHECK (RebuildId, EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches)
+    SELECT @RebuildId, EmployeeId, WorkDate, BranchId, PlanPunches, SavedPunches FROM @gap;
 
     UPDATE attendance.ROSTER_REBUILD
     SET FinishedAtUtc = SYSUTCDATETIME(), DaysRederived = ISNULL(DaysRederived, 0) + @Rederived, AnomaliesExcused = @Excused,
@@ -1404,7 +1641,7 @@ GO
 DROP PROCEDURE #rb125_patch;
 GO
 
-/* ---------------------------------------------------------------- 13. the nightly net (the marker: the LAST object) */
+/* ---------------------------------------------------------------- 13. the nightly net */
 CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_FinishPending
 AS
 BEGIN
@@ -1436,6 +1673,34 @@ BEGIN
     END
     CLOSE r_cur; DEALLOCATE r_cur;
     SELECT @Done AS RunsFinished, @Failed AS RunsFailed, @FirstError AS FirstError;
+    RETURN 0;
+END;
+GO
+
+/* ---------------------------------------------------------------- 14. the days to check, named (the marker: the LAST object) */
+CREATE OR ALTER PROCEDURE attendance.usp_RosterRebuild_GetDaysToCheck
+    @RebuildId    INT,
+    @CallerUserId INT = NULL
+AS
+BEGIN
+    /* script 125. The days of a run whose punches the attendance places differently from the preview, as its last finish
+       found them (attendance.ROSTER_REBUILD_CHECK): who, which day, the branch, the punches the preview gave the day
+       and the punches it has now - the result names them, each a link to Daily attendance. Only the branches the caller
+       sees. Read-only. */
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM attendance.ROSTER_REBUILD WHERE RebuildId = @RebuildId)
+    BEGIN RAISERROR('That roster rebuild was not found.', 16, 1); RETURN 1; END
+    IF attendance.fn_RosterRebuild_May(@CallerUserId) = 0
+    BEGIN RAISERROR('You do not have the permission to rebuild a roster from attendance.', 16, 1); RETURN 1; END
+    DECLARE @SeesAll BIT = 1, @CallerEmp INT = NULL;
+    IF @CallerUserId IS NOT NULL
+        SELECT @SeesAll = SeesAll, @CallerEmp = CallerEmployeeId FROM hr.fn_CallerScope(@CallerUserId);
+    SELECT c.EmployeeId, e.FullName, c.BranchId, c.WorkDate, c.PlanPunches, c.SavedPunches
+    FROM attendance.ROSTER_REBUILD_CHECK c
+    JOIN hr.EMPLOYEE e ON e.EmployeeId = c.EmployeeId
+    WHERE c.RebuildId = @RebuildId
+      AND (@SeesAll = 1 OR EXISTS (SELECT 1 FROM hr.BRANCH b WHERE b.BranchId = c.BranchId AND b.ManagerEmployeeId = @CallerEmp))
+    ORDER BY c.WorkDate, e.FullName, c.EmployeeId;
     RETURN 0;
 END;
 GO
