@@ -210,15 +210,17 @@ public class ImportService : IImportService
     public Task<ImportBatchDetail?> GetBatchAsync(int importBatchId) => _ingestion.GetBatchWithJsonAsync(importBatchId);
 
     /// <summary>
-    /// Every punch on one day — the raw truth behind the attendance screens.
+    /// Every punch of a period — the raw truth behind the attendance screens.
     ///
     /// A pass-through, and deliberately so: there is no rule to apply here. The processor's view of
     /// a day is an interpretation (pairs, breaks, shortfalls); this is what the machines actually
     /// said, and the moment this method starts filtering or reshaping, the two stop being
-    /// comparable and the screen loses the only thing it is for.
+    /// comparable and the screen loses the only thing it is for. The one exception is the
+    /// repository's: the punches of somebody set to "No salary, attendance or roster" (script 124)
+    /// stay stored but are not listed.
     /// </summary>
-    public Task<IEnumerable<RawPunch>> GetPunchesByDateAsync(DateTime date, int? deviceId, bool unresolvedOnly)
-        => _ingestion.GetPunchesByDateAsync(date, deviceId, unresolvedOnly);
+    public Task<IEnumerable<RawPunch>> GetPunchesAsync(DateTime first, DateTime last, int? deviceId, bool unresolvedOnly)
+        => _ingestion.GetPunchesAsync(first, last, deviceId, unresolvedOnly);
 
     public Task<IEnumerable<RawLog>> GetUnresolvedAsync(DateTime? fromDate, DateTime? toDate)
         => _ingestion.GetUnresolvedAsync(fromDate, toDate);

@@ -113,6 +113,12 @@ public class RosterBulkResult
 
     /// <summary>QA3 (ROS-13): the rows written for all of them together.</summary>
     public int RowsInserted { get; set; }
+
+    /// <summary>
+    /// Script 124: the people of the list set to "No salary, attendance or roster" - they have no roster, so nothing was
+    /// written for them and they are not in <see cref="EmployeesProcessed"/>.
+    /// </summary>
+    public int SkippedNoRoster { get; set; }
 }
 
 /// <summary>

@@ -3,6 +3,7 @@ using Dapper;
 using Microsoft.Data.SqlClient;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Repository.Common;
+using MokaCo.HRMS.Repository.HR;
 
 namespace MokaCo.HRMS.Repository.Attendance;
 
@@ -22,6 +23,12 @@ public class AttendanceRepository : IAttendanceRepository
     /// outstanding, which is what the nightly job does. It never touches a manual row, and it leaves
     /// punches on unresolved PINs unprocessed rather than losing them.
     /// </summary>
+    public async Task<bool> IsExemptAsync(int employeeId)
+    {
+        using var db = _factory.Create();
+        return (await ExemptEmployees.ReadAsync(db)).Contains(employeeId);
+    }
+
     public async Task<ProcessResult> ProcessRawLogsAsync(DateTime? workDate)
     {
         using var db = _factory.Create();
@@ -278,26 +285,31 @@ public class AttendanceRepository : IAttendanceRepository
         return summary;
     }
 
-    /// <summary>Everybody's month — UnpaidAbsenceDays replaced as in <see cref="GetMonthlySummaryAsync"/> (QA3 REL-15).</summary>
+    /// <summary>
+    /// Everybody's month — UnpaidAbsenceDays replaced as in <see cref="GetMonthlySummaryAsync"/> (QA3 REL-15). Somebody set
+    /// to "No salary, attendance or roster" is left out (script 124): the procedure is a stale copy, not redefined.
+    /// </summary>
     public async Task<IEnumerable<AttendanceSummary>> GetMonthlySummaryAllAsync(string periodYearMonth)
     {
         using var db = _factory.Create();
-        var rows = (await db.QueryAsync<AttendanceSummary>(
+        var rows = ExemptEmployees.Without(await db.QueryAsync<AttendanceSummary>(
             "attendance.usp_Attendance_MonthlySummary_All",
             new { PeriodYearMonth = periodYearMonth },
-            commandType: CommandType.StoredProcedure)).ToList();
+            commandType: CommandType.StoredProcedure), await ExemptEmployees.ReadAsync(db), s => s.EmployeeId);
         UnpaidAbsence.Apply(rows, await UnpaidAbsence.ReadAsync(db, periodYearMonth),
             s => s.EmployeeId, (s, days) => s.UnpaidAbsenceDays = days);
         return rows;
     }
 
+    /// <summary>The month per employee and branch. Exempt people are left out (script 124), as in <see cref="GetMonthlySummaryAllAsync"/>.</summary>
     public async Task<IEnumerable<AttendanceBranchSummary>> GetMonthlyByBranchAsync(string periodYearMonth, int? employeeId)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<AttendanceBranchSummary>(
+        var rows = await db.QueryAsync<AttendanceBranchSummary>(
             "attendance.usp_Attendance_MonthlyByBranch",
             new { PeriodYearMonth = periodYearMonth, EmployeeId = employeeId },
             commandType: CommandType.StoredProcedure);
+        return ExemptEmployees.Without(rows, await ExemptEmployees.ReadAsync(db), r => r.EmployeeId);
     }
 
     public async Task<RosterMonthStatus?> GetRosterMonthAsync(int branchId, DateTime monthDate)

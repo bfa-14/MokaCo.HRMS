@@ -8,6 +8,9 @@ namespace MokaCo.HRMS.Repository.Attendance;
 public interface IDayReportRepository
 {
     Task<int> CreateAsync(DayReportCreateRequest request, int employeeId, int callerUserId);
+
+    /// <summary>Whether the employee is set to "No salary, attendance or roster" (script 124; false without it): no day to report.</summary>
+    Task<bool> IsExemptAsync(int employeeId);
     Task<IEnumerable<DayReport>> GetListAsync(string scope, string? status, DateTime? fromDate, DateTime? toDate, int callerUserId);
     Task<DayReportHeader?> GetAsync(int reportId);
     Task WithdrawAsync(int reportId, int callerUserId);
@@ -27,6 +30,12 @@ public class DayReportRepository : IDayReportRepository
 
     private static Task<T> Guard<T>(string procedure, Func<Task<T>> call)
         => MissingScriptException.GuardAsync(Scripts.DayReports110, procedure, call);
+
+    public async Task<bool> IsExemptAsync(int employeeId)
+    {
+        using var db = _factory.Create();
+        return (await HR.ExemptEmployees.ReadAsync(db)).Contains(employeeId);
+    }
 
     public async Task<int> CreateAsync(DayReportCreateRequest request, int employeeId, int callerUserId)
     {

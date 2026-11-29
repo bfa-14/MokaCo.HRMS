@@ -216,4 +216,25 @@ public class EmployeeRepository : IEmployeeRepository
             new { EmployeeId = employeeId, CallerUserId = callerUserId },
             commandType: CommandType.StoredProcedure);
     }
+
+    public Task<EmployeeExemptResult> SetExemptAsync(int employeeId, bool isExempt, string? note, int? callerUserId)
+        => MissingScriptException.GuardAsync(Scripts.OwnerExemption124, "hr.usp_Employee_SetExempt", async () =>
+        {
+            using var db = _factory.Create();
+            return await db.QuerySingleAsync<EmployeeExemptResult>(
+                "hr.usp_Employee_SetExempt",
+                new { EmployeeId = employeeId, IsExempt = isExempt, CallerUserId = callerUserId, Note = note },
+                commandType: CommandType.StoredProcedure);
+        });
+
+    public Task<IEnumerable<EmployeeExemptChange>> GetExemptHistoryAsync(int employeeId)
+        => MissingScriptException.GuardAsync(Scripts.OwnerExemption124, "hr.usp_Employee_GetExemptHistory", async () =>
+        {
+            using var db = _factory.Create();
+            IEnumerable<EmployeeExemptChange> rows = (await db.QueryAsync<EmployeeExemptChange>(
+                "hr.usp_Employee_GetExemptHistory",
+                new { EmployeeId = employeeId },
+                commandType: CommandType.StoredProcedure)).ToList();
+            return rows;
+        });
 }

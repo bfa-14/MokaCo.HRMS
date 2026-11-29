@@ -35,6 +35,8 @@ public class AttendanceService : IAttendanceService
     /// </summary>
     public Task<ProcessResult> ProcessAsync(DateTime? workDate) => _repo.ProcessRawLogsAsync(workDate);
 
+    public Task<bool> IsExemptAsync(int employeeId) => _repo.IsExemptAsync(employeeId);
+
     /// <summary>
     /// Re-derives one day under the CURRENT punch-interpretation settings.
     ///

@@ -1,10 +1,36 @@
+using Moq;
 using MokaCo.HRMS.Services.Attendance;
+using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Tests.Attendance;
 
-/// <summary>My attendance: the month asked for is 'yyyy-MM'; anything else means the current month.</summary>
+/// <summary>
+/// My attendance: the month asked for is 'yyyy-MM'; anything else means the current month. Somebody set to "No salary,
+/// attendance or roster" gets one answer saying so, and nothing is read for them.
+/// </summary>
 public class MyAttendanceTests
 {
+    [Fact]
+    public async Task Somebody_set_to_no_attendance_is_told_so_and_nothing_else_is_read()
+    {
+        var attendance = new Mock<IAttendanceService>(MockBehavior.Strict);
+        attendance.Setup(a => a.IsExemptAsync(4843)).ReturnsAsync(true);
+        var roster = new Mock<IRosterService>(MockBehavior.Strict);
+        var support = new Mock<IWorkflowSupportService>(MockBehavior.Strict);
+        support.Setup(s => s.GetEmployeeByUserIdAsync(7))
+            .ReturnsAsync(new MokaCo.HRMS.Model.Workflow.MyEmployee { EmployeeId = 4843, FullName = "Karim Mokbel" });
+
+        var mine = await new MyAttendanceService(attendance.Object, roster.Object, support.Object).GetAsync(7, "2026-11");
+
+        Assert.NotNull(mine);
+        Assert.True(mine.IsExempt);
+        Assert.Equal((4843, "Karim Mokbel", "2026-11"), (mine.EmployeeId, mine.FullName, mine.Month));
+        Assert.Empty(mine.Days);
+        Assert.Empty(mine.NextDays);
+        Assert.Empty(mine.TodayPunches);
+        roster.VerifyNoOtherCalls();
+    }
+
     [Theory]
     [InlineData("2026-11", 2026, 11)]
     [InlineData("2027-01", 2027, 1)]

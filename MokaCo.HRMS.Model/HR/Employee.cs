@@ -43,6 +43,14 @@ public class Employee
     public int ApprovalTier { get; set; } = 1;
     /// <summary>Who this person reports to (a LineManager step climbs this). Null for the top of a reporting line.</summary>
     public int? ReportsToEmployeeId { get; set; }
+
+    /// <summary>
+    /// "No salary, attendance or roster" (script 124): the person keeps the record (approvals, the branch manager post, the
+    /// org chart, their own requests) but gets no payslip, no attendance day and no roster row. Meant for the owner.
+    /// Changed only through PUT api/employees/{id}/exempt (EMP_EXEMPT_SET), never by the edit form. False on a
+    /// database without script 124 (the column is not there, so nobody is exempt).
+    /// </summary>
+    public bool IsExempt { get; set; }
     public bool IsDeleted { get; set; }
     public DateTime CreatedAt { get; set; }
     public int? CreatedBy { get; set; }

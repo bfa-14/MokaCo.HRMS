@@ -45,4 +45,14 @@ public interface IEmployeeService
     /// or somebody who raises requests for others; anyone else is refused with the procedure's sentence.
     /// </summary>
     Task<SwapCounterparts> GetSwapCounterpartsAsync(int employeeId, int callerUserId);
+
+    /// <summary>
+    /// Script 124: "No salary, attendance or roster" on or off for one employee, logged with the caller. Turning it ON
+    /// removes what is not paid yet (roster rows, attendance days, a Draft or Review payslip); turning it OFF restores
+    /// nothing. The procedure's refusals come back as a WorkflowException (400) with its sentence.
+    /// </summary>
+    Task<EmployeeExemptResult> SetExemptAsync(int employeeId, EmployeeExemptRequest request, int callerUserId);
+
+    /// <summary>Script 124: every change of the setting for one employee, newest first.</summary>
+    Task<IEnumerable<EmployeeExemptChange>> GetExemptHistoryAsync(int employeeId);
 }

@@ -39,6 +39,14 @@ public class MyAttendanceService : IMyAttendanceService
         var today = BeirutTime.Now.Date;
         var first = ParseMonth(month) ?? new DateTime(today.Year, today.Month, 1);
         var last = first.AddMonths(1).AddDays(-1);
+
+        // Script 124: no attendance and no roster at all - the page says so in one line instead of a month of
+        // "not on the roster" days, each with "Something wrong?".
+        if (await _attendance.IsExemptAsync(me.EmployeeId))
+            return new MyAttendance
+            {
+                EmployeeId = me.EmployeeId, FullName = me.FullName, Month = first.ToString("yyyy-MM"), Today = today, IsExempt = true,
+            };
         // One read per source covering the month AND the next seven days.
         var from = first < today ? first : today;
         var to = last > today.AddDays(7) ? last : today.AddDays(7);

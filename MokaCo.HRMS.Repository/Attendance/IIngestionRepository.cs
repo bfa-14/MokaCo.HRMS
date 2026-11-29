@@ -22,8 +22,9 @@ public interface IIngestionRepository
     Task<IEnumerable<RawLog>> GetByEmployeeDayAsync(int employeeId, DateTime workDate);
 
     /// <summary>
-    /// Every punch on one day, resolved to people, machines and branches — what the attendance
-    /// screens read to answer "did my punch arrive, and has it become attendance yet".
+    /// Every punch from <paramref name="first"/> to <paramref name="last"/> (read one day at a time), resolved to people,
+    /// machines and branches — what the attendance screens read to answer "did my punch arrive, and has it become
+    /// attendance yet". Script 124: the punches of somebody set to "No salary, attendance or roster" are left out.
     /// </summary>
-    Task<IEnumerable<RawPunch>> GetPunchesByDateAsync(DateTime date, int? deviceId, bool unresolvedOnly);
+    Task<IEnumerable<RawPunch>> GetPunchesAsync(DateTime first, DateTime last, int? deviceId, bool unresolvedOnly);
 }

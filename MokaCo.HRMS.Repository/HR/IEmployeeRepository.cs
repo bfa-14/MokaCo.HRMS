@@ -52,4 +52,14 @@ public interface IEmployeeRepository
     /// branch in the same position. RAISERRORs when the caller may not ask for this employee.
     /// </summary>
     Task<IEnumerable<SwapCounterpartRow>> GetSwapCounterpartsAsync(int employeeId, int? callerUserId);
+
+    /// <summary>
+    /// Script 124: hr.usp_Employee_SetExempt - "No salary, attendance or roster" on or off, logged; ON removes what is not
+    /// paid yet in the same transaction. RAISERRORs for an unknown employee or a caller without EMP_EXEMPT_SET.
+    /// <see cref="MissingScriptException"/> without the script.
+    /// </summary>
+    Task<EmployeeExemptResult> SetExemptAsync(int employeeId, bool isExempt, string? note, int? callerUserId);
+
+    /// <summary>Script 124: hr.usp_Employee_GetExemptHistory - every change of the setting, newest first.</summary>
+    Task<IEnumerable<EmployeeExemptChange>> GetExemptHistoryAsync(int employeeId);
 }

@@ -12,10 +12,10 @@ public interface IImportService
     Task<IEnumerable<RawLog>> GetUnresolvedAsync(DateTime? fromDate, DateTime? toDate);
 
     /// <summary>
-    /// Every punch on one day, resolved to people and machines. What the attendance screens read to
-    /// answer "did my punch arrive, and has it become attendance yet" without anybody opening SQL.
+    /// Every punch from <paramref name="first"/> to <paramref name="last"/>, resolved to people and machines. What the
+    /// attendance screens read to answer "did my punch arrive, and has it become attendance yet" without anybody opening SQL.
     /// </summary>
-    Task<IEnumerable<RawPunch>> GetPunchesByDateAsync(DateTime date, int? deviceId, bool unresolvedOnly);
+    Task<IEnumerable<RawPunch>> GetPunchesAsync(DateTime first, DateTime last, int? deviceId, bool unresolvedOnly);
 
     Task<RawLogInsertResult> PunchAsync(int deviceId, PunchRequest request);
 

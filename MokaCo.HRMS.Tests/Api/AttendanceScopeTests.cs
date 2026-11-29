@@ -134,7 +134,7 @@ public class AttendanceScopeTests
     {
         var import = new Mock<IImportService>();
         var day = new DateTime(2026, 8, 3);
-        import.Setup(s => s.GetPunchesByDateAsync(day, null, false)).ReturnsAsync(new[]
+        import.Setup(s => s.GetPunchesAsync(day, day, null, false)).ReturnsAsync(new[]
         {
             new RawPunch { RawLogId = 1, EmployeeId = Colleague, BranchId = Branch1 },
             new RawPunch { RawLogId = 2, EmployeeId = OtherBranch, BranchId = Branch1 },

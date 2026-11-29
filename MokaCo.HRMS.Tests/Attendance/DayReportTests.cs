@@ -71,6 +71,25 @@ public class DayReportTests
     }
 
     [Fact]
+    public async Task Somebody_set_to_no_attendance_has_no_day_to_report_their_own_or_by_a_manager()
+    {
+        var repo = new Mock<IDayReportRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.IsExemptAsync(5)).ReturnsAsync(true);
+        var support = new Mock<IWorkflowSupportService>(MockBehavior.Strict);
+        support.Setup(s => s.GetEmployeeByUserIdAsync(1)).ReturnsAsync(new MokaCo.HRMS.Model.Workflow.MyEmployee { EmployeeId = 5 });
+        var service = new DayReportService(repo.Object, support.Object);
+
+        var own = await Assert.ThrowsAsync<WorkflowException>(() =>
+            service.CreateAsync(new DayReportCreateRequest { WorkDate = new DateTime(2026, 11, 10), Message = "x" }, 1));
+        var byManager = await Assert.ThrowsAsync<WorkflowException>(() =>
+            service.CreateAsync(new DayReportCreateRequest { EmployeeId = 5, WorkDate = new DateTime(2026, 11, 10), Message = "x" }, 2));
+
+        Assert.Equal((400, DayReportService.ExemptNoDays), (own.StatusCode, own.Message));
+        Assert.Equal((400, DayReportService.ExemptNoDays), (byManager.StatusCode, byManager.Message));
+        repo.Verify(r => r.CreateAsync(It.IsAny<DayReportCreateRequest>(), It.IsAny<int>(), It.IsAny<int>()), Times.Never);
+    }
+
+    [Fact]
     public async Task An_account_without_an_employee_reports_nothing_of_its_own()
     {
         var repo = new Mock<IDayReportRepository>();

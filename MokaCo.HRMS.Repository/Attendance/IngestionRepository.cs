@@ -2,6 +2,7 @@ using System.Data;
 using Dapper;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Repository.Common;
+using MokaCo.HRMS.Repository.HR;
 
 namespace MokaCo.HRMS.Repository.Attendance;
 
@@ -105,20 +106,40 @@ public class IngestionRepository : IIngestionRepository
     }
 
     /// <summary>
-    /// Every punch recorded on one DAY, resolved to people, machines and branches for reading.
+    /// Every punch recorded from <paramref name="first"/> to <paramref name="last"/>, resolved to people, machines and
+    /// branches for reading, on one connection.
     ///
-    /// Scoped to a single date by design rather than taking a range: this backs a screen somebody
-    /// opens to ask "did today's punches arrive", and an unbounded range over a table that grows by
-    /// every punch of every employee forever is a page that works in testing and times out in year
-    /// two. That is also why the date has no default.
+    /// The procedure is scoped to a single date by design rather than taking a range: this backs a screen somebody
+    /// opens to ask "did today's punches arrive", and an unbounded range over a table that grows by every punch of
+    /// every employee forever is a page that works in testing and times out in year two. So the days are read one at a
+    /// time, and the caller bounds the period (the endpoint allows a month at most).
     /// </summary>
-    public async Task<IEnumerable<RawPunch>> GetPunchesByDateAsync(DateTime date, int? deviceId, bool unresolvedOnly)
+    public async Task<IEnumerable<RawPunch>> GetPunchesAsync(DateTime first, DateTime last, int? deviceId, bool unresolvedOnly)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<RawPunch>(
-            "attendance.usp_RawLog_GetByDate",
-            new { Date = date.Date, DeviceId = deviceId, UnresolvedOnly = unresolvedOnly },
-            commandType: CommandType.StoredProcedure);
+        return await ReadPunchesAsync(db, null, first, last, deviceId, unresolvedOnly);
+    }
+
+    /// <summary>
+    /// The period's punches on the caller's connection (a test passes its transaction). Script 124: the punches of
+    /// somebody set to "No salary, attendance or roster" stay stored (audit) but no page lists them. The only caller is
+    /// GET api/attendance/punches (Daily attendance's Punches view, the Today board's last punch, the punch pipeline card,
+    /// the "Not on roster" panel); attendance.usp_RawLog_GetByDate is production's own, so it is filtered here, with the
+    /// exempt people read once for the whole period. A punch that reached no employee is listed unless its PIN is
+    /// enrolled for an exempt person on that device (attendance.EMPLOYEE_DEVICE); a PIN nobody is enrolled on stays listed.
+    /// </summary>
+    public static async Task<IEnumerable<RawPunch>> ReadPunchesAsync(IDbConnection db, IDbTransaction? tx,
+        DateTime first, DateTime last, int? deviceId, bool unresolvedOnly)
+    {
+        var rows = new List<RawPunch>();
+        for (var day = first.Date; day <= last.Date; day = day.AddDays(1))
+            rows.AddRange(await db.QueryAsync<RawPunch>(
+                "attendance.usp_RawLog_GetByDate",
+                new { Date = day, DeviceId = deviceId, UnresolvedOnly = unresolvedOnly },
+                tx, commandType: CommandType.StoredProcedure));
+        if (rows.Count == 0)
+            return rows;
+        return ExemptEmployees.WithoutPunches(rows, await ExemptEmployees.ReadAsync(db, tx), await ExemptEmployees.ReadPinsAsync(db, tx));
     }
 
     /// <summary>The raw punches behind one employee-day — what the machine ACTUALLY said, before any processing.</summary>
