@@ -95,7 +95,13 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterMonth_Get')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_RosterApproval_Create')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_Reversal_UndoEffects')), N'')) > 0, 1, 0),
-       N'attendance.usp_RosterRebuild_FinishPending; usp_RosterMonth_Get, usp_RosterApproval_Create and usp_Reversal_UndoEffects carry its block (applying 125 again only re-inserts a missing block)');
+       N'attendance.usp_RosterRebuild_FinishPending; usp_RosterMonth_Get, usp_RosterApproval_Create and usp_Reversal_UndoEffects carry its block (applying 125 again only re-inserts a missing block)'),
+ (128, N'128_pay_basis_and_line_edits.sql',        IIF(OBJECT_ID('payroll.usp_LineEdit_GetForPayslip') IS NOT NULL
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Generate')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.fn_PayslipInputs')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve')), N'')) > 0
+                                                       AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_AssertReady')), N'')) > 0, 1, 0),
+       N'payroll.usp_LineEdit_GetForPayslip; Generate, fn_PayslipInputs, Approve and AssertReady carry script 128 (re-running 103, 108, 117 or 124 shows 128 missing again)');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

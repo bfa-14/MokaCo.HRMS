@@ -45,6 +45,15 @@ public class PayrollPermissionTests
     [InlineData(nameof(PayrollController.Approve), "PAYROLL_APPROVE")]
     [InlineData(nameof(PayrollController.SetPayment), "PAYROLL_APPROVE")]
     [InlineData(nameof(PayrollController.CreateAdjustmentsBulk), "PAYROLL_APPROVE")]
+    // script 128: the pay basis and payslip lines edited by hand
+    [InlineData(nameof(PayrollController.SetRunBasis), "PAYROLL_BASIS_SET")]
+    [InlineData(nameof(PayrollController.SetEmployeeBasis), "PAYROLL_BASIS_SET")]
+    [InlineData(nameof(PayrollController.EditLine), "PAYROLL_LINE_EDIT")]
+    [InlineData(nameof(PayrollController.AddLine), "PAYROLL_LINE_EDIT")]
+    [InlineData(nameof(PayrollController.RevertEdit), "PAYROLL_LINE_EDIT")]
+    [InlineData(nameof(PayrollController.GetRunChanges), "PAYROLL_VIEW")]
+    [InlineData(nameof(PayrollController.GetPayslipChanges), "PAYROLL_VIEW")]
+    [InlineData(nameof(PayrollController.FindPayslip), "PAYROLL_VIEW")]
     public void PayrollController_EveryWriteHasItsTrust(string action, string permission)
         => Assert.Equal(permission, PermissionOf(typeof(PayrollController).GetMethod(action)!));
 
@@ -52,7 +61,22 @@ public class PayrollPermissionTests
     public void PayrollController_EveryWriteIsGated()
     {
         var writes = Actions(typeof(PayrollController)).Where(a => a.Verb is not HttpGetAttribute).ToList();
-        Assert.All(writes, a => Assert.Contains(PermissionOf(a.Action), new[] { "PAYROLL_RUN", "PAYROLL_APPROVE" }));
+        Assert.All(writes, a => Assert.Contains(PermissionOf(a.Action),
+            new[] { "PAYROLL_RUN", "PAYROLL_APPROVE", "PAYROLL_BASIS_SET", "PAYROLL_LINE_EDIT" }));
+    }
+
+    /// <summary>
+    /// Script 128: a payslip's changes (the reasons, who changed what) are read on the PAYROLL controller, behind
+    /// PAYROLL_VIEW - never on PayslipsController, the one payroll route the employee reading their own payslip reaches.
+    /// </summary>
+    [Fact]
+    public void PayslipChanges_LiveOnThePayrollController_NeverWhereTheEmployeeReads()
+    {
+        var onPayroll = typeof(PayrollController).GetMethod(nameof(PayrollController.GetPayslipChanges))!;
+        Assert.Equal("payslips/{id:int}/changes", onPayroll.GetCustomAttribute<HttpGetAttribute>()!.Template);
+        Assert.Equal("PAYROLL_VIEW", PermissionOf(onPayroll));
+        var employeeSide = Actions(typeof(PayslipsController)).Select(a => a.Verb.Template ?? "").ToList();
+        Assert.DoesNotContain(employeeSide, t => t.Contains("changes", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

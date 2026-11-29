@@ -73,6 +73,16 @@ public static class Scripts
     public const string RosterRebuild125 = "docs/125_roster_rebuild_from_attendance.sql";
 
     /// <summary>
+    /// Full salary or attendance per payroll run and per person, and payslip lines edited by hand before the Owner approves:
+    /// the pay basis tables, the line edits and their insert-only record, the permissions PAYROLL_BASIS_SET and
+    /// PAYROLL_LINE_EDIT, Generate, Approve, readiness and the fingerprints redefined, the readers of the changes.
+    /// </summary>
+    public const string PayBasisLineEdits128 = "docs/128_pay_basis_and_line_edits.sql";
+
+    /// <summary>Script 128's marker, also asked on the connection before Approve is sent @ExpectedGeneratedAt.</summary>
+    public const string PayBasisLineEdits128Marker = "payroll.usp_LineEdit_GetForPayslip";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -127,5 +137,8 @@ public static class Scripts
         // The last procedure the script creates, after it edits three procedures in place: a run that stopped half-way
         // still reads as missing. check-scripts.sql also reads the three edited procedures for the script's block.
         new(RosterRebuild125, "attendance.usp_RosterRebuild_FinishPending"),
+        // The last procedure the script creates. check-scripts.sql also reads 'script 128' in Generate, fn_PayslipInputs,
+        // Approve and AssertReady, so re-running 103, 108, 117 or 124 shows 128 as missing again.
+        new(PayBasisLineEdits128, PayBasisLineEdits128Marker),
     ];
 }

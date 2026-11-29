@@ -82,13 +82,39 @@ public class PayrollRepository : IPayrollRepository
         };
     }
 
-    public async Task<IEnumerable<PayslipListItem>> GetRunPayslipsAsync(int payrollRunId)
+    public async Task<IEnumerable<PayslipListItem>> GetRunPayslipsAsync(int payrollRunId, int? viewerUserId = null)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<PayslipListItem>(
+        var rows = (await db.QueryAsync<PayslipListItem>(
             "payroll.usp_PayrollRun_GetPayslips",
             new { PayrollRunId = payrollRunId },
-            commandType: CommandType.StoredProcedure);
+            commandType: CommandType.StoredProcedure)).ToList();
+
+        // SCRIPT 128: each person's pay basis and edits, merged by employee (production's reader is left as it is).
+        // Without the script the defaults stand: attendance, no edits.
+        try
+        {
+            var marks = (await db.QueryAsync<PayslipEditMarks>(
+                "payroll.usp_LineEdit_GetMarks",
+                new { PayrollRunId = payrollRunId, ViewerUserId = viewerUserId },
+                commandType: CommandType.StoredProcedure)).ToDictionary(m => m.EmployeeId);
+            foreach (var row in rows)
+            {
+                if (!marks.TryGetValue(row.EmployeeId, out var m)) continue;
+                row.PayBasis = m.Basis;
+                row.BasisIsOwn = m.BasisIsOwn;
+                row.BasisReason = m.BasisReason;
+                row.EditCount = m.EditCount;
+                row.WaitingCount = m.WaitingCount;
+                row.NotAppliedCount = m.NotAppliedCount;
+                row.ChangedCount = m.ChangedCount;
+                row.IsViewerOwn = m.IsViewerOwn;
+            }
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+        }
+        return rows;
     }
 
     public async Task<PayrollRunGenerateResult?> GenerateAsync(int payrollRunId, int actedByUserId)
@@ -138,23 +164,59 @@ public class PayrollRepository : IPayrollRepository
             tx,
             commandType: CommandType.StoredProcedure,
             commandTimeout: 300);
+        var result = generated;
         var hasCleanUp = await db.ExecuteScalarAsync<int?>(
             "SELECT OBJECT_ID(@name)", new { name = DropExemptPayslipsProcedure }, tx) is not null;
-        if (!hasCleanUp)
-            return generated;
-        var cleaned = await db.QuerySingleAsync<DropExemptPayslipsAnswer>(
-            DropExemptPayslipsProcedure,
-            new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId },
-            tx,
-            commandType: CommandType.StoredProcedure);
-        if (cleaned.PayslipsRemoved == 0 && generated is not null)
-            return generated;
-        return new PayrollRunGenerateResult
+        if (hasCleanUp)
         {
-            PayrollRunId = cleaned.PayrollRunId,
-            PayslipCount = cleaned.PayslipCount,
-            PayslipsWithWarnings = cleaned.PayslipsWithWarnings,
-        };
+            var cleaned = await db.QuerySingleAsync<DropExemptPayslipsAnswer>(
+                DropExemptPayslipsProcedure,
+                new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId },
+                tx,
+                commandType: CommandType.StoredProcedure);
+            if (cleaned.PayslipsRemoved > 0 || generated is null)
+                result = new PayrollRunGenerateResult
+                {
+                    PayrollRunId = cleaned.PayrollRunId,
+                    PayslipCount = cleaned.PayslipCount,
+                    PayslipsWithWarnings = cleaned.PayslipsWithWarnings,
+                };
+        }
+
+        // SCRIPT 128: HR's edits of the supplemental's lines, applied third in the same transaction (production's
+        // generator is not redefined). A run with no edit is left exactly as the generator made it; its counts replace
+        // the answer only when an edit was applied.
+        var hasEdits = await db.ExecuteScalarAsync<int?>(
+            "SELECT OBJECT_ID(@name)", new { name = ApplySupplementalEditsProcedure }, tx) is not null;
+        if (hasEdits)
+        {
+            var applied = await db.QuerySingleAsync<ApplySupplementalAnswer>(
+                ApplySupplementalEditsProcedure,
+                new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId },
+                tx,
+                commandType: CommandType.StoredProcedure,
+                commandTimeout: 300);
+            if (applied.EditsApplied > 0 || result is null)
+                result = new PayrollRunGenerateResult
+                {
+                    PayrollRunId = applied.PayrollRunId,
+                    PayslipCount = applied.PayslipCount,
+                    PayslipsWithWarnings = applied.PayslipsWithWarnings,
+                };
+        }
+        return result;
+    }
+
+    /// <summary>The procedure that applies HR's edits to a supplemental run, after its generator (script 128).</summary>
+    public const string ApplySupplementalEditsProcedure = "payroll.usp_LineEdit_ApplySupplemental";
+
+    /// <summary>payroll.usp_LineEdit_ApplySupplemental's one row: the run's counts as they now are, and the edits it applied.</summary>
+    private sealed class ApplySupplementalAnswer
+    {
+        public int PayrollRunId { get; set; }
+        public int PayslipCount { get; set; }
+        public int PayslipsWithWarnings { get; set; }
+        public int EditsApplied { get; set; }
     }
 
     /// <summary>payroll.usp_PayrollRun_DropExemptPayslips's one row: the run's counts as they now are, and what it removed.</summary>
@@ -175,12 +237,31 @@ public class PayrollRepository : IPayrollRepository
             commandType: CommandType.StoredProcedure);
     }
 
-    public async Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false)
+    public async Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false,
+        DateTime? expectedGeneratedAt = null)
     {
         using var db = _factory.Create();
+        db.Open();
+        return await ApproveAsync(db, null, payrollRunId, actedByUserId, allowEarlyLock, expectedGeneratedAt);
+    }
+
+    /// <summary>
+    /// The approval on an open connection (public so a test can run it inside its own transaction). SCRIPT 128: the
+    /// generation the Owner's list of changes showed goes AS DATETIME2 (trap 35) - Dapper sends a DateTime as SQL
+    /// datetime (3.33 ms), which never equals the stored DATETIME2(7) - and only where the script is applied, so a new API
+    /// still approves on a database without it (the procedure would not know the parameter).
+    /// </summary>
+    public static async Task<PayrollRunStatusResult?> ApproveAsync(IDbConnection db, IDbTransaction? tx, int payrollRunId, int actedByUserId,
+        bool allowEarlyLock, DateTime? expectedGeneratedAt)
+    {
+        var args = new DynamicParameters(new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId, AllowEarlyLock = allowEarlyLock });
+        if (expectedGeneratedAt is not null
+            && await db.ExecuteScalarAsync<int?>("SELECT OBJECT_ID(@name)", new { name = Scripts.PayBasisLineEdits128Marker }, tx) is not null)
+            args.Add("ExpectedGeneratedAt", expectedGeneratedAt.Value, DbType.DateTime2);
         return await db.QuerySingleOrDefaultAsync<PayrollRunStatusResult>(
             "payroll.usp_PayrollRun_Approve",
-            new { PayrollRunId = payrollRunId, ActedByUserId = actedByUserId, AllowEarlyLock = allowEarlyLock },
+            args,
+            tx,
             commandType: CommandType.StoredProcedure,
             // Compares every payslip's inputs with the data now, then stamps expenses, reduces advances,
             // consumes adjustments, stamps settlements and settles leave payouts in the same transaction.
@@ -232,10 +313,30 @@ public class PayrollRepository : IPayrollRepository
     public async Task<IEnumerable<StatutoryReportRow>> GetStatutoryReportAsync(int payrollRunId)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<StatutoryReportRow>(
+        var rows = (await db.QueryAsync<StatutoryReportRow>(
             "payroll.usp_PayrollRun_GetStatutoryReport",
             new { PayrollRunId = payrollRunId },
-            commandType: CommandType.StoredProcedure);
+            commandType: CommandType.StoredProcedure)).ToList();
+
+        // SCRIPT 128: production's report counts its wage base over Salary, Overtime, Leave and Attendance lines; the
+        // generator also counts the exit-permission deductions and the lines added by hand that count for NSSF and tax.
+        // Added here per payslip, so the base matches what NSSF and tax were computed on (past runs included).
+        try
+        {
+            var extra = (await db.QueryAsync<StatutoryExtraBase>(
+                "payroll.usp_LineEdit_GetExtraBase",
+                new { PayrollRunId = payrollRunId },
+                commandType: CommandType.StoredProcedure)).ToDictionary(x => x.PayslipId);
+            foreach (var row in rows)
+            {
+                if (!extra.TryGetValue(row.PayslipId, out var x) || (x.ManualBasePrimary == 0 && x.ExitBasePrimary == 0)) continue;
+                row.WageBasePrimary = (row.WageBasePrimary ?? 0) + x.ManualBasePrimary + x.ExitBasePrimary;
+            }
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+        }
+        return rows;
     }
 
     public async Task<IEnumerable<MyPayslip>> GetMyPayslipsAsync(int userId)
@@ -339,7 +440,22 @@ WHERE l.PayslipId = @PayslipId AND l.SourceId IS NOT NULL AND x.RequestInstanceI
             };
         }
 
-        if (detail.Payslip is null || detail.Lines.Count == 0)
+        if (detail.Payslip is null)
+            return detail;
+
+        // SCRIPT 128: the pay basis, safe for the employee reading their own payslip (no reason, no name).
+        try
+        {
+            var basis = await db.QuerySingleOrDefaultAsync<PayslipBasisPlain>(
+                "payroll.usp_PayBasis_GetForPayslip", new { PayslipId = payslipId }, commandType: CommandType.StoredProcedure);
+            detail.Payslip.PayBasis = basis?.PayBasis;
+            detail.Payslip.RunBasis = basis?.RunBasis;
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+        }
+
+        if (detail.Lines.Count == 0)
             return detail;
 
         // EVERY FIGURE IS TRACEABLE. Resolved in a second read rather than by changing
@@ -465,11 +581,176 @@ WHERE l.PayslipId = @PayslipId AND l.SourceId IS NOT NULL AND x.RequestInstanceI
     public async Task<IEnumerable<PayrollComponentType>> GetComponentTypesAsync()
     {
         const string sql = @"
-SELECT ComponentTypeId, Name, Category, [Sign], IsStanding
+SELECT ComponentTypeId, Name, Category, [Sign], IsStanding, SystemCode, IsActive
 FROM hr.COMPONENT_TYPE
 ORDER BY Category, Name;";
 
         using var db = _factory.Create();
         return await db.QueryAsync<PayrollComponentType>(sql);
     }
+    // ───────────────── script 128: the pay basis and payslip lines edited by hand ─────────────────
+    // Every rule is the procedures' (payroll.usp_PayBasis_*, payroll.usp_LineEdit_*). A write can wait on a run that is
+    // being generated (they take its lock), so each gets Generate's timeout.
+
+    private const string Script128 = Scripts.PayBasisLineEdits128;
+
+    /// <summary>
+    /// Reads the FIRST result set of a procedure, then every result set after it, so an error raised after the first one
+    /// reaches the caller (trap 38): SqlClient raises it only when the reader moves past the rows that came before it.
+    /// Public so a test can prove it with a procedure that answers a row and then refuses.
+    /// </summary>
+    public static async Task<T?> ReadFirstAndDrainAsync<T>(IDbConnection db, string procedure, object args, IDbTransaction? tx = null, int? commandTimeout = null)
+    {
+        using var reader = await db.ExecuteReaderAsync(procedure, args, tx, commandTimeout, CommandType.StoredProcedure);
+        var parser = reader.GetRowParser<T>();
+        var first = default(T);
+        if (reader.Read())
+            first = parser(reader);
+        while (reader.Read()) { }
+        while (reader.NextResult())
+            while (reader.Read()) { }
+        return first;
+    }
+
+    public async Task<PayrollRunCreated?> CreateRunWithBasisAsync(string periodYearMonth, int createdByUserId, string? notes, string? reason)
+    {
+        using var db = _factory.Create();
+        db.Open();
+        // Create's answer streams first; the basis is written after it, in a transaction of its own. A refusal there comes
+        // after the answer: read everything, then make sure the basis row is really there.
+        var created = await MissingScriptException.GuardAsync(Script128, "payroll.usp_PayBasis_CreateRun",
+            () => ReadFirstAndDrainAsync<PayrollRunCreated>(db, "payroll.usp_PayBasis_CreateRun",
+                new { PeriodYearMonth = periodYearMonth, CreatedByUserId = createdByUserId, Notes = notes, Reason = reason },
+                commandTimeout: 300));
+        if (created is null)
+            return null;
+        var basis = await db.QuerySingleOrDefaultAsync<RunChangeSummary>(
+            "payroll.usp_LineEdit_GetForRun", new { created.PayrollRunId, ViewerUserId = createdByUserId },
+            commandType: CommandType.StoredProcedure);
+        if (basis is null || basis.PayBasis != PayBases.Full)
+            throw new PayBasisNotSetException(created.PayrollRunId);
+        return created;
+    }
+
+    public Task<PayrollChangeSaved?> SetRunBasisAsync(int payrollRunId, string payBasis, string? reason, int actedByUserId)
+        => WriteAsync("payroll.usp_PayBasis_SetRun",
+            new { PayrollRunId = payrollRunId, PayBasis = payBasis, Reason = reason, ActedByUserId = actedByUserId });
+
+    public Task<PayrollChangeSaved?> SetEmployeeBasisAsync(int payrollRunId, int employeeId, string? basis, string? reason, int actedByUserId)
+        => WriteAsync("payroll.usp_PayBasis_SetEmployee",
+            new { PayrollRunId = payrollRunId, EmployeeId = employeeId, Basis = basis, Reason = reason, ActedByUserId = actedByUserId });
+
+    public Task<PayrollChangeSaved?> SaveLineEditAsync(int payrollRunId, int employeeId, PayslipLineEditRequest request, int actedByUserId)
+        => WriteAsync("payroll.usp_LineEdit_Save", new
+        {
+            PayrollRunId = payrollRunId,
+            EmployeeId = employeeId,
+            request.SourceType,
+            request.SourceId,
+            ComponentTypeId = request.LineEditId is null ? request.ComponentTypeId : (int?)null,
+            request.CurrencyCode,
+            request.LineEditId,
+            request.SeenAmount,
+            NewAmount = request.Amount,
+            request.Reason,
+            ActedByUserId = actedByUserId,
+        });
+
+    public Task<PayrollChangeSaved?> AddLineAsync(int payrollRunId, int employeeId, PayslipLineAddRequest request, int actedByUserId)
+        => WriteAsync("payroll.usp_LineEdit_Add", new
+        {
+            PayrollRunId = payrollRunId,
+            EmployeeId = employeeId,
+            request.ComponentTypeId,
+            request.Amount,
+            request.CurrencyCode,
+            request.InStatutoryBase,
+            request.Label,
+            request.Reason,
+            ActedByUserId = actedByUserId,
+        });
+
+    public Task<PayrollChangeSaved?> RevertEditAsync(int lineEditId, string? reason, int actedByUserId)
+        => WriteAsync("payroll.usp_LineEdit_Revert", new { LineEditId = lineEditId, Reason = reason, ActedByUserId = actedByUserId });
+
+    private async Task<PayrollChangeSaved?> WriteAsync(string procedure, object args)
+    {
+        using var db = _factory.Create();
+        return await MissingScriptException.GuardAsync(Script128, procedure,
+            () => db.QuerySingleOrDefaultAsync<PayrollChangeSaved>(procedure, args, commandType: CommandType.StoredProcedure, commandTimeout: 300));
+    }
+
+    public async Task<PayslipFound?> FindPayslipAsync(int payrollRunId, int employeeId)
+    {
+        using var db = _factory.Create();
+        try
+        {
+            return await db.QuerySingleOrDefaultAsync<PayslipFound>(
+                "payroll.usp_LineEdit_FindPayslip", new { PayrollRunId = payrollRunId, EmployeeId = employeeId },
+                commandType: CommandType.StoredProcedure);
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The four result sets of payroll.usp_LineEdit_GetForRun, in order; Available = false without script 128.</summary>
+    public async Task<PayrollRunChanges> GetRunChangesAsync(int payrollRunId, int? viewerUserId)
+    {
+        using var db = _factory.Create();
+        try
+        {
+            using var multi = await db.QueryMultipleAsync(
+                "payroll.usp_LineEdit_GetForRun", new { PayrollRunId = payrollRunId, ViewerUserId = viewerUserId },
+                commandType: CommandType.StoredProcedure, commandTimeout: 120);
+            return new PayrollRunChanges
+            {
+                Run = await multi.ReadSingleOrDefaultAsync<RunChangeSummary>(),
+                Employees = (await multi.ReadAsync<EmployeeBasisRow>()).ToList(),
+                Edits = (await multi.ReadAsync<LineEditRow>()).ToList(),
+                Log = (await multi.ReadAsync<EditLogRow>()).ToList(),
+            };
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+            return new PayrollRunChanges { Available = false };
+        }
+    }
+
+    /// <summary>The four result sets of payroll.usp_LineEdit_GetForPayslip, in order; Available = false without script 128.</summary>
+    public async Task<PayslipChanges> GetPayslipChangesAsync(int payslipId, int? viewerUserId)
+    {
+        using var db = _factory.Create();
+        try
+        {
+            using var multi = await db.QueryMultipleAsync(
+                "payroll.usp_LineEdit_GetForPayslip", new { PayslipId = payslipId, ViewerUserId = viewerUserId },
+                commandType: CommandType.StoredProcedure);
+            return new PayslipChanges
+            {
+                Basis = await multi.ReadSingleOrDefaultAsync<PayslipBasisInfo>(),
+                Edits = (await multi.ReadAsync<LineEditRow>()).ToList(),
+                Log = (await multi.ReadAsync<EditLogRow>()).ToList(),
+                LineKeys = (await multi.ReadAsync<LineKeyRow>()).ToList(),
+            };
+        }
+        catch (SqlException ex) when (MissingScriptException.IsMissingObject(ex.Number))
+        {
+            return new PayslipChanges { Available = false };
+        }
+    }
+}
+
+/// <summary>
+/// The run was created (usp_PayrollRun_Create answered) but its full-salary row is not there: the second step of
+/// payroll.usp_PayBasis_CreateRun failed after the answer. The run exists, paid by attendance.
+/// </summary>
+public sealed class PayBasisNotSetException : Exception
+{
+    public int PayrollRunId { get; }
+
+    public PayBasisNotSetException(int payrollRunId)
+        : base("The run was created by attendance; set it to full salary on its page.")
+        => PayrollRunId = payrollRunId;
 }

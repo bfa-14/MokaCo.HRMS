@@ -213,6 +213,15 @@ public class PayrollRunCreateRequest
     /// actually be payable) still belongs to the procedure and arrives as its own sentence.
     /// </summary>
     public string? RunType { get; set; } = PayrollRunTypes.Primary;
+
+    /// <summary>
+    /// Script 128: Attendance (the default) or Full salary - a primary only. Full is created by
+    /// payroll.usp_PayBasis_CreateRun, which needs PAYROLL_BASIS_SET and lets attendance that is not ready yet through.
+    /// </summary>
+    public string? PayBasis { get; set; }
+
+    /// <summary>Script 128: why the run is on full salary (required then; the Owner reads it before approving).</summary>
+    public string? BasisReason { get; set; }
 }
 
 /// <summary>The two run types, spelled the way the procedure's CHECK expects them.</summary>
@@ -249,6 +258,12 @@ public class PayrollRunCancelRequest
 public class PayrollRunApproveRequest
 {
     public bool AllowEarlyLock { get; set; }
+
+    /// <summary>
+    /// Script 128: the GeneratedAt of the list of changes the Owner was shown (GET runs/{id}/changes, never the page
+    /// header, which live updates refresh). The procedure refuses a run regenerated since. Sent to SQL as DATETIME2.
+    /// </summary>
+    public DateTime? ExpectedGeneratedAt { get; set; }
 }
 
 /// <summary>

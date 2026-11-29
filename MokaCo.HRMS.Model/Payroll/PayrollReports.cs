@@ -22,7 +22,9 @@ public sealed class StatutoryReportRow
     /// <summary>
     /// The wage base the engine contributed on, rebuilt from the payslip's own lines (Salary,
     /// Overtime, Leave and Attendance lines only — tips, expenses and adjustments are not wages).
-    /// Null when a payslip has none of those lines at all.
+    /// Null when a payslip has none of those lines at all. Script 128: the API adds the lines added by hand
+    /// that count for NSSF and income tax, and the exit-permission deductions, which the generator always
+    /// counted (payroll.usp_LineEdit_GetExtraBase) - past runs included.
     /// </summary>
     public decimal? WageBasePrimary { get; set; }
 

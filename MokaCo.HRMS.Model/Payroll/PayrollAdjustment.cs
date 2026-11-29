@@ -117,4 +117,8 @@ public class PayrollComponentType
     public short Sign { get; set; }
     /// <summary>True for components a person carries month to month; false for ones a run produces.</summary>
     public bool IsStanding { get; set; }
+    /// <summary>The code payroll finds the type by (BASIC, TIPS, NSSF_EMPLOYEE...); null for a type of the company's own.</summary>
+    public string? SystemCode { get; set; }
+    /// <summary>A type switched off on the Component types page is not offered for a new line.</summary>
+    public bool IsActive { get; set; } = true;
 }

@@ -12,10 +12,10 @@ public interface IPayrollService
     Task<IEnumerable<PayrollRunListItem>> GetRunsAsync();
     Task<PayrollRunCreated?> CreateRunAsync(PayrollRunCreateRequest request, int createdByUserId);
     Task<PayrollRunDetail> GetRunAsync(int payrollRunId);
-    Task<IEnumerable<PayslipListItem>> GetRunPayslipsAsync(int payrollRunId);
+    Task<IEnumerable<PayslipListItem>> GetRunPayslipsAsync(int payrollRunId, int? viewerUserId = null);
     Task<PayrollRunGenerateResult?> GenerateAsync(int payrollRunId, int actedByUserId);
     Task<PayrollRunStatusResult?> SendToReviewAsync(int payrollRunId, int actedByUserId);
-    Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false);
+    Task<PayrollRunStatusResult?> ApproveAsync(int payrollRunId, int actedByUserId, bool allowEarlyLock = false, DateTime? expectedGeneratedAt = null);
     Task<PayrollRunStaleness?> GetStalenessAsync(int payrollRunId);
     Task<PayrollRunStatusResult?> CancelAsync(int payrollRunId, int actedByUserId, PayrollRunCancelRequest request);
     Task<IEnumerable<PaymentSheetRow>> GetPaymentSheetAsync(int payrollRunId);
@@ -60,4 +60,16 @@ public interface IPayrollService
 
     // --- reference ---
     Task<IEnumerable<PayrollComponentType>> GetComponentTypesAsync();
+
+    // --- script 128: the pay basis and payslip lines edited by hand. Each change is saved, then the run is regenerated
+    //     when mayRegenerate (the caller holds PAYROLL_RUN); the answer says whether it was, and why not. ---
+    Task<PayrollChangeResult> SetRunBasisAsync(int payrollRunId, PayrollBasisRequest request, int actedByUserId, bool mayRegenerate);
+    Task<PayrollChangeResult> SetEmployeeBasisAsync(int payrollRunId, int employeeId, PayrollEmployeeBasisRequest request, int actedByUserId, bool mayRegenerate);
+    Task<PayrollChangeResult> EditLineAsync(int payrollRunId, int employeeId, PayslipLineEditRequest request, int actedByUserId, bool mayRegenerate);
+    Task<PayrollChangeResult> AddLineAsync(int payrollRunId, int employeeId, PayslipLineAddRequest request, int actedByUserId, bool mayRegenerate);
+    /// <summary>Null when nothing was taken back (the procedure answered no row).</summary>
+    Task<PayrollChangeResult?> RevertEditAsync(int lineEditId, PayslipEditRevertRequest request, int actedByUserId, bool mayRegenerate);
+    Task<PayrollRunChanges> GetRunChangesAsync(int payrollRunId, int? viewerUserId);
+    Task<PayslipChanges> GetPayslipChangesAsync(int payslipId, int? viewerUserId);
+    Task<PayslipFound?> FindPayslipAsync(int payrollRunId, int employeeId);
 }

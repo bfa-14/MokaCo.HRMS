@@ -30,6 +30,19 @@ public class PayslipListItem
     public string? PaymentMethod { get; set; }
     public DateTime? PaidAt { get; set; }
     public string? Notes { get; set; }
+
+    // --- script 128, merged from payroll.usp_LineEdit_GetMarks (defaults on a database without it) ---
+    /// <summary>Attendance or Full: this person's pay basis in the run.</summary>
+    public string PayBasis { get; set; } = PayBases.Attendance;
+    /// <summary>The person has a basis of their own (not the run's).</summary>
+    public bool BasisIsOwn { get; set; }
+    public string? BasisReason { get; set; }
+    public int EditCount { get; set; }
+    public int WaitingCount { get; set; }
+    public int NotAppliedCount { get; set; }
+    public int ChangedCount { get; set; }
+    /// <summary>The payslip pays the person reading the grid.</summary>
+    public bool IsViewerOwn { get; set; }
 }
 
 /// <summary>The payslip document — the TWO result sets of payroll.usp_Payslip_Get.</summary>
@@ -80,6 +93,12 @@ public class Payslip
     /// <summary>Draft / Review / Approved / Cancelled. Payment is offered only on Approved.</summary>
     public string RunStatus { get; set; } = string.Empty;
     public DateTime? LockedAt { get; set; }
+
+    // --- script 128, merged from payroll.usp_PayBasis_GetForPayslip: safe for the employee (no reason, no name) ---
+    /// <summary>This person's pay basis in the run (Attendance / Full); null for a supplemental run or without script 128.</summary>
+    public string? PayBasis { get; set; }
+    /// <summary>The run's own pay basis; null for a supplemental run or without script 128.</summary>
+    public string? RunBasis { get; set; }
 }
 
 /// <summary>
