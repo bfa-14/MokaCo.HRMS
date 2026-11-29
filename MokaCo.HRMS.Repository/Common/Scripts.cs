@@ -82,8 +82,9 @@ public static class Scripts
     public const string OwnerAdminFullAccess126 = "docs/126_owner_admin_full_access.sql";
 
     /// <summary>
-    /// Each approved payroll run posted to the SIS expenses: the SIS link (settings, encrypted SIS user, branch map), the
-    /// run's employment cost per branch, the posting log, the permission SIS_LINK_ADMIN.
+    /// Each approved payroll run posted to the SIS expenses: the SIS link (settings, encrypted SIS user, branch map, the
+    /// testing site's database key, a refused password's block), the run's employment cost per branch, the posting log,
+    /// the permission SIS_LINK_ADMIN.
     /// </summary>
     public const string SisPayrollPosting127 = "docs/127_sis_payroll_posting.sql";
 
@@ -146,7 +147,9 @@ public static class Scripts
         // half-way still reads as missing. check-scripts.sql also asks security.fn_FullAccess_Pending() whether a later
         // script put an old check back (a function: the API's login may not see it, so it is not the marker).
         new(OwnerAdminFullAccess126, "security.usp_Role_SavePermissions"),
-        // The last procedure the script creates: a run that stopped half-way still reads as missing.
-        new(SisPayrollPosting127, "payroll.usp_SisPosting_GetForRun"),
+        // The last procedure the script creates, and one no earlier copy of the script had (those ended with
+        // usp_SisPosting_GetForRun, and their Finish had no @RetryAfterSeconds): a run that stopped half-way, or a
+        // database with an earlier copy, reads as missing - /health says "behind" and applying 127 again fixes it.
+        new(SisPayrollPosting127, "payroll.usp_SisLink_SignInRefused"),
     ];
 }

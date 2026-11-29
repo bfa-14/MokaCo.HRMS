@@ -187,6 +187,29 @@ public class SisPostingPlannerTests
         Assert.Equal(SisPostingPlanner.MaxDescription, SisPostingPlanner.Description(Run(), new string('x', 400)).Length);
     }
 
+    [Theory]
+    [InlineData("ar-LB")]
+    [InlineData("fr-FR")]
+    [InlineData("en-US")]
+    public void Every_cell_is_text_SIS_reads_whatever_the_server_s_culture(string culture)
+    {
+        // SIS's import reads each cell as typed: "1500.00" and yyyy-MM-dd, never "1 500,00", "1,500.00" or Arabic digits
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo(culture);
+            var plan = SisPostingPlanner.Build(Run(), [Cost(1, "Hamra", 1500m)], Settings(null, null, (1, 3, "Hamra")), Lookups(), new DateOnly(2026, 11, 30));
+            var row = Assert.Single(SisPostingPlanner.ImportRows(plan, Settings()));
+            Assert.Equal(("1500.00", "2026-11-30"), (row.Amount, row.Date));
+            Assert.False(string.IsNullOrWhiteSpace(row.Description));
+            Assert.True(row.Description!.Length <= SisPostingPlanner.MaxDescription && row.Reference!.Length <= SisPostingPlanner.MaxReference);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+    }
+
     [Fact]
     public void Import_rows_always_say_the_branch_the_payment_and_USD_with_two_decimals()
     {

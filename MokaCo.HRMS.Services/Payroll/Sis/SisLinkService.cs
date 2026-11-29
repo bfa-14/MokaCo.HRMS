@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using MokaCo.HRMS.Model.Payroll;
 using MokaCo.HRMS.Repository.Payroll;
 using MokaCo.HRMS.Services.Booking.Payments;
@@ -52,9 +53,45 @@ public sealed record SisLinkState(
 }
 
 /// <summary>Reads the link and tells what stops it from signing in to SIS (the same reading for the settings page and a posting).</summary>
-public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector protector, SisServerFacts server)
+public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector protector, SisServerFacts server, ILogger<SisLinkReader>? log = null)
 {
     public bool Production => server.Production;
+
+    /// <summary>SIS runs on this computer: its name is pinned to 127.0.0.1 (the "sis" HTTP client's handler).</summary>
+    public bool SameServer => server.SameServer;
+
+    /// <summary>What stops every sign-in after SIS refused the saved password.</summary>
+    public static string SignInRefusedProblem(DateTime refusedAtUtc) => string.Create(CultureInfo.InvariantCulture,
+        $"SIS refused the saved SIS user's password on {refusedAtUtc:yyyy-MM-dd HH:mm} UTC. {SisClient.PasswordRefusedAdvice}");
+
+    /// <summary>
+    /// Signs in with the saved SIS user, ONCE. A refused password (401) is marked at once (payroll.usp_SisLink_SignInRefused):
+    /// from then on nothing signs in with it - neither the worker after an approval, nor Retry, nor Test connection - until
+    /// the SIS user or the settings are saved again, since 5 wrong passwords in a row lock the SIS account for 15 minutes.
+    /// </summary>
+    public async Task SignInAsync(ISisClient client, SisLinkState state, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
+        }
+        catch (SisException ex) when (ex.Kind == "PasswordRefused")
+        {
+            if (state.Link.CredentialsCipher is { Length: > 0 } cipher)
+            {
+                try
+                {
+                    await repo.MarkSignInRefusedAsync(cipher, state.Link.ModifiedAtUtc);
+                }
+                catch (Exception mark)
+                {
+                    // The refusal itself is what the person must read; it is still reported.
+                    log?.LogError(mark, "Could not record that SIS refused the saved SIS user's password");
+                }
+            }
+            throw;
+        }
+    }
 
     public async Task<SisLinkState> ReadAsync()
     {
@@ -67,9 +104,11 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
 
         var problem = addressProblem
             ?? SisAddress.Guard(server.Production, effective)
+            ?? SisDatabaseKey.Normalize(link.DatabaseKey).Problem
             ?? (link.CredentialsCipher is null or { Length: 0 } ? "The SIS user's e-mail and password are not saved. Enter them on the SIS link page."
                 : unreadable ? "The saved SIS user cannot be opened on this server (it was saved on another one). Enter the e-mail and password again."
                 : string.IsNullOrWhiteSpace(link.CompanyRef) ? "The SIS company is not set. Enter its id or code on the SIS link page."
+                : link.SignInRefusedAtUtc is { } refused ? SignInRefusedProblem(refused)
                 : null);
         return new SisLinkState(link, store.Branches, effective, server.DefaultUrl, credentials, unreadable, problem);
     }
@@ -78,6 +117,9 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
 /* ---- what the settings page is answered with --------------------------------------------------------------- */
 
 /// <summary>Settings > SIS link. NEVER THE SIS USER: only whether one is saved, by whom and when.</summary>
+/// <param name="DatabaseKey">One of SIS's testing-site databases (X-SIS-Database); null = none.</param>
+/// <param name="SameServer">SIS is reached on this computer (127.0.0.1) under its own name: the server's setting Sis:SameServer.</param>
+/// <param name="SignInRefusedAtUtc">SIS refused the saved password then: no sign-in until the SIS user or the settings are saved again.</param>
 public sealed record SisLinkView(
     bool Enabled,
     string? BaseUrl,
@@ -97,7 +139,10 @@ public sealed record SisLinkView(
     string? ModifiedBy,
     bool Production,
     string? Problem,
-    IReadOnlyList<SisBranchMapRow> Branches);
+    IReadOnlyList<SisBranchMapRow> Branches,
+    string? DatabaseKey,
+    bool SameServer,
+    DateTime? SignInRefusedAtUtc);
 
 public sealed record SisActionResult(bool Ok, string Message);
 
@@ -140,7 +185,8 @@ public sealed class SisLinkService(
             link.Enabled, SisAddress.Normalize(link.BaseUrl).Url ?? link.BaseUrl, state.DefaultUrl, state.EffectiveUrl, link.CompanyRef,
             link.CategoryName, link.PaymentType, link.DateRule, link.DefaultSisBranchId, link.DefaultSisBranchName,
             link.CredentialsCipher is { Length: > 0 }, state.CredentialsUnreadable, link.CredentialsAtUtc, link.CredentialsBy,
-            link.ModifiedAtUtc, link.ModifiedBy, reader.Production, state.Problem, state.Branches);
+            link.ModifiedAtUtc, link.ModifiedBy, reader.Production, state.Problem, state.Branches,
+            SisDatabaseKey.Normalize(link.DatabaseKey).Key ?? link.DatabaseKey, reader.SameServer, link.SignInRefusedAtUtc);
     }
 
     public async Task<SisActionResult> SaveAsync(SisLinkSaveRequest request, int userId)
@@ -150,8 +196,11 @@ public sealed class SisLinkService(
         if (url is not null && SisAddress.Guard(reader.Production, url) is { } guard) throw new WorkflowException(400, guard);
         if ((request.CompanyRef ?? string.Empty).Trim().Length > 100) throw new WorkflowException(400, "The SIS company can be at most 100 characters.");
         if ((request.CategoryName ?? string.Empty).Trim().Length > 100) throw new WorkflowException(400, "The category can be at most 100 characters.");
+        var (key, keyProblem) = SisDatabaseKey.Normalize(request.DatabaseKey);
+        if (keyProblem is not null) throw new WorkflowException(400, keyProblem);
 
         request.BaseUrl = url;
+        request.DatabaseKey = key;
         await WorkflowSqlErrors.MapAsync(async () => { await repo.SaveLinkAsync(request, userId); return true; });
         return new SisActionResult(true, request.Enabled
             ? "Saved. The SIS link is on: each approved payroll run is posted to SIS."
@@ -194,10 +243,10 @@ public sealed class SisLinkService(
     {
         var state = await reader.ReadAsync();
         if (state.Problem is not null) throw new WorkflowException(409, state.Problem);
-        var client = clients.Create(state.EffectiveUrl);
+        var client = clients.Create(state.EffectiveUrl, state.Link.DatabaseKey);
         try
         {
-            await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
+            await reader.SignInAsync(client, state, cancellationToken);
             var lookups = await client.GetLookupsAsync(cancellationToken);
             return new SisBranchesResult(lookups.Branches.OrderBy(b => b.Name, StringComparer.OrdinalIgnoreCase).ToList(), client.Session?.Company?.Name);
         }
@@ -232,7 +281,7 @@ public sealed class SisLinkService(
             return Done();
         }
 
-        var client = clients.Create(state.EffectiveUrl);
+        var client = clients.Create(state.EffectiveUrl, state.Link.DatabaseKey);
         try
         {
             branches = await TestWithAsync(client, state, steps, cancellationToken);
@@ -245,17 +294,20 @@ public sealed class SisLinkService(
     }
 
     /// <summary>The steps of <see cref="TestAsync"/> once the link reads well; returns SIS's branches (empty when it never got there).</summary>
-    private static async Task<IReadOnlyList<SisBranch>> TestWithAsync(ISisClient client, SisLinkState state, List<SisTestStep> steps,
+    private async Task<IReadOnlyList<SisBranch>> TestWithAsync(ISisClient client, SisLinkState state, List<SisTestStep> steps,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<SisBranch> branches = [];
         try
         {
-            await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
+            await reader.SignInAsync(client, state, cancellationToken);
             var company = client.Session?.Company;
+            var where = state.EffectiveUrl
+                        + (reader.SameServer ? " on this computer" : string.Empty)
+                        + (state.Link.DatabaseKey is { Length: > 0 } key ? $", database {key}" : string.Empty);
             steps.Add(new SisTestStep("signIn", "ok", company?.Name is { Length: > 0 } name
-                ? $"Signed in to SIS ({state.EffectiveUrl}), company {name}{(company.Code is { Length: > 0 } code ? $" ({code})" : string.Empty)}."
-                : $"Signed in to SIS ({state.EffectiveUrl})."));
+                ? $"Signed in to SIS ({where}), company {name}{(company.Code is { Length: > 0 } code ? $" ({code})" : string.Empty)}."
+                : $"Signed in to SIS ({where})."));
         }
         catch (SisException ex)
         {
@@ -360,13 +412,22 @@ public sealed class SisLinkService(
                         : new SisTestStep("sample", "fail", $"SIS refuses a sample expense for {sampleBranch.Name}: {string.Join(" ", errors.Take(5))}"));
 
                     var dateErrors = earlier.Where(e => string.Equals(e.Field, "date", StringComparison.OrdinalIgnoreCase)).Select(e => e.Message!.Trim()).Distinct().ToList();
+                    var otherErrors = earlier.Where(e => !string.Equals(e.Field, "date", StringComparison.OrdinalIgnoreCase)).Select(e => e.Message!.Trim()).Distinct().ToList();
                     if (periodEnd && dateErrors.Count > 0)
                     {
                         backDateChecked = true;
                         steps.Add(new SisTestStep("backDate", "warn",
                             $"SIS refuses an expense dated {shown} from this user: {string.Join(" ", dateErrors.Take(3))} A payroll run is usually approved after its month ends, and its expenses are dated the month's last day: give the SIS user back-dating (Controls.BackDate), or choose \"the day it is sent\"."));
                     }
-                    else if (periodEnd && errors.Count == 0)
+                    else if (periodEnd && otherErrors.Count > 0)
+                    {
+                        // Not about the day itself, but about that day (no exchange rate on or before it, for one): the
+                        // sample is not fine, so it is never said to be - SIS's own words instead.
+                        backDateChecked = true;
+                        steps.Add(new SisTestStep("backDate", "warn",
+                            $"SIS refuses an expense dated {shown}: {string.Join(" ", otherErrors.Take(3))} A payroll run is usually dated the last day of its month: fix this in SIS before the next run is approved."));
+                    }
+                    else if (periodEnd && earlier.Count == 0 && answer.Rows.Any(r => r.RowNumber == 2))
                     {
                         backDateChecked = true;
                         steps.Add(new SisTestStep("backDate", "ok",

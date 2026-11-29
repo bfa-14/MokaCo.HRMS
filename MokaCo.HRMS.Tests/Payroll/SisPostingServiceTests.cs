@@ -17,8 +17,10 @@ namespace MokaCo.HRMS.Tests.Payroll;
 /// stops it; a lost answer says Retry looks in SIS first; the link off at approval is a Skipped attempt and a refusal for
 /// "Post to SIS"; a branch with no SIS branch sends nothing; every attempt that starts is finished, also when it is
 /// stopped from outside; what SIS holds under the run's reference counts only when it adds up to the run; a lost answer
-/// waits before the next attempt; a race on the claim is a 409 in words; every sign-in is signed out. The SIS user's
-/// password is encrypted with the gateways' protector and never appears in a message.
+/// waits before the next attempt; a race on the claim is a 409 in words; every sign-in is signed out; a password SIS
+/// refuses is marked and never tried again until it is saved again; a day closed in SIS (seen only by the real import)
+/// says whom to ask in SIS, and nothing retries by itself; the link off or a run not approved never reaches SIS at all.
+/// The SIS user's password is encrypted with the gateways' protector and never appears in a message.
 /// </summary>
 public class SisPostingServiceTests
 {
@@ -89,7 +91,8 @@ public class SisPostingServiceTests
     private sealed class Factory(FakeSis sis) : ISisClientFactory
     {
         public List<string> Urls { get; } = [];
-        public ISisClient Create(string baseUrl) { Urls.Add(baseUrl); return sis; }
+        public List<string?> Keys { get; } = [];
+        public ISisClient Create(string baseUrl, string? databaseKey = null) { Urls.Add(baseUrl); Keys.Add(databaseKey); return sis; }
     }
 
     private sealed record Finished(int Id, string Status, string? Message, DateTime? Date, decimal? Total, string? Numbers, string? RowsJson, int? RetryAfter);
@@ -124,8 +127,12 @@ public class SisPostingServiceTests
             {
                 Enabled = enabled, CompanyRef = "MOKA", CategoryName = "Salaries", PaymentType = "Bank", DateRule = "PeriodEnd",
                 CredentialsCipher = SisCredentials.Protect(Protector, "hrms@example.com", Password),
+                ModifiedAtUtc = new DateTime(2026, 11, 20, 8, 15, 30, DateTimeKind.Utc),
             };
             Production = production;
+            Repo.Setup(r => r.MarkSignInRefusedAsync(It.IsAny<byte[]>(), It.IsAny<DateTime?>()))
+                .Callback(() => Link.SignInRefusedAtUtc = new DateTime(2026, 12, 2, 9, 0, 0, DateTimeKind.Utc))
+                .ReturnsAsync(true);
             Repo.Setup(r => r.GetLinkAsync()).ReturnsAsync(() => new SisLinkStore(Link,
             [
                 new SisBranchMapRow { BranchId = 1, BranchName = "Hamra", BranchIsActive = true, SisBranchId = 3, SisBranchName = "Hamra" },
@@ -390,6 +397,7 @@ public class SisPostingServiceTests
         Assert.StartsWith("Not sent: the SIS link was off when the run was approved.", approve.Message);
         Assert.Equal("Skipped", Assert.Single(world.Finishes).Status);
         Assert.Empty(world.Sis.Calls);
+        Assert.Empty(world.Clients.Urls);                      // no SIS client is even made: nothing can reach SIS
 
         var click = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
         Assert.Equal(409, click.StatusCode);
@@ -405,6 +413,15 @@ public class SisPostingServiceTests
         var ex = await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, 7, SisTriggers.Manual));
         Assert.Equal("Only an approved payroll run is posted to SIS. This run is Review.", ex.Message);
         Assert.Empty(world.Starts);
+
+        // the worker's path after an approval refuses the same way (only the Owner approves: usp_PayrollRun_Approve)
+        foreach (var status in new[] { "Draft", "Review", "Cancelled" })
+        {
+            world.Run.Status = status;
+            await Assert.ThrowsAsync<WorkflowException>(() => world.Service().PostAsync(12, null, SisTriggers.Approve));
+        }
+        Assert.Empty(world.Starts);
+        Assert.Empty(world.Clients.Urls);
     }
 
     [Fact]
@@ -418,13 +435,89 @@ public class SisPostingServiceTests
         Assert.DoesNotContain("dry", world.Sis.Calls);
 
         var refused = new World();
-        refused.Sis.SignInFails = new SisException("SIS refused the sign-in: Invalid email or password. Check the SIS user's e-mail and password on the SIS link page.", "SignIn", 401);
+        refused.Sis.SignInFails = new SisException("SIS refused the sign-in: Invalid email or password. " + SisClient.PasswordRefusedAdvice, "PasswordRefused", 401);
         var outcome = await refused.Service().PostAsync(12, 7, SisTriggers.Approve);
         Assert.Equal("Failed", outcome.Status);
         Assert.StartsWith("SIS refused the sign-in", outcome.Message);
         Assert.Single(refused.Finishes);
         Assert.DoesNotContain(Password, outcome.Message);
         Assert.Equal("signOut", refused.Sis.Calls[^1]);        // a failed sign-in is signed out too (it does nothing then)
+    }
+
+    [Fact]
+    public async Task A_refused_password_is_never_tried_again_not_by_Retry_nor_after_the_next_approval_until_it_is_saved_again()
+    {
+        // 5 wrong passwords in a row lock the SIS account for 15 minutes: the first refusal stops every sign-in with it
+        var world = new World();
+        world.Sis.SignInFails = new SisException("SIS refused the sign-in: Invalid email or password. " + SisClient.PasswordRefusedAdvice, "PasswordRefused", 401);
+
+        var first = await world.Service().PostAsync(12, 7, SisTriggers.Approve);
+
+        Assert.Equal("Failed", first.Status);
+        Assert.Contains("5 wrong passwords in a row lock the SIS account for 15 minutes", first.Message);
+        world.Repo.Verify(r => r.MarkSignInRefusedAsync(world.Link.CredentialsCipher!, world.Link.ModifiedAtUtc), Times.Once());
+        Assert.Single(world.Sis.Calls, c => c.StartsWith("signIn", StringComparison.Ordinal));
+
+        world.Sis.Calls.Clear();
+        var retry = await world.Service().PostAsync(12, 7, SisTriggers.Manual);
+        var nextApproval = await world.Service().PostAsync(12, null, SisTriggers.Approve);
+
+        Assert.Empty(world.Sis.Calls);                                         // no sign-in at all
+        Assert.Equal(("Failed", "Failed"), (retry.Status, nextApproval.Status));
+        Assert.StartsWith("SIS refused the saved SIS user's password on 2026-12-02 09:00 UTC.", retry.Message);
+        Assert.Equal(3, world.Finishes.Count);                                 // each attempt still closed, with the sentence
+
+        // saved again (usp_SisLink_SaveCredentials / _Save clear the mark): SIS is asked again
+        world.Link.SignInRefusedAtUtc = null;
+        world.Sis.SignInFails = null;
+        Assert.Equal("Posted", (await world.Service().PostAsync(12, 7, SisTriggers.Manual)).Status);
+    }
+
+    [Fact]
+    public async Task A_day_closed_in_SIS_seen_by_the_real_import_says_whom_to_ask_and_nothing_retries_by_itself()
+    {
+        // SIS's dry run never checks closed days: the clean check passes, and the real import refuses every row of the day
+        var world = new World();
+        world.Sis.Answer = dry => dry
+            ? new SisImportResult { DryRun = true, Rows = [new SisImportRowResult { RowNumber = 1, Action = "add" }, new SisImportRowResult { RowNumber = 2, Action = "add" }] }
+            : new SisImportResult
+            {
+                DryRun = false, Saved = false, Failed = 2,
+                Rows =
+                [
+                    new SisImportRowResult { RowNumber = 1, Action = "error", Errors = [new SisImportError { Field = "date", Message = "Monday 30 Nov 2026 is closed for Hamra. Ask a manager to reopen it." }] },
+                    new SisImportRowResult { RowNumber = 2, Action = "add" },
+                ],
+            };
+
+        var outcome = await world.Service().PostAsync(12, 7, SisTriggers.Approve);
+
+        Assert.Equal("Failed", outcome.Status);
+        Assert.Equal("SIS did not save the expenses: the day is closed in SIS (Monday 30 Nov 2026 is closed for Hamra. Ask a manager to reopen it.). "
+                     + "Nothing was saved in SIS, and nothing is retried by itself. Ask the SIS manager (a SIS user with the Daily Closing \"Reopen\" "
+                     + "permission) to reopen 2026-11-30 for the branch named, then press Retry; or choose \"the day it is sent\" on the SIS link page and press Retry.",
+            outcome.Message);
+        Assert.Equal(["dry", "import"], world.Sis.Calls.Where(c => c is "dry" or "import"));     // one real import, no loop
+        var done = Assert.Single(world.Finishes);
+        Assert.Null(done.RetryAfter);                                          // a person may retry at once, once the day is open
+
+        // any other refusal of the real import keeps SIS's words as before
+        var other = new World();
+        other.Sis.Answer = dry => dry
+            ? new SisImportResult { DryRun = true, Rows = [new SisImportRowResult { RowNumber = 1, Action = "add" }] }
+            : new SisImportResult { DryRun = false, Rows = [new SisImportRowResult { RowNumber = 1, Action = "error", Errors = [new SisImportError { Field = "amount", Message = "The amount must be more than 0." }] }], Failed = 1 };
+        Assert.StartsWith("SIS refused the expenses: Hamra: The amount must be more than 0.", (await other.Service().PostAsync(12, 7, SisTriggers.Approve)).Message);
+    }
+
+    [Fact]
+    public async Task The_testing_site_s_database_key_goes_to_the_client_of_the_posting()
+    {
+        var world = new World();
+        world.Link.DatabaseKey = "gamma";
+
+        Assert.Equal("Posted", (await world.Service().PostAsync(12, 7, SisTriggers.Approve)).Status);
+
+        Assert.Equal(["gamma"], world.Clients.Keys);
     }
 
     [Fact]

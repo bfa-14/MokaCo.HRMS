@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -27,12 +28,52 @@ public static class SisLinkDefaults
     /// <summary>How long the sign-out at the end of a piece of work may take (it is a courtesy: a failure is ignored).</summary>
     public static readonly TimeSpan SignOutTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>The header that names one of the extra databases of SIS's testing site (SIS v16). Production and the
+    /// testing site's Main database need none.</summary>
+    public const string DatabaseHeader = "X-SIS-Database";
+
+    /// <summary>The configuration key of the same-server pin (bool). Unset: on everywhere but Development.</summary>
+    public const string SameServerSetting = "Sis:SameServer";
+
     /// <summary>
     /// The handler of the "sis" HTTP client: it follows NO redirect. A redirect would send the request again - the sign-in
     /// with the SIS user's password included - to whatever address it names; it is reported as "check the SIS address"
-    /// instead. The server's proxy settings (HTTPS_PROXY) still apply, as for every other client.
+    /// instead.
+    ///
+    /// <paramref name="sameServer"/> (the VM: SIS runs on the same machine as this API): the SIS name is PINNED to this
+    /// computer - every connection goes to 127.0.0.1 on the address's port (443 for https), like
+    /// "curl --resolve sis.mokanco.com.lb:443:127.0.0.1". Only where the socket connects changes: TLS still names the
+    /// real host (SNI) and checks the certificate against it, and the Host header is the real host, so the request takes
+    /// the normal path nginx -> Caddy -> SIS's gateway (never Caddy's local port or a container). No proxy then (it is
+    /// this computer). Off (a developer's PC reaching a remote SIS): the name is looked up as usual and the server's proxy
+    /// settings (HTTPS_PROXY) apply, as for every other client.
     /// </summary>
-    public static HttpMessageHandler CreateHandler() => new SocketsHttpHandler { AllowAutoRedirect = false };
+    public static HttpMessageHandler CreateHandler(bool sameServer = false)
+    {
+        var handler = new SocketsHttpHandler { AllowAutoRedirect = false };
+        if (sameServer)
+        {
+            handler.UseProxy = false;
+            handler.ConnectCallback = ConnectToThisComputerAsync;
+        }
+        return handler;
+    }
+
+    /// <summary>The same-server pin: a socket to 127.0.0.1 on the request's port, whatever its host name.</summary>
+    public static async ValueTask<Stream> ConnectToThisComputerAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(IPAddress.Loopback, context.DnsEndPoint.Port), cancellationToken);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
 
     public const string Category = "Salaries";
     public const string PaymentBank = "Bank";
@@ -46,9 +87,25 @@ public static class SisLinkDefaults
 }
 
 /// <summary>Where this HRMS runs: production posts to the live SIS by default, every other system to the test SIS.</summary>
-public sealed record SisServerFacts(bool Production)
+/// <param name="SameServer">SIS runs on this computer: its name is pinned to 127.0.0.1 (<see cref="SisLinkDefaults.CreateHandler"/>).</param>
+public sealed record SisServerFacts(bool Production, bool SameServer = false)
 {
     public string DefaultUrl => Production ? SisLinkDefaults.LiveUrl : SisLinkDefaults.TestUrl;
+}
+
+/// <summary>The key of one of the extra databases of SIS's testing site (the X-SIS-Database header). Pure.</summary>
+public static class SisDatabaseKey
+{
+    /// <summary>The key as SIS reads it (trimmed, lower case); null when blank. A problem in words when SIS could never
+    /// know it (SIS's keys: a letter or digit, then letters, digits or hyphens, 20 at most).</summary>
+    public static (string? Key, string? Problem) Normalize(string? value)
+    {
+        var key = (value ?? string.Empty).Trim().ToLowerInvariant();
+        if (key.Length == 0) return (null, null);
+        if (key.Length > 20 || !char.IsAsciiLetterOrDigit(key[0]) || key.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '-')))
+            return (null, "The SIS database key is a short name of letters, digits and hyphens (20 at most), as SIS's testing site gives it. Leave it blank for production and the testing site's main database.");
+        return (key, null);
+    }
 }
 
 /// <summary>The SIS address: checked, tidied, and guarded. Pure, so every branch is tested.</summary>
@@ -89,7 +146,9 @@ public static class SisAddress
 /// <summary>What went wrong with SIS, in a sentence written for the person who reads it. Never carries a secret.</summary>
 public sealed class SisException(string message, string kind, int? statusCode = null) : Exception(message)
 {
-    /// <summary>Unreachable | Timeout | SignIn | Locked | Forbidden | ModuleOff | NotFound | Refused | Server | NotSis | Session.</summary>
+    /// <summary>Unreachable | Timeout | SignIn | PasswordRefused | Locked | Forbidden | ModuleOff | NotFound | Refused | Server | NotSis | Session.
+    /// PasswordRefused (401 to the sign-in: a wrong e-mail or password) is never tried again: 5 in a row lock the SIS
+    /// account for 15 minutes.</summary>
     public string Kind { get; } = kind;
     public int? StatusCode { get; } = statusCode;
 }
@@ -211,9 +270,12 @@ public sealed class SisExpenseRow
 }
 
 /// <summary>
-/// THE SIS API, as one SIS user, for one piece of work (a posting, a connection test). It signs in once and keeps the
-/// 15-minute access token in memory only; an answer of 401 (the token expired or the session ended) signs in again
-/// once and asks again. Nothing it sends or reads is logged here, and no error it raises carries the password.
+/// THE SIS API, as one SIS user, for one piece of work (a posting, a connection test). It signs in ONCE (the password is
+/// sent once and not kept) and keeps the 15-minute access token in memory only; an answer of 401 (the token expired)
+/// is refreshed once with the session's refresh token (POST /api/auth/refresh) and the call asked again - never a new
+/// sign-in: a refused password is never tried twice (5 wrong passwords in a row lock the SIS account for 15 minutes).
+/// With a database key every request carries X-SIS-Database, the sign-in included. Nothing it sends or reads is logged
+/// here, and no error it raises carries the password.
 /// </summary>
 public interface ISisClient
 {
@@ -239,12 +301,14 @@ public interface ISisClient
 /// <summary>Makes a client for one SIS address (a fresh one per piece of work: the address can change between two).</summary>
 public interface ISisClientFactory
 {
-    ISisClient Create(string baseUrl);
+    /// <param name="databaseKey">One of the extra databases of SIS's testing site (X-SIS-Database); null = none.</param>
+    ISisClient Create(string baseUrl, string? databaseKey = null);
 }
 
 public sealed class SisClientFactory(IHttpClientFactory http) : ISisClientFactory
 {
-    public ISisClient Create(string baseUrl) => new SisClient(http.CreateClient(SisLinkDefaults.HttpClientName), baseUrl);
+    public ISisClient Create(string baseUrl, string? databaseKey = null)
+        => new SisClient(http.CreateClient(SisLinkDefaults.HttpClientName), baseUrl, databaseKey);
 }
 
 public sealed class SisClient : ISisClient
@@ -256,14 +320,16 @@ public sealed class SisClient : ISisClient
 
     private readonly HttpClient _http;
     private readonly Uri _base;
+    private readonly string? _database;
     private string? _token;
-    private (int CompanyId, string Email, string Password)? _signIn;
-    private readonly List<string> _sessions = [];   // the refresh token of every sign-in: what SignOutAsync ends
+    private string? _refresh;                      // the session's refresh token: one refresh after a 401
+    private readonly List<string> _sessions = [];   // the refresh token of every session: what SignOutAsync ends
 
-    public SisClient(HttpClient http, string baseUrl)
+    public SisClient(HttpClient http, string baseUrl, string? databaseKey = null)
     {
         _http = http;
         _base = new Uri(baseUrl.TrimEnd('/') + "/", UriKind.Absolute);
+        _database = SisDatabaseKey.Normalize(databaseKey).Key;
     }
 
     public SisSession? Session { get; private set; }
@@ -272,28 +338,53 @@ public sealed class SisClient : ISisClient
 
     public async Task SignInAsync(string companyRef, string email, string password, CancellationToken cancellationToken = default)
     {
+        if (_token is not null) throw new InvalidOperationException("This SIS client is signed in already: one sign-in per piece of work.");
         var companyId = await ResolveCompanyAsync(companyRef, cancellationToken);
-        _signIn = (companyId, email, password);
-        await SignInAgainAsync(cancellationToken);
-    }
-
-    private async Task SignInAgainAsync(CancellationToken cancellationToken)
-    {
-        var (companyId, email, password) = _signIn ?? throw new InvalidOperationException("Sign in to SIS first.");
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_base, "api/auth/login"))
         {
             Content = JsonContent.Create(new { companyId, email, password }, options: Json),
         };
         using var response = await SendAsync(request, cancellationToken);
         if (!response.IsSuccessStatusCode)
-            throw await ProblemAsync(response, "the sign-in", signingIn: true, cancellationToken);
+            throw await ProblemAsync(response, "the sign-in", signingIn: true, cancellationToken, passwordSent: true);
+        Keep(await ReadAsync<LoginAnswer>(response, cancellationToken), session: true);
+    }
 
-        var answer = await ReadAsync<LoginAnswer>(response, cancellationToken);
+    /// <summary>The access token of a sign-in or a refresh, and its session (SIS returns the same refresh token).</summary>
+    private void Keep(LoginAnswer answer, bool session)
+    {
         if (string.IsNullOrWhiteSpace(answer.AccessToken))
             throw NotSis();
         _token = answer.AccessToken;
-        if (!string.IsNullOrWhiteSpace(answer.RefreshToken)) _sessions.Add(answer.RefreshToken);
-        Session = answer.Session ?? new SisSession();
+        if (!string.IsNullOrWhiteSpace(answer.RefreshToken))
+        {
+            _refresh = answer.RefreshToken;
+            if (!_sessions.Contains(answer.RefreshToken)) _sessions.Add(answer.RefreshToken);
+        }
+        if (session || answer.Session is not null) Session = answer.Session ?? Session ?? new SisSession();
+    }
+
+    /// <summary>
+    /// A new access token for the session (POST /api/auth/refresh), after a 401. Never a new sign-in. SIS answers 401 when
+    /// the session has ended (signed out, the password reset by an administrator - which ends every session of the
+    /// account -, the user or the company switched off): said so, and nothing more is sent.
+    /// </summary>
+    private async Task RefreshAsync(CancellationToken cancellationToken)
+    {
+        if (_refresh is null)
+            throw new SisException("SIS ended the session, and it gave no way to renew it. Nothing more was sent; try again.", "Session", 401);
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_base, "api/auth/refresh"))
+        {
+            Content = JsonContent.Create(new { refreshToken = _refresh }, options: Json),
+        };
+        using var response = await SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+            throw new SisException(
+                "SIS ended the session and did not renew it (the SIS user's password may have been reset, or the user or company switched off in SIS). Nothing more was sent; try again.",
+                "Session", 401);
+        if (!response.IsSuccessStatusCode)
+            throw await ProblemAsync(response, "the renewal of the session", signingIn: false, cancellationToken);
+        Keep(await ReadAsync<LoginAnswer>(response, cancellationToken), session: false);
     }
 
     public async Task SignOutAsync(CancellationToken cancellationToken = default)
@@ -301,7 +392,7 @@ public sealed class SisClient : ISisClient
         var sessions = _sessions.ToList();
         _sessions.Clear();
         _token = null;
-        _signIn = null;
+        _refresh = null;
         foreach (var refreshToken in sessions)
         {
             try
@@ -312,7 +403,7 @@ public sealed class SisClient : ISisClient
                 {
                     Content = JsonContent.Create(new { refreshToken }, options: Json),
                 };
-                request.Headers.Accept.ParseAdd("application/json");
+                Prepare(request);
                 using var response = await _http.SendAsync(request, limit.Token);
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
@@ -387,10 +478,10 @@ public sealed class SisClient : ISisClient
             using var request = build();
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
             using var response = await SendAsync(request, cancellationToken);
-            if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0 && _signIn is not null)
+            if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
             {
-                // The 15-minute token ran out (or SIS ended the session): sign in again, once, and ask again.
-                await SignInAgainAsync(cancellationToken);
+                // The 15-minute token ran out: renew it once with the session's refresh token, and ask again.
+                await RefreshAsync(cancellationToken);
                 continue;
             }
             if (response.StatusCode == HttpStatusCode.Unauthorized)
@@ -401,9 +492,16 @@ public sealed class SisClient : ISisClient
         }
     }
 
-    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    /// <summary>What every request carries: JSON, and the database key of SIS's testing site when there is one.</summary>
+    private void Prepare(HttpRequestMessage request)
     {
         request.Headers.Accept.ParseAdd("application/json");
+        if (_database is not null) request.Headers.TryAddWithoutValidation(SisLinkDefaults.DatabaseHeader, _database);
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Prepare(request);
         try
         {
             return await _http.SendAsync(request, cancellationToken);
@@ -438,7 +536,9 @@ public sealed class SisClient : ISisClient
     private SisException NotSis() => new($"The answer from {Host} is not SIS. Check the SIS address.", "NotSis");
 
     /// <summary>A refusal, in the words SIS gave (its "detail", then the field messages), and what to do about it.</summary>
-    private async Task<SisException> ProblemAsync(HttpResponseMessage response, string what, bool signingIn, CancellationToken cancellationToken)
+    /// <param name="passwordSent">The request carried the password (the sign-in itself): only its 401 is a refused password.</param>
+    private async Task<SisException> ProblemAsync(HttpResponseMessage response, string what, bool signingIn, CancellationToken cancellationToken,
+        bool passwordSent = false)
     {
         var status = (int)response.StatusCode;
         var (detail, fields) = await ReadProblemAsync(response, cancellationToken);
@@ -456,10 +556,13 @@ public sealed class SisClient : ISisClient
         }
         if (status == 404 && (detail ?? string.Empty).Contains(SisLinkDefaults.ModuleOffWords, StringComparison.OrdinalIgnoreCase))
             return new SisException($"The Expenses module is off in SIS for this company (SIS says: \"{detail}\"). It must be switched on in SIS first.", "ModuleOff", status);
+        if (status == 404 && (detail ?? string.Empty).Contains("database was not found", StringComparison.OrdinalIgnoreCase))
+            return new SisException($"SIS has no database with this key (SIS says: \"{detail}\"). Check the SIS database key on the SIS link page, or leave it blank.", "NotFound", status);
         return status switch
         {
-            401 when signingIn => new SisException(
-                $"SIS refused the sign-in: {sentence ?? "wrong e-mail or password."} Check the SIS user's e-mail and password on the SIS link page.", "SignIn", status),
+            401 when passwordSent => new SisException(
+                $"SIS refused the sign-in: {sentence ?? "wrong e-mail or password."} {PasswordRefusedAdvice}", "PasswordRefused", status),
+            401 when signingIn => new SisException($"SIS refused {what}: {sentence ?? "not signed in."} Check the SIS address.", "SignIn", status),
             403 when signingIn => new SisException($"SIS refused the sign-in: {sentence ?? "no access to this company."}", "SignIn", status),
             429 => new SisException($"SIS refused for now: {sentence ?? "too many attempts. Wait a few minutes and try again."}", "Locked", status),
             403 => new SisException($"The SIS user may not do this ({what}): {sentence ?? "no permission."} Give it the Expenses permissions in SIS.", "Forbidden", status),
@@ -496,6 +599,10 @@ public sealed class SisClient : ISisClient
     }
 
     private static string Short(string text) => text.Length <= 300 ? text : text[..300] + "…";
+
+    /// <summary>What follows a refused password, wherever it is said.</summary>
+    public const string PasswordRefusedAdvice =
+        "Nothing will sign in to SIS with this SIS user again until it is saved again on the SIS link page: check its e-mail and password in SIS first (5 wrong passwords in a row lock the SIS account for 15 minutes).";
 
     private sealed class LoginAnswer
     {

@@ -105,6 +105,36 @@ public class FullAccessTests
         Assert.True(result.Succeeded, $"the Owner / Admin token must pass {code}");
     }
 
+    /// <summary>
+    /// The pages of scripts 124 and 125 for the Owner with no ticked row: the Roster page and its rebuild, the employee's
+    /// page and its "No salary, attendance or roster", and the branches with their manager. Every [HasPermission] of
+    /// those controllers passes a full-access token that carries no "perm" claim at all.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(RosterRebuildController))]
+    [InlineData(typeof(RosterController))]
+    [InlineData(typeof(EmployeesController))]
+    [InlineData(typeof(BranchesController))]
+    public async Task Every_permission_of_the_roster_employee_and_branch_pages_passes_a_full_access_token(Type controller)
+    {
+        var auth = Authorization();
+        var policies = controller.GetMethods()
+            .SelectMany(m => m.GetCustomAttributes(typeof(HasPermissionAttribute), inherit: true).Cast<HasPermissionAttribute>())
+            .Concat(controller.GetCustomAttributes(typeof(HasPermissionAttribute), inherit: true).Cast<HasPermissionAttribute>())
+            .Select(a => a.Policy!)
+            .Distinct()
+            .ToList();
+
+        Assert.NotEmpty(policies);
+        foreach (var policy in policies)
+        {
+            Assert.True((await auth.AuthorizeAsync(Principal(fullAccess: true), null, policy)).Succeeded, $"{controller.Name}: {policy}");
+            Assert.False((await auth.AuthorizeAsync(Principal(fullAccess: false), null, policy)).Succeeded, $"{controller.Name}: {policy} without the code");
+        }
+        if (controller == typeof(BranchesController))
+            Assert.Contains(HasPermissionAttribute.Prefix + "WORKFLOW_CONFIGURE", policies);    // GET /api/branches/with-manager
+    }
+
     [Fact]
     public async Task Anybody_else_still_needs_the_code_itself()
     {
@@ -307,6 +337,43 @@ public class FullAccessTests
         r.Repo.Verify(x => x.UpdateAsync(8, "Shift lead", 5), Times.Once());
         r.Repo.Verify(x => x.UpdateAsync(It.IsAny<int>(), It.IsIn("Partner", "Administrator"), It.IsAny<int>()), Times.Never());
     }
+
+    [Theory]
+    [InlineData(2, "Administrator")]     // Owner -> another full-access name: payroll approval admits the role named Owner
+    [InlineData(1, "Owner")]             // ...and then Admin -> Owner would make the Admin's role the approver's
+    [InlineData(1, "System Admin")]
+    public async Task A_full_access_role_is_not_renamed_to_the_other_ones_name(int roleId, string name)
+    {
+        var r = new Roles();
+
+        var bad = Assert.IsType<BadRequestObjectResult>(await r.Controller.Update(roleId, new RoleRequest { Name = name }));
+
+        Assert.Contains(FullAccessRoles.KeepName, bad.Value!.ToString());
+        r.Repo.Verify(x => x.UpdateAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(2, "OWNER")]
+    [InlineData(1, " admin ")]
+    public async Task A_full_access_role_may_change_only_the_case_or_the_spaces_of_its_name(int roleId, string name)
+    {
+        var r = new Roles();
+
+        Assert.IsType<NoContentResult>(await r.Controller.Update(roleId, new RoleRequest { Name = name }));
+
+        r.Repo.Verify(x => x.UpdateAsync(roleId, name, 5), Times.Once());
+    }
+
+    [Theory]
+    [InlineData("Owner", "owner", true)]
+    [InlineData("System Admin", "SystemAdmin", true)]
+    [InlineData("Owner", "Administrator", false)]
+    [InlineData("Admin", "Owner", false)]
+    [InlineData("Admin", "Administrator", false)]
+    [InlineData("HR", "HR", false)]
+    [InlineData("Owner", null, false)]
+    public void The_same_full_access_name_is_read_as_the_rule_reads_it(string current, string? wanted, bool same)
+        => Assert.Equal(same, FullAccessRoles.SameName(current, wanted));
 
     /* ---- only the Owner gives or takes the Owner role; losing full access ends the sessions ---- */
 
@@ -556,6 +623,42 @@ public class FullAccessTests
         Assert.Contains("QA126_LATER", codes);
         Assert.Equal(0, unheld);
         Assert.True(seesAll);
+    }
+
+    /// <summary>
+    /// Scripts 124 and 125 come before 126 and checked their permission by joining ROLE_PERMISSION and naming 'Owner' and
+    /// 'Admin' exactly: 126 edits both checks in place, so a full-access role under any of its spellings passes with no
+    /// ticked row, and nothing about them is left as an OWNER CHECK.
+    /// </summary>
+    [DbFact]
+    public async Task The_checks_of_scripts_124_and_125_follow_the_full_access_rule()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        var (sys, plain) = await db.QuerySingleAsync<(int, int)>(
+            @"DECLARE @r INT, @s INT, @p INT;
+              INSERT INTO security.[ROLE] (Name) VALUES (N'System Admin'); SET @r = SCOPE_IDENTITY();
+              INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA126 system admin', N'x', 1); SET @s = SCOPE_IDENTITY();
+              INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA126 plain', N'x', 1); SET @p = SCOPE_IDENTITY();
+              INSERT INTO security.USER_ROLE (UserId, RoleId) VALUES (@s, @r);
+              SELECT @s, @p;", transaction: tx);
+
+        var pending = (await db.QueryAsync<string>(
+            "SELECT Name FROM security.fn_FullAccess_Pending()", transaction: tx)).ToList();
+        var mayRebuild = await db.ExecuteScalarAsync<bool>("SELECT attendance.fn_RosterRebuild_May(@U)", new { U = sys }, tx);
+        var plainMay = await db.ExecuteScalarAsync<bool>("SELECT attendance.fn_RosterRebuild_May(@U)", new { U = plain }, tx);
+
+        Assert.DoesNotContain("attendance.fn_RosterRebuild_May", pending);
+        Assert.DoesNotContain("hr.usp_Employee_SetExempt", pending);
+        Assert.True(mayRebuild);
+        Assert.False(plainMay);
+
+        // Past the permission check, the next refusal is the unknown employee (the procedure's own order). Last: it sets
+        // XACT_ABORT ON, so the refusal leaves the transaction unable to write.
+        var ex = await Assert.ThrowsAsync<SqlException>(() => db.ExecuteAsync("hr.usp_Employee_SetExempt",
+            new { EmployeeId = -1, IsExempt = true, CallerUserId = sys }, tx, commandType: CommandType.StoredProcedure));
+        Assert.StartsWith("Employee not found", ex.Message);
     }
 
     [DbFact]

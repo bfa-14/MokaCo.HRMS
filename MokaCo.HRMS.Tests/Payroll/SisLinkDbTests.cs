@@ -74,6 +74,46 @@ public class SisLinkDbTests
     }
 
     [DbFact]
+    public async Task A_refused_password_is_marked_for_the_link_as_it_was_read_and_saving_again_lifts_it()
+    {
+        using var scope = Scope();
+        var repo = new SisLinkRepository(new Factory(DbFactAttribute.ConnectionString));
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        var user = await db.ExecuteScalarAsync<int>(
+            "UPDATE payroll.SIS_LINK SET [Enabled] = 0, CredentialsCipher = NULL, SignInRefusedAtUtc = NULL WHERE LinkId = 1; SELECT TOP 1 UserId FROM security.[USER] ORDER BY UserId;");
+        await db.CloseAsync();
+        var protector = new GatewayKeyProtector("a-made-up-server-signing-key-for-tests-only-0123456789");
+        await repo.SaveCredentialsAsync(SisCredentials.Protect(protector, "hrms@example.com", "not-a-real-password"), user);
+        await repo.SaveLinkAsync(new SisLinkSaveRequest { CompanyRef = "MOKA", CategoryName = "Salaries", DatabaseKey = "gamma" }, user);
+        var read = (await repo.GetLinkAsync()).Link;
+        Assert.Equal(("gamma", (DateTime?)null), (read.DatabaseKey, read.SignInRefusedAtUtc));
+
+        // a SIS user saved after the read is a new one: not marked
+        Assert.False(await repo.MarkSignInRefusedAsync([1, 2, 3], read.ModifiedAtUtc));
+        // the settings saved after the read: not marked either (the DATETIME2 is compared to the tick)
+        Assert.False(await repo.MarkSignInRefusedAsync(read.CredentialsCipher!, read.ModifiedAtUtc!.Value.AddTicks(1)));
+        Assert.True(await repo.MarkSignInRefusedAsync(read.CredentialsCipher!, read.ModifiedAtUtc));
+        Assert.False(await repo.MarkSignInRefusedAsync(read.CredentialsCipher!, read.ModifiedAtUtc));   // once
+        Assert.NotNull((await repo.GetLinkAsync()).Link.SignInRefusedAtUtc);
+
+        await repo.SaveCredentialsAsync(SisCredentials.Protect(protector, "hrms@example.com", "a-new-password"), user);
+        Assert.Null((await repo.GetLinkAsync()).Link.SignInRefusedAtUtc);
+        var again = (await repo.GetLinkAsync()).Link;
+        Assert.True(await repo.MarkSignInRefusedAsync(again.CredentialsCipher!, again.ModifiedAtUtc));
+        await repo.SaveLinkAsync(new SisLinkSaveRequest { CompanyRef = "MOKA", CategoryName = "Salaries" }, user);
+        var saved = (await repo.GetLinkAsync()).Link;
+        Assert.Equal(((DateTime?)null, (string?)null), (saved.SignInRefusedAtUtc, saved.DatabaseKey));
+
+        // the procedure refuses a key SIS could not know
+        var refusal = await Assert.ThrowsAsync<WorkflowException>(() => WorkflowSqlErrors.MapAsync(async () =>
+        {
+            await repo.SaveLinkAsync(new SisLinkSaveRequest { CompanyRef = "MOKA", CategoryName = "Salaries", DatabaseKey = "gamma db" }, user);
+            return true;
+        }));
+        Assert.StartsWith("The SIS database key is a short name", refusal.Message);
+    }
+
+    [DbFact]
     public async Task A_run_s_costs_and_its_posting_log_map_into_the_models()
     {
         using var scope = Scope();

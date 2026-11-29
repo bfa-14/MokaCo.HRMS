@@ -79,7 +79,8 @@ public sealed record SisPostOutcome(string Status, string Message, string? Expen
 /// POSTING AN APPROVED RUN TO SIS (script 127). One posting is one attempt in payroll.SIS_POSTING:
 ///
 ///   1. claim the run (payroll.usp_SisPosting_Start): only an approved run, never one already posted, one attempt at a time
-///   2. sign in to SIS as the SIS user
+///   2. sign in to SIS as the SIS user, once (a 401 later renews the session with its refresh token; a refused password
+///      is marked, and nothing signs in with it again - not even this run's Retry - until the SIS user is saved again)
 ///   3. look for the run's references in SIS (HRMS-RUN-{run}-{yyyyMM}-...): found = it was posted already (an attempt that
 ///      stopped before SIS's answer arrived) - marked Posted, nothing is sent again, but only when what SIS holds adds up
 ///      to the run's total; anything else is Failed with a sentence to check SIS. SIS has no "send once" key of its own.
@@ -266,7 +267,7 @@ public sealed class SisPostingService(
         if (state.Problem is not null)
             return await FinishAsync(started, "Failed", state.Problem, null, null);
 
-        var client = clients.Create(state.EffectiveUrl);
+        var client = clients.Create(state.EffectiveUrl, state.Link.DatabaseKey);
         try
         {
             return await SendWithAsync(client, started, run, costs, state, cancellationToken);
@@ -284,8 +285,8 @@ public sealed class SisPostingService(
         SisPlan plan;
         try
         {
-            // 2. sign in
-            await client.SignInAsync(state.Link.CompanyRef!, state.Credentials!.Value.Email, state.Credentials.Value.Password, cancellationToken);
+            // 2. sign in, once (a refused password is marked: nothing signs in with it again until it is saved again)
+            await reader.SignInAsync(client, state, cancellationToken);
 
             // 3. already in SIS? (an earlier attempt that never heard SIS's answer)
             var found = await client.FindPostedAsync(SisPostingPlanner.ReferencePrefix(run), cancellationToken);
@@ -341,7 +342,12 @@ public sealed class SisPostingService(
         }
 
         if (!saved.Saved)
-            return await FinishAsync(started, "Failed", "SIS refused the expenses: " + SisPostingPlanner.RefusalText(saved, plan), plan, null);
+        {
+            // A day closed in SIS shows only here: SIS checks closed days when it really saves, never in a dry run. Nothing
+            // tries again by itself: the day must be reopened in SIS (or the date rule changed) before a person retries.
+            var closed = SisPostingPlanner.ClosedDayText(saved, plan);
+            return await FinishAsync(started, "Failed", closed ?? "SIS refused the expenses: " + SisPostingPlanner.RefusalText(saved, plan), plan, null);
+        }
 
         // 6. posted: SIS's numbers, row by row
         var numbers = saved.Rows.Where(r => !string.IsNullOrWhiteSpace(r.Code)).ToDictionary(r => r.RowNumber, r => (r.Code!.Trim(), r.Id));

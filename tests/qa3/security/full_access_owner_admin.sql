@@ -3,8 +3,9 @@
    function that reads permissions, and the rules that named "HR or Admin" admit the Owner (and say so); approving a payroll
    run and reopening a closed request keep their own people; only the Owner gives or takes the Owner role; and the drift
    checks: a check put back from an older copy reads as pending (Fixable) until usp_FullAccess_Align runs again, other
-   procedures that read ROLE_PERMISSION or compare role names are named, and a header quoted in a comment is not taken
-   for the real one. Each phase runs in its own BEGIN TRAN ... ROLLBACK on a dev
+   procedures that read ROLE_PERMISSION or compare role names are named (a lower-case "role_permission" in a comment is
+   not), a header quoted in a comment is not taken for the real one, a refusal is reworded only once its check is changed,
+   and the checks of scripts 124 and 125 (rebuild a roster, "No salary, attendance or roster") follow the rule. Each phase runs in its own BEGIN TRAN ... ROLLBACK on a dev
    database (rows named 'QA3 fa ...'), RAISERRORs on a wrong result and prints 'ok <phase>'.
    sqlcmd -I -b -d <db> -i tests/qa3/security/full_access_owner_admin.sql */
 SET NOCOUNT ON;
@@ -609,6 +610,133 @@ IF security.fn_FullAccess_HeaderAt(N'CREATE PROCEDURE hr.usp_SalaryComponent_End
     RAISERROR('full_access 17: the header must carry the object''s whole name, outside strings', 16, 1);
 ROLLBACK;
 PRINT 'ok full_access_header_outside_comments';
+GO
+
+/* ---------------------------------------------------------------- 18. the checks of scripts 124 and 125 follow the rule */
+/* attendance.fn_RosterRebuild_May (ROSTER_REBUILD) and hr.usp_Employee_SetExempt (EMP_EXEMPT_SET) read ROLE_PERMISSION and
+   named 'Owner' and 'Admin' exactly before 126 edited them: a role spelt "System Admin" with no ticked row did not pass. */
+IF OBJECT_ID('attendance.fn_RosterRebuild_May') IS NOT NULL AND OBJECT_ID('hr.usp_Employee_SetExempt') IS NOT NULL
+BEGIN
+    BEGIN TRAN;
+    DECLARE @uOwner INT, @uAdmin INT, @uPlain INT, @rPlain INT, @pLater INT, @uSys INT, @rSys INT;
+    EXEC #fa_setup @uOwner OUTPUT, @uAdmin OUTPUT, @uPlain OUTPUT, @rPlain OUTPUT, @pLater OUTPUT;
+    INSERT INTO security.[ROLE] (Name) VALUES (N'System Admin'); SET @rSys = SCOPE_IDENTITY();
+    INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA3 fa system admin', N'x', 1); SET @uSys = SCOPE_IDENTITY();
+    INSERT INTO security.USER_ROLE (UserId, RoleId) VALUES (@uSys, @rSys);
+    DELETE rp FROM security.ROLE_PERMISSION rp WHERE rp.RoleId = @rSys;
+
+    IF attendance.fn_RosterRebuild_May(@uOwner) = 0 OR attendance.fn_RosterRebuild_May(@uAdmin) = 0 OR attendance.fn_RosterRebuild_May(@uSys) = 0
+        RAISERROR('full_access 18: the Owner, the Admin and a "System Admin" role with no ticked row may rebuild a roster', 16, 1);
+    IF attendance.fn_RosterRebuild_May(@uPlain) = 1
+        RAISERROR('full_access 18: the plain user may not rebuild a roster', 16, 1);
+    /* a role given ROSTER_REBUILD on the page still may */
+    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId) SELECT @rPlain, PermissionId FROM security.PERMISSION WHERE Code = 'ROSTER_REBUILD';
+    IF attendance.fn_RosterRebuild_May(@uPlain) = 0
+        RAISERROR('full_access 18: a role given ROSTER_REBUILD may rebuild a roster', 16, 1);
+    IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name IN (N'attendance.fn_RosterRebuild_May', N'hr.usp_Employee_SetExempt'))
+        RAISERROR('full_access 18: the checks of 124 and 125 must not be OWNER CHECKs once 126 is applied', 16, 1);
+    IF CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, OBJECT_DEFINITION(OBJECT_ID('attendance.fn_RosterRebuild_May')) COLLATE Latin1_General_CS_AS) > 0
+       OR CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, OBJECT_DEFINITION(OBJECT_ID('hr.usp_Employee_SetExempt')) COLLATE Latin1_General_CS_AS) > 0
+        RAISERROR('full_access 18: the checks of 124 and 125 must read the effective permissions', 16, 1);
+    ROLLBACK;
+END
+PRINT 'ok full_access_rebuild_roster_follows_the_rule';
+GO
+
+/* 18b-18d. "No salary, attendance or roster": one call a phase (the procedure sets XACT_ABORT ON, so a refusal caught
+   here leaves the transaction unable to write: trap 21). Passing the permission check reads "Employee not found." */
+IF OBJECT_ID('hr.usp_Employee_SetExempt') IS NOT NULL
+BEGIN
+    BEGIN TRAN;
+    DECLARE @uOwner INT, @uAdmin INT, @uPlain INT, @rPlain INT, @pLater INT, @err NVARCHAR(2048) = N'(no refusal)';
+    EXEC #fa_setup @uOwner OUTPUT, @uAdmin OUTPUT, @uPlain OUTPUT, @rPlain OUTPUT, @pLater OUTPUT;
+    BEGIN TRY EXEC hr.usp_Employee_SetExempt @EmployeeId = -1, @IsExempt = 1, @CallerUserId = @uOwner; END TRY
+    BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+    IF @err NOT LIKE N'Employee not found%'
+        RAISERROR('full_access 18b: the Owner with no ticked row passes the EMP_EXEMPT_SET check, got [%s]', 16, 1, @err);
+    ROLLBACK;
+END
+PRINT 'ok full_access_owner_sets_exempt';
+GO
+
+IF OBJECT_ID('hr.usp_Employee_SetExempt') IS NOT NULL
+BEGIN
+    BEGIN TRAN;
+    DECLARE @uOwner INT, @uAdmin INT, @uPlain INT, @rPlain INT, @pLater INT, @uSys INT, @rSys INT, @err NVARCHAR(2048) = N'(no refusal)';
+    EXEC #fa_setup @uOwner OUTPUT, @uAdmin OUTPUT, @uPlain OUTPUT, @rPlain OUTPUT, @pLater OUTPUT;
+    INSERT INTO security.[ROLE] (Name) VALUES (N'Administrator'); SET @rSys = SCOPE_IDENTITY();
+    INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'QA3 fa administrator', N'x', 1); SET @uSys = SCOPE_IDENTITY();
+    INSERT INTO security.USER_ROLE (UserId, RoleId) VALUES (@uSys, @rSys);
+    BEGIN TRY EXEC hr.usp_Employee_SetExempt @EmployeeId = -1, @IsExempt = 1, @CallerUserId = @uSys; END TRY
+    BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+    IF @err NOT LIKE N'Employee not found%'
+        RAISERROR('full_access 18c: a role spelt "Administrator" with no ticked row passes the EMP_EXEMPT_SET check, got [%s]', 16, 1, @err);
+    ROLLBACK;
+END
+PRINT 'ok full_access_administrator_sets_exempt';
+GO
+
+IF OBJECT_ID('hr.usp_Employee_SetExempt') IS NOT NULL
+BEGIN
+    BEGIN TRAN;
+    DECLARE @uOwner INT, @uAdmin INT, @uPlain INT, @rPlain INT, @pLater INT, @err NVARCHAR(2048) = N'(no refusal)';
+    EXEC #fa_setup @uOwner OUTPUT, @uAdmin OUTPUT, @uPlain OUTPUT, @rPlain OUTPUT, @pLater OUTPUT;
+    BEGIN TRY EXEC hr.usp_Employee_SetExempt @EmployeeId = -1, @IsExempt = 1, @CallerUserId = @uPlain; END TRY
+    BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+    IF @err NOT LIKE N'You do not have the permission to change%'
+        RAISERROR('full_access 18d: the plain user is refused the EMP_EXEMPT_SET check, got [%s]', 16, 1, @err);
+    ROLLBACK;
+END
+PRINT 'ok full_access_plain_cannot_set_exempt';
+GO
+
+/* ---------------------------------------------------------------- 19. a lower-case "role_permission" in a comment is no OWNER CHECK */
+BEGIN TRAN;
+EXEC (N'CREATE PROCEDURE dbo.qa3_fa_comment_case AS /* see the role_permission page, and the Role_Permission notes */ SELECT 1;');
+EXEC (N'CREATE PROCEDURE dbo.qa3_fa_reads_rp_upper @u INT AS SELECT 1 FROM security.USER_ROLE ur JOIN security.ROLE_PERMISSION rp ON rp.RoleId = ur.RoleId WHERE ur.UserId = @u;');
+IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name = N'dbo.qa3_fa_comment_case')
+    RAISERROR('full_access 19: a comment that says role_permission in another case is not an OWNER CHECK', 16, 1);
+IF NOT EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name = N'dbo.qa3_fa_reads_rp_upper' AND Kind = 'other' AND Fixable = 0)
+    RAISERROR('full_access 19: a real read of ROLE_PERMISSION is still an OWNER CHECK', 16, 1);
+ROLLBACK;
+PRINT 'ok full_access_sweep_reads_the_case';
+GO
+
+/* ---------------------------------------------------------------- 20. a refusal is reworded only once its check is changed */
+BEGIN TRAN;
+DECLARE @uOwner INT, @uAdmin INT, @uPlain INT, @rPlain INT, @pLater INT, @t NVARCHAR(MAX), @Old NVARCHAR(400), @New NVARCHAR(800), @h INT, @k INT;
+EXEC #fa_setup @uOwner OUTPUT, @uAdmin OUTPUT, @uPlain OUTPUT, @rPlain OUTPUT, @pLater OUTPUT;
+/* the salary check as an older copy, with its role test written another way (as production might) */
+SET @t = OBJECT_DEFINITION(OBJECT_ID('hr.usp_SalaryComponent_Set'));
+DECLARE u CURSOR LOCAL FAST_FORWARD FOR SELECT Old, New FROM security.fn_FullAccess_Patches() WHERE Name = N'hr.usp_SalaryComponent_Set';
+OPEN u; FETCH NEXT FROM u INTO @Old, @New;
+WHILE @@FETCH_STATUS = 0 BEGIN SET @t = REPLACE(@t, @New, @Old); FETCH NEXT FROM u INTO @Old, @New; END
+CLOSE u; DEALLOCATE u;
+SET @t = REPLACE(@t, N'r.Name IN (N''HR'', N''Admin'')', N'r.Name IN (N''HR'',N''Admin'')');
+SET @h = security.fn_FullAccess_HeaderAt(@t, N'hr.usp_SalaryComponent_Set'); SET @k = @h + 6;
+WHILE SUBSTRING(@t, @k, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @k += 1;
+SET @t = STUFF(@t, @h, @k - @h, N'CREATE OR ALTER ');
+EXEC (@t);
+EXEC security.usp_FullAccess_Align;
+SET @t = OBJECT_DEFINITION(OBJECT_ID('hr.usp_SalaryComponent_Set'));
+IF CHARINDEX(N'''Only HR can change a salary.''', @t) = 0 OR CHARINDEX(N'the Owner or the Admin can change a salary', @t) > 0
+    RAISERROR('full_access 20: the refusal must keep naming HR alone while its check still admits HR and Admin only', 16, 1);
+IF NOT EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name = N'hr.usp_SalaryComponent_Set' AND Kind = 'role' AND Fixable = 0)
+    RAISERROR('full_access 20: the check written another way is an OWNER CHECK', 16, 1);
+/* written as the repo wrote it again: the check is changed, and then its refusal */
+SET @t = REPLACE(@t, N'r.Name IN (N''HR'',N''Admin'')', N'r.Name IN (N''HR'', N''Admin'')');
+SET @h = security.fn_FullAccess_HeaderAt(@t, N'hr.usp_SalaryComponent_Set'); SET @k = @h + 6;
+WHILE SUBSTRING(@t, @k, 1) IN (N' ', NCHAR(9), NCHAR(13), NCHAR(10)) SET @k += 1;
+SET @t = STUFF(@t, @h, @k - @h, N'CREATE OR ALTER ');
+EXEC (@t);
+EXEC security.usp_FullAccess_Align;
+SET @t = OBJECT_DEFINITION(OBJECT_ID('hr.usp_SalaryComponent_Set'));
+IF CHARINDEX(N'''Only HR, the Owner or the Admin can change a salary.''', @t) = 0 OR CHARINDEX(N'fn_FullAccessRoles', @t) = 0
+    RAISERROR('full_access 20: once the check is changed, its refusal names the Owner and the Admin too', 16, 1);
+IF EXISTS (SELECT 1 FROM security.fn_FullAccess_Pending() WHERE Name = N'hr.usp_SalaryComponent_Set')
+    RAISERROR('full_access 20: nothing is left pending for the salary check', 16, 1);
+ROLLBACK;
+PRINT 'ok full_access_refusal_follows_its_check';
 GO
 
 DROP PROCEDURE IF EXISTS #fa_setup;

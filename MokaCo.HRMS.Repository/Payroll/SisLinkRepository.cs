@@ -15,6 +15,9 @@ public interface ISisLinkRepository
     Task SaveLinkAsync(SisLinkSaveRequest settings, int? userId);
     Task SaveCredentialsAsync(byte[] cipher, int? userId);
     Task DeleteCredentialsAsync(int? userId);
+    /// <summary>SIS refused the saved password (401 to the sign-in): no sign-in with it until the SIS user or the settings
+    /// are saved again. Only while the link is still as it was read (the same cipher and settings); true when marked.</summary>
+    Task<bool> MarkSignInRefusedAsync(byte[] cipher, DateTime? modifiedAtUtc);
     /// <param name="mapJson">[{ branchId, sisBranchId, sisBranchName }]</param>
     Task SaveBranchMapAsync(string mapJson, int? userId);
 
@@ -60,6 +63,7 @@ public class SisLinkRepository : ISisLinkRepository
                 settings.DefaultSisBranchId,
                 settings.DefaultSisBranchName,
                 UserId = userId,
+                settings.DatabaseKey,
             }, commandType: CommandType.StoredProcedure);
         });
 
@@ -77,6 +81,18 @@ public class SisLinkRepository : ISisLinkRepository
         {
             using var db = _factory.Create();
             await db.ExecuteAsync("payroll.usp_SisLink_DeleteCredentials", new { UserId = userId }, commandType: CommandType.StoredProcedure);
+        });
+
+    public Task<bool> MarkSignInRefusedAsync(byte[] cipher, DateTime? modifiedAtUtc)
+        => MissingScriptException.GuardAsync(Script, "payroll.usp_SisLink_SignInRefused", async () =>
+        {
+            using var db = _factory.Create();
+            var args = new DynamicParameters();
+            args.Add("CredentialsCipher", cipher, DbType.Binary, size: 4000);
+            args.Add("ModifiedAtUtc", modifiedAtUtc, DbType.DateTime2);       // DATETIME2 to the tick: the same moment it was read
+            args.Add("Marked", dbType: DbType.Boolean, direction: ParameterDirection.Output);
+            await db.ExecuteAsync("payroll.usp_SisLink_SignInRefused", args, commandType: CommandType.StoredProcedure);
+            return args.Get<bool?>("Marked") == true;
         });
 
     public Task SaveBranchMapAsync(string mapJson, int? userId)

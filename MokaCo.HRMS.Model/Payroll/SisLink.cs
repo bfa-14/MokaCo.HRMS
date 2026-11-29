@@ -26,6 +26,11 @@ public sealed class SisLinkRow
     public string? CredentialsBy { get; set; }
     public DateTime? ModifiedAtUtc { get; set; }
     public string? ModifiedBy { get; set; }
+    /// <summary>One of SIS's testing-site databases (sent as X-SIS-Database); null = none (production, the main one).</summary>
+    public string? DatabaseKey { get; set; }
+    /// <summary>When SIS refused the saved SIS user's password: nothing signs in with it until the SIS user or the
+    /// settings are saved again (null = not refused).</summary>
+    public DateTime? SignInRefusedAtUtc { get; set; }
 }
 
 /// <summary>One HRMS branch and the SIS branch its staff are posted to (null = none).</summary>
@@ -144,6 +149,8 @@ public sealed class SisLinkSaveRequest
     public string? DateRule { get; set; }
     public int? DefaultSisBranchId { get; set; }
     public string? DefaultSisBranchName { get; set; }
+    /// <summary>One of SIS's testing-site databases (X-SIS-Database); blank = none (production, the main one).</summary>
+    public string? DatabaseKey { get; set; }
 }
 
 /// <summary>The SIS user. Typed once; never shown again.</summary>

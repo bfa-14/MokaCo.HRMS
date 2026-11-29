@@ -287,14 +287,18 @@ builder.Services.AddScoped<IPayrollService, PayrollService>();
 // SCRIPT 127: EACH APPROVED PAYROLL RUN POSTED TO THE SIS EXPENSES, through SIS's web API as a SIS user of our own. The
 // SIS user's password is encrypted like the gateways' keys (GatewayKeyProtector, registered below). The approval only
 // QUEUES the run (a singleton: the approval and the worker must share it); SisPostingWorker posts it in the background.
-// The HTTP client follows the server's proxy settings (HTTPS_PROXY) like every other; its headers carry the SIS token,
-// so they are redacted from the logs.
-// It follows no redirect (SisLinkDefaults.CreateHandler): a redirect would re-send the sign-in, password included.
+// Its headers carry the SIS token, so they are redacted from the logs. It follows no redirect
+// (SisLinkDefaults.CreateHandler): a redirect would re-send the sign-in, password included.
+// SAME SERVER (Sis:SameServer; unset = on everywhere but Development, i.e. on the VM's production and test APIs): SIS
+// runs on this machine, so the SIS name is pinned to 127.0.0.1:443 - TLS, the certificate and the Host header keep the
+// real name, and the request takes the usual nginx -> Caddy -> gateway path (never Caddy's local port or a container).
+// Off (a developer's PC reaching a remote SIS): the name is looked up and the server's proxy settings (HTTPS_PROXY) apply.
+var sisSameServer = builder.Configuration.GetValue<bool?>(SisLinkDefaults.SameServerSetting) ?? !builder.Environment.IsDevelopment();
 builder.Services.AddHttpClient(SisLinkDefaults.HttpClientName,
         client => client.Timeout = SisLinkDefaults.Timeout)
-    .ConfigurePrimaryHttpMessageHandler(SisLinkDefaults.CreateHandler)
+    .ConfigurePrimaryHttpMessageHandler(() => SisLinkDefaults.CreateHandler(sisSameServer))
     .RedactLoggedHeaders(_ => true);
-builder.Services.AddSingleton(new SisServerFacts(builder.Environment.IsProduction()));
+builder.Services.AddSingleton(new SisServerFacts(builder.Environment.IsProduction(), sisSameServer));
 builder.Services.AddSingleton<ISisPostingQueue, SisPostingQueue>();
 builder.Services.AddSingleton<ISisClientFactory, SisClientFactory>();
 builder.Services.AddScoped<ISisLinkRepository, SisLinkRepository>();

@@ -233,6 +233,30 @@ public static class SisPostingPlanner
         return text;
     }
 
+    /// <summary>SIS's words for a day closed by its daily closing: "Sunday 30 Nov 2026 is closed for Hamra. Ask a manager to reopen it."</summary>
+    public const string ClosedDayWords = " is closed for ";
+
+    /// <summary>
+    /// The real import refused because a day is CLOSED in SIS (its daily closing; nobody may post on it, not even with
+    /// back-dating, and the dry run never says so): what to tell HR and the owner, with SIS's own words - who in SIS can
+    /// reopen it, and what to do after. Null when no row was refused for a closed day.
+    /// </summary>
+    public static string? ClosedDayText(SisImportResult result, SisPlan plan)
+    {
+        var closed = result.Rows
+            .SelectMany(r => r.Errors ?? [])
+            .Select(e => e.Message?.Trim())
+            .OfType<string>()
+            .Where(m => m.Contains(ClosedDayWords, StringComparison.OrdinalIgnoreCase))
+            .Distinct()
+            .ToList();
+        if (closed.Count == 0) return null;
+        var date = plan.ExpenseDate is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "the expense date";
+        return $"SIS did not save the expenses: the day is closed in SIS ({string.Join(" ", closed.Take(4))}). Nothing was saved in SIS, and nothing is "
+               + $"retried by itself. Ask the SIS manager (a SIS user with the Daily Closing \"Reopen\" permission) to reopen {date} for the branch named, "
+               + "then press Retry; or choose \"the day it is sent\" on the SIS link page and press Retry.";
+    }
+
     private static string Count(int n, string one, string many) => n == 1 ? $"1 {one}" : $"{n} {many}";
 
     /// <summary>The HRMS branches going to one SIS branch, and what they add up to.</summary>

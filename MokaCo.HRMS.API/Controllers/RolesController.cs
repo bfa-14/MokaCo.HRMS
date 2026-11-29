@@ -122,7 +122,10 @@ public class RolesController : ControllerBase
 
     /// <summary>
     /// Renames a role (system roles are never renamed: the repository's guard). The Owner and Admin roles keep their
-    /// names, and no role may take one of theirs (script 126): either would move every permission with a rename.
+    /// names, and no role may take one of theirs (script 126): either would move every permission with a rename. "Keep"
+    /// means the same name as the rule reads it (spaces and the case of the letters aside), so neither can take the
+    /// other's name either: "Owner" -> "Administrator", then "Admin" -> "Owner" would make the Admin's role the one
+    /// payroll approval admits.
     /// </summary>
     [HttpPut("{id:int}")]
     [HasPermission("ROLE_MANAGE")]
@@ -132,7 +135,7 @@ public class RolesController : ControllerBase
         if (string.IsNullOrWhiteSpace(name))
             return BadRequest(new { error = "Role name is required." });
         var role = await _roles.GetByIdAsync(id);
-        if (role?.FullAccess == true && !FullAccessRoles.IsFullAccess(name.Trim()))
+        if (role?.FullAccess == true && !FullAccessRoles.SameName(role.Name, name))
             return BadRequest(new { error = FullAccessRoles.KeepName });
         if (role?.FullAccess != true && FullAccessRoles.IsFullAccess(name.Trim()))
             return BadRequest(new { error = FullAccessRoles.ReservedName });

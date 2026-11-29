@@ -101,7 +101,15 @@ IF OBJECT_ID(N'booking.GATEWAY', N'U') IS NOT NULL
       removed (this server could not open it anyway). Same rule as step 5: what was typed on the test side after the
       restore is newer and is kept, so running this again does not undo it. The company, category, branch map and
       the posting log stay: the test SIS is a copy of the live one. On the test side, type the test SIS user on
-      Settings > SIS link, press Test connection, then switch the link on. */
+      Settings > SIS link, press Test connection, then switch the link on. Production's database key (none is used
+      there) and the mark of a password SIS refused go too: both belong to what was cleared. */
+IF COL_LENGTH(N'payroll.SIS_LINK', N'DatabaseKey') IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE payroll.SIS_LINK SET DatabaseKey = NULL WHERE ModifiedAtUtc < @At AND DatabaseKey IS NOT NULL;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
+IF COL_LENGTH(N'payroll.SIS_LINK', N'SignInRefusedAtUtc') IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE payroll.SIS_LINK SET SignInRefusedAtUtc = NULL
+                             WHERE (ModifiedAtUtc < @At OR CredentialsAtUtc < @At) AND SignInRefusedAtUtc IS NOT NULL;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
 IF OBJECT_ID(N'payroll.SIS_LINK', N'U') IS NOT NULL
     EXEC sys.sp_executesql N'UPDATE payroll.SIS_LINK SET [Enabled] = 0, BaseUrl = NULL, ModifiedAtUtc = SYSUTCDATETIME()
                              WHERE ModifiedAtUtc < @At;

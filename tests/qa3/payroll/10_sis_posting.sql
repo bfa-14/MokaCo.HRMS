@@ -5,7 +5,9 @@
    2. the posting log (usp_SisPosting_Start / _Finish / _GetForRun): attempts numbered, rows kept, a stale Pending closed.
    3. its refusals: not approved, already posted, being sent, finished twice, a second Posted row (the unique index), and
       a new attempt within the wait after a lost answer (RetryAfterUtc), allowed again once the wait is over.
-   4. the link (usp_SisLink_Get / _Save / _SaveCredentials / _DeleteCredentials / _SaveBranchMap) and the permission.
+   4. the link (usp_SisLink_Get / _Save / _SaveCredentials / _DeleteCredentials / _SaveBranchMap) and the permission; the
+      testing site's database key, and a refused password (usp_SisLink_SignInRefused) marked only for the link as it was
+      read and lifted by saving the SIS user or the settings again.
    5. what other features delete: a payroll run takes its posting log with it (a reset is never stopped by it), and a
       mapped branch nobody uses can still be deleted (the map has no foreign key; its leftover row is never read).
    Runs on a dev database with docs/127 applied. Every phase is its own transaction, rolled back; a refusal (raised with
@@ -32,7 +34,8 @@ DECLARE @postRows TABLE (SisPostingId INT, RowNo INT, SisBranchId INT, SisBranch
                      ExpenseNumber NVARCHAR(40), SisExpenseId INT);
 DECLARE @link TABLE ([Enabled] BIT, BaseUrl NVARCHAR(200), CompanyRef NVARCHAR(100), CategoryName NVARCHAR(100), PaymentType VARCHAR(10),
                      DateRule VARCHAR(10), DefaultSisBranchId INT, DefaultSisBranchName NVARCHAR(200), CredentialsCipher VARBINARY(4000),
-                     CredentialsAtUtc DATETIME2, CredentialsBy NVARCHAR(200), ModifiedAtUtc DATETIME2, ModifiedBy NVARCHAR(200));
+                     CredentialsAtUtc DATETIME2, CredentialsBy NVARCHAR(200), ModifiedAtUtc DATETIME2, ModifiedBy NVARCHAR(200),
+                     DatabaseKey VARCHAR(20), SignInRefusedAtUtc DATETIME2);
 DECLARE @map TABLE (BranchId INT, BranchName NVARCHAR(100), BranchIsActive BIT, SisBranchId INT, SisBranchName NVARCHAR(200));
 DECLARE @Rows NVARCHAR(MAX) = N'[{"rowNo":1,"sisBranchId":3,"sisBranchName":"Hamra","hrmsBranches":"QA3 SIS A","employeeCount":2,"amount":4444.84,"reference":"HRMS-RUN-1-209908-3","description":"Payroll August 2099 - Hamra","sent":true},
                                  {"rowNo":2,"sisBranchId":4,"sisBranchName":"Verdun","hrmsBranches":"QA3 SIS B","employeeCount":2,"amount":0,"reference":"HRMS-RUN-1-209908-4","description":"Payroll August 2099 - Verdun","sent":false,"note":"Not sent: 0 or less."}]';
@@ -301,6 +304,32 @@ EXEC payroll.usp_SisLink_SaveBranchMap @MapJson = @x, @UserId = @Hr;
 IF NOT EXISTS (SELECT 1 FROM payroll.SIS_BRANCH_MAP WHERE BranchId = @A AND SisBranchId = 5 AND SisBranchName = N'Achrafieh')
    OR EXISTS (SELECT 1 FROM payroll.SIS_BRANCH_MAP WHERE BranchId = @B)
     BEGIN SET @fails += 1; RAISERROR('10.4: the map is not replaced whole.', 16, 1); END
+/* the testing site's database key: read as SIS reads it */
+EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N'https://test.sis.mokanco.com.lb', @CompanyRef = N'MOKA', @CategoryName = N'Salaries',
+     @PaymentType = 'Cash', @DateRule = 'SendDay', @UserId = @Hr, @DatabaseKey = ' Gamma-2 ';
+IF NOT EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND DatabaseKey = 'gamma-2')
+    BEGIN SET @fails += 1; RAISERROR('10.4: the database key is not saved as SIS reads it.', 16, 1); END
+/* a refused password: marked only while the link is as it was read, once; saving the SIS user or the settings lifts it */
+DECLARE @cipher VARBINARY(4000), @mod DATETIME2, @marked BIT;
+SELECT @cipher = CredentialsCipher, @mod = ModifiedAtUtc FROM payroll.SIS_LINK WHERE LinkId = 1;
+EXEC payroll.usp_SisLink_SignInRefused @CredentialsCipher = 0x0102, @ModifiedAtUtc = @mod, @Marked = @marked OUTPUT;
+IF @marked <> 0 BEGIN SET @fails += 1; RAISERROR('10.4: another SIS user than the one read is marked refused.', 16, 1); END
+EXEC payroll.usp_SisLink_SignInRefused @CredentialsCipher = @cipher, @ModifiedAtUtc = '2000-01-01', @Marked = @marked OUTPUT;
+IF @marked <> 0 BEGIN SET @fails += 1; RAISERROR('10.4: settings saved after the read are marked refused.', 16, 1); END
+EXEC payroll.usp_SisLink_SignInRefused @CredentialsCipher = @cipher, @ModifiedAtUtc = @mod, @Marked = @marked OUTPUT;
+IF @marked <> 1 OR NOT EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND SignInRefusedAtUtc IS NOT NULL)
+    BEGIN SET @fails += 1; RAISERROR('10.4: the refused password is not marked.', 16, 1); END
+EXEC payroll.usp_SisLink_SignInRefused @CredentialsCipher = @cipher, @ModifiedAtUtc = @mod, @Marked = @marked OUTPUT;
+IF @marked <> 0 BEGIN SET @fails += 1; RAISERROR('10.4: a refused password is marked twice.', 16, 1); END
+EXEC payroll.usp_SisLink_SaveCredentials @CredentialsCipher = @cipher, @UserId = @Hr;
+IF EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND SignInRefusedAtUtc IS NOT NULL)
+    BEGIN SET @fails += 1; RAISERROR('10.4: saving the SIS user again does not lift the refused password.', 16, 1); END
+SELECT @mod = ModifiedAtUtc FROM payroll.SIS_LINK WHERE LinkId = 1;
+EXEC payroll.usp_SisLink_SignInRefused @CredentialsCipher = @cipher, @ModifiedAtUtc = @mod, @Marked = @marked OUTPUT;
+EXEC payroll.usp_SisLink_Save @Enabled = 1, @BaseUrl = N'https://test.sis.mokanco.com.lb', @CompanyRef = N'MOKA', @CategoryName = N'Salaries',
+     @PaymentType = 'Cash', @DateRule = 'SendDay', @UserId = @Hr;
+IF @marked <> 1 OR EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND (SignInRefusedAtUtc IS NOT NULL OR DatabaseKey IS NOT NULL))
+    BEGIN SET @fails += 1; RAISERROR('10.4: saving the settings again does not lift the refused password (or keeps a blank key).', 16, 1); END
 /* removing the SIS user turns the link off */
 EXEC payroll.usp_SisLink_DeleteCredentials @UserId = @Hr;
 IF NOT EXISTS (SELECT 1 FROM payroll.SIS_LINK WHERE LinkId = 1 AND [Enabled] = 0 AND CredentialsCipher IS NULL)
@@ -316,6 +345,13 @@ SET @err = NULL;
 BEGIN TRY EXEC payroll.usp_SisLink_Save @Enabled = 1, @CompanyRef = N'MOKA', @CategoryName = N'Salaries'; END TRY BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
 IF @err IS NULL OR @err NOT LIKE N'Save the SIS user''s e-mail and password before turning the link on.%'
     BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(nothing)'); RAISERROR('10.4: the link turns on without a SIS user: %s', 16, 1, @err); END
+IF XACT_STATE() <> 0 ROLLBACK TRAN;
+
+-- a database key SIS could not know
+BEGIN TRAN; SET @err = NULL;
+BEGIN TRY EXEC payroll.usp_SisLink_Save @Enabled = 0, @CategoryName = N'Salaries', @DatabaseKey = 'gamma db'; END TRY BEGIN CATCH SET @err = ERROR_MESSAGE(); END CATCH
+IF @err IS NULL OR @err NOT LIKE N'The SIS database key is a short name of letters, digits and hyphens%'
+    BEGIN SET @fails += 1; SET @err = ISNULL(@err, N'(nothing)'); RAISERROR('10.4: a database key SIS could not know is not refused: %s', 16, 1, @err); END
 IF XACT_STATE() <> 0 ROLLBACK TRAN;
 
 -- a blank category

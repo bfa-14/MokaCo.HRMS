@@ -41,13 +41,18 @@
         tests role names (now HR, or the Owner / Admin), and its refusal now says so:
           hr.usp_SalaryComponent_Set and _End (change a salary), workflow.usp_Request_Cancel (cancel a pending request
           for somebody), payroll.usp_PayrollRun_Create (prepare a payroll run);
-        security.usp_User_SetRoles: calls usp_User_AssertOwnerRoleChange (point 5).
+        security.usp_User_SetRoles: calls usp_User_AssertOwnerRoleChange (point 5);
+        the checks of scripts 124 and 125, applied before this one (they read ROLE_PERMISSION and named 'Owner' and
+          'Admin' exactly, so "Administrator" or "System Admin" did not pass): attendance.fn_RosterRebuild_May
+          (ROSTER_REBUILD) and hr.usp_Employee_SetExempt (EMP_EXEMPT_SET) read the effective permissions and admit the
+          full-access roles - the same rule as security.fn_UserHasPermission.
+      A refusal is reworded only once the check beside it lets the two through.
    7. security.fn_FullAccess_Pending() -> Name, Kind, Fixable, Reason: what still does not follow the rule.
         Fixable = 1: one of the checks above holds its old fragment again (a later script redefined it from an older
           copy). deploy/check-scripts.sql then shows 126 MISSING, and the update scripts run it again, which fixes it.
         Fixable = 0: needs a person - a check above written in a way this script does not recognise, or ANY other
-          procedure or function that reads security.ROLE_PERMISSION, or compares role names ('HR', 'Admin') without both
-          the Owner and the Admin (production holds procedures the repo never had, MOKACO_HANDOFF.md §11 trap 13).
+          procedure or function that reads security.ROLE_PERMISSION (searched with the case of the letters), or compares
+          role names ('HR', 'Admin') without both the Owner and the Admin (production holds procedures the repo never had, MOKACO_HANDOFF.md §11 trap 13).
           Printed as an OWNER CHECK, with the lines to change, here and by deploy/check-scripts.sql.
    8. security.usp_FullAccess_Align: edits the LIVE text of each check above, and only where it holds the fragment
       exactly as the repo wrote it (the object's header is found outside comments and strings, under its own name);
@@ -270,7 +275,21 @@ AS RETURN
              N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL),
         (15, N'workflow.usp_Request_Cancel',          'message', N'the employee it concerns, or HR may cancel it.''',
              N'the employee it concerns, HR, the Owner or the Admin may cancel it.''',
-             N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL)
+             N'its refusal names HR, the Owner and the Admin', N'RAISERROR', NULL),
+        /* scripts 124 and 125 (applied before this one): their own checks read ROLE_PERMISSION and name the roles
+           'Owner' and 'Admin' exactly - so a role spelt "Administrator" or "System Admin" did not pass, and the
+           ticked rows were read where the effective ones belong. */
+        (16, N'attendance.fn_RosterRebuild_May',      'perm', N'security.ROLE_PERMISSION rp ON rp.RoleId', N'security.vw_RolePermissionEffective rp ON rp.RoleId',
+             N'ROSTER_REBUILD (rebuild a month''s roster, script 125)', N'ROLE_PERMISSION', NULL),
+        (17, N'attendance.fn_RosterRebuild_May',      'role', N'r.Name IN (N''Owner'', N''Admin'')',
+             N'r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f)',
+             N'the Owner and Admin roles rebuild a roster (script 125)', N'r.Name', NULL),
+        (18, N'hr.usp_Employee_SetExempt',            'perm', N'OR EXISTS (SELECT 1 FROM security.ROLE_PERMISSION rp',
+             N'OR EXISTS (SELECT 1 FROM security.vw_RolePermissionEffective rp',
+             N'EMP_EXEMPT_SET ("No salary, attendance or roster", script 124)', N'ROLE_PERMISSION', NULL),
+        (19, N'hr.usp_Employee_SetExempt',            'role', N'r.Name IN (N''Owner'', N''Admin'')',
+             N'r.RoleId IN (SELECT f.RoleId FROM security.fn_FullAccessRoles() f)',
+             N'the Owner and Admin roles change "No salary, attendance or roster" (script 124)', N'r.Name', NULL)
     ) p (Seq, Name, Kind, Old, New, Purpose, Hint, Needs);
 GO
 
@@ -346,7 +365,8 @@ AS RETURN
        it (deploy/check-scripts.sql shows 126 MISSING while one is left). Fixable = 0: needs a person (an OWNER CHECK) -
        a check of the list written in a way 126 does not recognise, or another procedure or function that reads
        security.ROLE_PERMISSION or compares role names without both the Owner and the Admin. Searched with CHARINDEX,
-       never LIKE: in LIKE the _ of ROLE_PERMISSION would match "Role permissions" in a comment. */
+       never LIKE (in LIKE the _ of ROLE_PERMISSION would match "Role permissions" in a comment), and with the case of
+       the letters (a lower-case "role_permission" in a comment is no OWNER CHECK). */
     WITH P AS (
         SELECT p.Name, p.Kind, p.Old, p.New, p.Purpose, p.Needs, OBJECT_DEFINITION(OBJECT_ID(p.Name)) AS T
         FROM security.fn_FullAccess_Patches() p
@@ -364,7 +384,7 @@ AS RETURN
                     THEN 1 ELSE 0 END AS CanFix,
                /* the rule is met in another way (changed by hand) */
                CASE P.Kind
-                    WHEN 'perm'  THEN CASE WHEN CHARINDEX(N'ROLE_PERMISSION', P.T) = 0
+                    WHEN 'perm'  THEN CASE WHEN CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, P.T COLLATE Latin1_General_CS_AS) = 0
                                             AND (CHARINDEX(N'vw_RolePermissionEffective', P.T) > 0 OR CHARINDEX(N'fn_UserHasPermission', P.T) > 0)
                                            THEN 1 ELSE 0 END
                     WHEN 'role'  THEN CASE WHEN CHARINDEX(N'fn_FullAccessRoles', P.T) > 0 OR CHARINDEX(N'fn_UserHasFullAccess', P.T) > 0
@@ -396,10 +416,10 @@ AS RETURN
     FROM S
     WHERE NOT (S.Done = 0 AND S.CanFix = 1)
       AND ((S.Done = 0 AND S.MetOtherwise = 0)
-           OR (S.Kind = 'perm' AND CHARINDEX(N'ROLE_PERMISSION', S.T) > 0))
+           OR (S.Kind = 'perm' AND CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, S.T COLLATE Latin1_General_CS_AS) > 0))
     UNION ALL
     SELECT CONCAT(OBJECT_SCHEMA_NAME(m.object_id), N'.', OBJECT_NAME(m.object_id)), 'other', CAST(0 AS BIT),
-           CAST(CASE WHEN CHARINDEX(N'ROLE_PERMISSION', m.definition) > 0
+           CAST(CASE WHEN CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
                      THEN N'reads security.ROLE_PERMISSION directly, so the Owner and Admin (who have no ticked rows) do not pass it. Ask security.fn_UserHasPermission(@UserId, ''CODE''), or read security.vw_RolePermissionEffective.'
                      ELSE N'compares role names (''HR'' or ''Admin'') without both the Owner and the Admin. Check whether they should pass: security.fn_FullAccessRoles() beside the role name.'
                 END AS NVARCHAR(600))
@@ -413,7 +433,7 @@ AS RETURN
                               WHERE OBJECT_ID(x.Name) IS NOT NULL
                               UNION
                               SELECT OBJECT_ID(p.Name) FROM security.fn_FullAccess_Patches() p WHERE OBJECT_ID(p.Name) IS NOT NULL)
-      AND (CHARINDEX(N'ROLE_PERMISSION', m.definition) > 0
+      AND (CHARINDEX(N'ROLE_PERMISSION' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
            OR ((CHARINDEX(N'''HR''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
                 OR CHARINDEX(N'''Admin''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0)
                AND NOT (CHARINDEX(N'''Owner''' COLLATE Latin1_General_CS_AS, m.definition COLLATE Latin1_General_CS_AS) > 0
@@ -455,6 +475,14 @@ BEGIN
                 IF NOT (CHARINDEX(@New, @Text) > 0 AND (CHARINDEX(@Old, @New) > 0 OR @nOld = 0))         -- not done already
                    AND @nOld > 0
                    AND (@Kind <> 'guard' OR @nOld = 1)
+                   /* a refusal is reworded only once the check beside it lets the Owner and Admin through (its patch done
+                      above, in this run or an earlier one, or met by hand): otherwise the sentence would name people the
+                      check still refuses */
+                   AND (@Kind <> 'message' OR NOT EXISTS (
+                        SELECT 1 FROM security.fn_FullAccess_Patches() q
+                        WHERE q.Name = @Name AND q.Kind <> 'message'
+                          AND NOT (CHARINDEX(q.New, @Text) > 0 AND (CHARINDEX(q.Old, q.New) > 0 OR CHARINDEX(q.Old, @Text) = 0))
+                          AND NOT (q.Kind = 'role' AND (CHARINDEX(N'fn_FullAccessRoles', @Text) > 0 OR CHARINDEX(N'fn_UserHasFullAccess', @Text) > 0))))
                    AND (@Needs IS NULL OR NOT EXISTS (SELECT 1 FROM STRING_SPLIT(@Needs, ',') s
                                                       WHERE NOT EXISTS (SELECT 1 FROM sys.parameters sp
                                                                         WHERE sp.object_id = OBJECT_ID(@Name) AND sp.name = s.value)))

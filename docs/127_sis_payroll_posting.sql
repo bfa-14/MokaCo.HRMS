@@ -13,6 +13,10 @@
                                   day the expense is dated, a default SIS branch, and the SIS user's e-mail and
                                   password ENCRYPTED BY THE API (the same AES-256-GCM protection as the payment
                                   gateways' keys, script 119): this table holds no readable secret.
+                                  Also the key of one of SIS's testing-site databases (the X-SIS-Database header;
+                                  blank for production), and when SIS last REFUSED the saved SIS user's password: from
+                                  then on nothing signs in to SIS with it (5 wrong passwords in a row lock the SIS
+                                  account for 15 minutes) until the SIS user or the settings are saved again.
         payroll.SIS_BRANCH_MAP    HRMS branch -> SIS branch.
 
    2. WHAT IS POSTED
@@ -35,7 +39,9 @@
    ONE PERMISSION, granted once - on the run that creates it - to the roles Owner and Admin:
      SIS_LINK_ADMIN   the SIS link's settings, and posting a run to SIS (the payroll run page also lets PAYROLL_APPROVE retry)
 
-   The MARKER of this script for the deploy guard is payroll.usp_SisPosting_GetForRun, the last procedure it creates.
+   The MARKER of this script for the deploy guard is payroll.usp_SisLink_SignInRefused, the last procedure it creates and
+   one no earlier copy of the script had (those had payroll.usp_SisPosting_GetForRun last: a database with such a copy
+   reads as missing 127, and applying it again brings it up to date).
 
    Idempotent. Apply: sqlcmd -C -I -b -d <database> -i docs/127_sis_payroll_posting.sql
    ============================================================================ */
@@ -64,7 +70,7 @@ INSERT INTO @own (Name, OwnColumn) VALUES
     (N'payroll.usp_SisLink_Get', NULL), (N'payroll.usp_SisLink_Save', NULL), (N'payroll.usp_SisLink_SaveCredentials', NULL),
     (N'payroll.usp_SisLink_DeleteCredentials', NULL), (N'payroll.usp_SisLink_SaveBranchMap', NULL),
     (N'payroll.usp_SisPosting_Costs', NULL), (N'payroll.usp_SisPosting_Start', NULL), (N'payroll.usp_SisPosting_Finish', NULL),
-    (N'payroll.usp_SisPosting_GetForRun', NULL);
+    (N'payroll.usp_SisPosting_GetForRun', NULL), (N'payroll.usp_SisLink_SignInRefused', NULL);
 
 SELECT @foreign = STRING_AGG(o.Name, N', ')
 FROM @own o
@@ -189,7 +195,22 @@ BEGIN
 END
 GO
 
-/* What an earlier copy of this script lacked: the wait after a lost answer, and the log going with its run. */
+/* What an earlier copy of this script lacked: the testing site's database key, the refused password, the wait after a
+   lost answer, and the log going with its run. */
+IF COL_LENGTH('payroll.SIS_LINK', 'DatabaseKey') IS NULL
+BEGIN
+    ALTER TABLE payroll.SIS_LINK ADD DatabaseKey VARCHAR(20) NULL;            -- X-SIS-Database: one of SIS's testing-site databases
+    PRINT 'payroll.SIS_LINK.DatabaseKey added';
+END
+GO
+
+IF COL_LENGTH('payroll.SIS_LINK', 'SignInRefusedAtUtc') IS NULL
+BEGIN
+    ALTER TABLE payroll.SIS_LINK ADD SignInRefusedAtUtc DATETIME2 NULL;       -- SIS refused the saved password: no sign-in until saved again
+    PRINT 'payroll.SIS_LINK.SignInRefusedAtUtc added';
+END
+GO
+
 IF COL_LENGTH('payroll.SIS_POSTING', 'RetryAfterUtc') IS NULL
 BEGIN
     ALTER TABLE payroll.SIS_POSTING ADD RetryAfterUtc DATETIME2 NULL;
@@ -244,7 +265,8 @@ AS BEGIN /* script 127 */
     IF ISNULL(@Part, 'link') = 'link'
     SELECT l.[Enabled], l.BaseUrl, l.CompanyRef, l.CategoryName, l.PaymentType, l.DateRule,
            l.DefaultSisBranchId, l.DefaultSisBranchName, l.CredentialsCipher,
-           l.CredentialsAtUtc, cu.Username AS CredentialsBy, l.ModifiedAtUtc, mu.Username AS ModifiedBy
+           l.CredentialsAtUtc, cu.Username AS CredentialsBy, l.ModifiedAtUtc, mu.Username AS ModifiedBy,
+           l.DatabaseKey, l.SignInRefusedAtUtc
     FROM payroll.SIS_LINK l
     LEFT JOIN security.[USER] cu ON cu.UserId = l.CredentialsByUserId
     LEFT JOIN security.[USER] mu ON mu.UserId = l.ModifiedByUserId
@@ -260,7 +282,8 @@ END;
 GO
 
 /* Everything but the SIS user (which has its own procedures). Turning the link ON needs the company and a saved SIS
-   user: an "on" link that cannot sign in would only fail every approval. */
+   user: an "on" link that cannot sign in would only fail every approval. Saving lifts a refused password's block (the
+   address, the company or the database key may have been what was wrong). */
 CREATE OR ALTER PROCEDURE payroll.usp_SisLink_Save
     @Enabled              BIT,
     @BaseUrl              NVARCHAR(200) = NULL,
@@ -270,7 +293,8 @@ CREATE OR ALTER PROCEDURE payroll.usp_SisLink_Save
     @DateRule             VARCHAR(10)   = NULL,
     @DefaultSisBranchId   INT           = NULL,
     @DefaultSisBranchName NVARCHAR(200) = NULL,
-    @UserId               INT           = NULL
+    @UserId               INT           = NULL,
+    @DatabaseKey          VARCHAR(20)   = NULL      -- one of SIS's testing-site databases; NULL = none (production)
 AS BEGIN /* script 127 */
     SET NOCOUNT ON; SET XACT_ABORT ON;
     SET @BaseUrl = NULLIF(LTRIM(RTRIM(@BaseUrl)), N'');
@@ -280,6 +304,10 @@ AS BEGIN /* script 127 */
     SET @DateRule = ISNULL(NULLIF(LTRIM(RTRIM(@DateRule)), ''), 'PeriodEnd');
     SET @DefaultSisBranchName = NULLIF(LTRIM(RTRIM(@DefaultSisBranchName)), N'');
     IF @DefaultSisBranchId IS NULL SET @DefaultSisBranchName = NULL;
+    SET @DatabaseKey = NULLIF(LOWER(LTRIM(RTRIM(@DatabaseKey))), '');
+
+    IF @DatabaseKey IS NOT NULL AND (@DatabaseKey COLLATE Latin1_General_BIN2 LIKE '%[^a-z0-9-]%' OR LEFT(@DatabaseKey, 1) = '-')
+    BEGIN RAISERROR('The SIS database key is a short name of letters, digits and hyphens, as SIS''s testing site gives it.', 16, 1); RETURN; END
 
     IF @CategoryName IS NULL
     BEGIN RAISERROR('Enter the SIS expense category (for example Salaries).', 16, 1); RETURN; END
@@ -298,6 +326,7 @@ AS BEGIN /* script 127 */
     SET [Enabled] = @Enabled, BaseUrl = @BaseUrl, CompanyRef = @CompanyRef, CategoryName = @CategoryName,
         PaymentType = @PaymentType, DateRule = @DateRule,
         DefaultSisBranchId = @DefaultSisBranchId, DefaultSisBranchName = @DefaultSisBranchName,
+        DatabaseKey = @DatabaseKey, SignInRefusedAtUtc = NULL,
         ModifiedByUserId = @UserId, ModifiedAtUtc = SYSUTCDATETIME()
     WHERE LinkId = 1;
 END;
@@ -311,7 +340,8 @@ AS BEGIN /* script 127 */
     BEGIN RAISERROR('The SIS user''s e-mail and password are required.', 16, 1); RETURN; END
 
     UPDATE payroll.SIS_LINK
-    SET CredentialsCipher = @CredentialsCipher, CredentialsByUserId = @UserId, CredentialsAtUtc = SYSUTCDATETIME()
+    SET CredentialsCipher = @CredentialsCipher, CredentialsByUserId = @UserId, CredentialsAtUtc = SYSUTCDATETIME(),
+        SignInRefusedAtUtc = NULL                     -- a new password: SIS may be asked again
     WHERE LinkId = 1;
 END;
 GO
@@ -322,7 +352,7 @@ CREATE OR ALTER PROCEDURE payroll.usp_SisLink_DeleteCredentials
 AS BEGIN /* script 127 */
     SET NOCOUNT ON; SET XACT_ABORT ON;
     UPDATE payroll.SIS_LINK
-    SET CredentialsCipher = NULL, CredentialsByUserId = @UserId, CredentialsAtUtc = SYSUTCDATETIME(),
+    SET CredentialsCipher = NULL, CredentialsByUserId = @UserId, CredentialsAtUtc = SYSUTCDATETIME(), SignInRefusedAtUtc = NULL,
         [Enabled] = 0, ModifiedByUserId = CASE WHEN [Enabled] = 1 THEN @UserId ELSE ModifiedByUserId END,
         ModifiedAtUtc = CASE WHEN [Enabled] = 1 THEN SYSUTCDATETIME() ELSE ModifiedAtUtc END
     WHERE LinkId = 1;
@@ -588,6 +618,26 @@ AS BEGIN /* script 127 */
     JOIN payroll.SIS_POSTING p ON p.SisPostingId = r.SisPostingId
     WHERE p.PayrollRunId = @PayrollRunId
     ORDER BY p.Attempt DESC, r.RowNo;
+END;
+GO
+
+/* ---------------------------------------------------------------- 6. a refused password (the MARKER: the last procedure) */
+/* SIS answered 401 to the sign-in with the saved SIS user: a wrong e-mail or password. Nothing signs in to SIS with it
+   again until the SIS user or the link's settings are saved again (each of those procedures clears the mark): 5 wrong
+   passwords in a row lock the SIS account for 15 minutes, and a retry would only count towards that. Marked only while
+   the link is still as it was read before that sign-in (the same encrypted SIS user, the same settings): a SIS user saved
+   in between is a new one. @Marked = 1 when the mark was set. */
+CREATE OR ALTER PROCEDURE payroll.usp_SisLink_SignInRefused
+    @CredentialsCipher VARBINARY(4000),
+    @ModifiedAtUtc     DATETIME2,
+    @Marked            BIT = NULL OUTPUT
+AS BEGIN /* script 127 */
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    UPDATE payroll.SIS_LINK
+    SET SignInRefusedAtUtc = SYSUTCDATETIME()
+    WHERE LinkId = 1 AND CredentialsCipher = @CredentialsCipher AND ModifiedAtUtc = @ModifiedAtUtc
+      AND SignInRefusedAtUtc IS NULL;
+    SET @Marked = IIF(@@ROWCOUNT = 1, 1, 0);
 END;
 GO
 

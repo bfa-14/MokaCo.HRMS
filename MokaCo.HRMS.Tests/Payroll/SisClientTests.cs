@@ -1,4 +1,9 @@
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using MokaCo.HRMS.Services.Payroll.Sis;
@@ -6,10 +11,12 @@ using MokaCo.HRMS.Services.Payroll.Sis;
 namespace MokaCo.HRMS.Tests.Payroll;
 
 /// <summary>
-/// THE SIS API CLIENT (script 127) against recorded answers, no network: the sign-in (a company code looked up on the
-/// public company list), the token on every call, a dry run then the real import with the cells SIS expects, one new
-/// sign-in after a 401, and every refusal said in SIS's own words with what to do: a wrong password, a locked account,
-/// the Expenses module off (404), a missing permission, a page that is not SIS. The password never appears in an error.
+/// THE SIS API CLIENT (script 127) against recorded answers, no network (and a stand-in server on this computer for the
+/// same-server pin): the sign-in, ONCE (a company code looked up on the public company list), the token on every call, a
+/// dry run then the real import with every cell as text, one refresh of the session after a 401 and never a second
+/// sign-in, the testing site's database key on every request, and every refusal said in SIS's own words with what to
+/// do: a wrong password (never tried again), a locked account, the Expenses module off (404), a missing permission, a
+/// page that is not SIS. The password never appears in an error. Nothing here reaches a real SIS.
 /// </summary>
 public class SisClientTests
 {
@@ -21,19 +28,21 @@ public class SisClientTests
     {
         private readonly Queue<(HttpStatusCode Status, string Body)> _answers = new(answers);
         public List<(HttpMethod Method, string Url, string Body, string? Auth)> Sent { get; } = [];
+        public List<string?> Databases { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Sent.Add((request.Method, request.RequestUri!.ToString(),
                 request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken),
                 request.Headers.Authorization?.ToString()));
+            Databases.Add(request.Headers.TryGetValues(SisLinkDefaults.DatabaseHeader, out var keys) ? string.Join(",", keys) : null);
             if (_answers.Count == 0) throw new HttpRequestException("Connection refused (no recorded answer left)");
             var (status, body) = _answers.Dequeue();
             return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, body.StartsWith('<') ? "text/html" : "application/json") };
         }
     }
 
-    private static SisClient Client(Recorded handler) => new(new HttpClient(handler), Base + "/");
+    private static SisClient Client(Recorded handler, string? databaseKey = null) => new(new HttpClient(handler), Base + "/", databaseKey);
 
     private static (HttpStatusCode, string) Ok(string body) => (HttpStatusCode.OK, body);
 
@@ -114,7 +123,7 @@ public class SisClientTests
     }
 
     [Fact]
-    public async Task A_401_signs_in_again_once_and_asks_again()
+    public async Task A_401_renews_the_session_once_with_its_refresh_token_and_never_signs_in_again()
     {
         var lookups = """
             {"baseCurrencyCode":"USD","defaultBranchId":3,"branches":[{"id":3,"code":"HAM","name":"Hamra","isHeadOffice":false}],
@@ -129,16 +138,32 @@ public class SisClientTests
         Assert.Equal("Hamra", Assert.Single(answer.Branches).Name);
         Assert.Equal(4, handler.Sent.Count);
         Assert.Equal("Bearer token-1", handler.Sent[1].Auth);
-        Assert.Equal(Base + "/api/auth/login", handler.Sent[2].Url);
+        Assert.Equal(Base + "/api/auth/refresh", handler.Sent[2].Url);                       // the session renewed, not a sign-in
+        Assert.Equal("r", JsonDocument.Parse(handler.Sent[2].Body).RootElement.GetProperty("refreshToken").GetString());
+        Assert.DoesNotContain(Password, handler.Sent[2].Body);
         Assert.Equal("Bearer token-2", handler.Sent[3].Auth);
+        Assert.Single(handler.Sent, x => x.Url == Base + "/api/auth/login");               // the password went once
 
-        // a second 401 straight after the new sign-in is not chased again
+        // a second 401 straight after the renewal is not chased again
         var twice = new Recorded(Ok(Login()), (HttpStatusCode.Unauthorized, "{}"), Ok(Login()), (HttpStatusCode.Unauthorized, "{}"));
         var again = Client(twice);
         await again.SignInAsync("2", "a@b.c", Password);
         var ended = await Assert.ThrowsAsync<SisException>(() => again.GetLookupsAsync());
         Assert.Equal("Session", ended.Kind);
         Assert.Equal(4, twice.Sent.Count);
+
+        // SIS ended the session (a password reset by an administrator ends every session): the renewal's 401 stops it, with
+        // no sign-in attempt behind it
+        var reset = new Recorded(Ok(Login()), (HttpStatusCode.Unauthorized, "{}"), (HttpStatusCode.Unauthorized, Problem(401, "Your session has ended. Please sign in again.")));
+        var stopped = Client(reset);
+        await stopped.SignInAsync("2", "a@b.c", Password);
+        var gone = await Assert.ThrowsAsync<SisException>(() => stopped.GetLookupsAsync());
+        Assert.Equal(("Session", 3), (gone.Kind, reset.Sent.Count));
+        Assert.StartsWith("SIS ended the session and did not renew it", gone.Message);
+        Assert.Single(reset.Sent, x => x.Url == Base + "/api/auth/login");
+
+        // one sign-in per piece of work
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stopped.SignInAsync("2", "a@b.c", Password));
     }
 
     [Fact]
@@ -166,8 +191,9 @@ public class SisClientTests
     {
         var wrong = await Assert.ThrowsAsync<SisException>(() =>
             Client(new Recorded((HttpStatusCode.Unauthorized, Problem(401, "Invalid email or password.")))).SignInAsync("2", "a@b.c", Password));
-        Assert.Equal("SignIn", wrong.Kind);
-        Assert.Equal("SIS refused the sign-in: Invalid email or password. Check the SIS user's e-mail and password on the SIS link page.", wrong.Message);
+        Assert.Equal(("PasswordRefused", (int?)401), (wrong.Kind, wrong.StatusCode));
+        Assert.Equal("SIS refused the sign-in: Invalid email or password. Nothing will sign in to SIS with this SIS user again until it is saved again on "
+                     + "the SIS link page: check its e-mail and password in SIS first (5 wrong passwords in a row lock the SIS account for 15 minutes).", wrong.Message);
         Assert.DoesNotContain(Password, wrong.Message);
 
         var locked = await Assert.ThrowsAsync<SisException>(() =>
@@ -178,6 +204,12 @@ public class SisClientTests
         var noAccess = await Assert.ThrowsAsync<SisException>(() =>
             Client(new Recorded((HttpStatusCode.Forbidden, Problem(403, "You do not have access to this company.")))).SignInAsync("2", "a@b.c", Password));
         Assert.Equal("SIS refused the sign-in: You do not have access to this company.", noAccess.Message);
+        Assert.Equal("SignIn", noAccess.Kind);                                 // not a password: nothing is blocked for it
+
+        // only the request that carried the password can refuse it: a 401 on the public company list is something else
+        var list = await Assert.ThrowsAsync<SisException>(() =>
+            Client(new Recorded((HttpStatusCode.Unauthorized, Problem(401, "Unauthorized")))).SignInAsync("MOKA", "a@b.c", Password));
+        Assert.Equal("SignIn", list.Kind);
     }
 
     [Fact]
@@ -236,6 +268,11 @@ public class SisClientTests
         var handler = Assert.IsType<SocketsHttpHandler>(SisLinkDefaults.CreateHandler());
         Assert.False(handler.AllowAutoRedirect);
         Assert.True(handler.UseProxy);                                        // the server's proxy settings still apply
+        Assert.Null(handler.ConnectCallback);
+        var pinned = Assert.IsType<SocketsHttpHandler>(SisLinkDefaults.CreateHandler(sameServer: true));
+        Assert.False(pinned.AllowAutoRedirect);
+        Assert.False(pinned.UseProxy);                                        // this computer: no proxy in between
+        Assert.NotNull(pinned.ConnectCallback);
 
         var moved = new Recorded((HttpStatusCode.PermanentRedirect, ""));
         var refusal = await Assert.ThrowsAsync<SisException>(() => Client(moved).SignInAsync("2", "a@b.c", Password));
@@ -250,12 +287,12 @@ public class SisClientTests
     {
         var handler = new Recorded(Ok(Login("token-1").Replace("\"refreshToken\":\"r\"", "\"refreshToken\":\"refresh-1\"")),
             (HttpStatusCode.Unauthorized, "{}"),
-            Ok(Login("token-2").Replace("\"refreshToken\":\"r\"", "\"refreshToken\":\"refresh-2\"")),
+            Ok(Login("token-2").Replace("\"refreshToken\":\"r\"", "\"refreshToken\":\"refresh-2\"")),   // a renewal that names another session
             Ok("""{"branches":[],"categories":[],"currencies":[]}"""),
             (HttpStatusCode.NoContent, ""));        // the first sign-out; the second finds no answer left (a refused connection)
         var client = Client(handler);
         await client.SignInAsync("2", "a@b.c", Password);
-        await client.GetLookupsAsync();             // a 401: a second sign-in, a second session
+        await client.GetLookupsAsync();             // a 401: renewed
 
         await client.SignOutAsync();
 
@@ -265,6 +302,15 @@ public class SisClientTests
         Assert.Equal("refresh-2", JsonDocument.Parse(outs[1].Body).RootElement.GetProperty("refreshToken").GetString());
         Assert.All(outs, o => Assert.Null(o.Auth));
         Assert.DoesNotContain(outs, o => o.Body.Contains(Password));
+
+        // SIS's usual renewal returns the same refresh token: one session, one sign-out
+        var same = new Recorded(Ok(Login()), (HttpStatusCode.Unauthorized, "{}"), Ok(Login("token-2")),
+            Ok("""{"branches":[],"categories":[],"currencies":[]}"""), (HttpStatusCode.NoContent, ""));
+        var once = Client(same);
+        await once.SignInAsync("2", "a@b.c", Password);
+        await once.GetLookupsAsync();
+        await once.SignOutAsync();
+        Assert.Single(same.Sent, x => x.Url == Base + "/api/auth/logout");
 
         // after it, the client holds nothing: no token for a call, and a second sign-out sends nothing
         await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetLookupsAsync());
@@ -276,6 +322,129 @@ public class SisClientTests
         var idle = new Recorded();
         await Client(idle).SignOutAsync();
         Assert.Empty(idle.Sent);
+    }
+
+    [Fact]
+    public async Task The_testing_site_s_database_key_goes_with_every_request_the_sign_in_included()
+    {
+        var handler = new Recorded(Ok(Companies), Ok(Login()), (HttpStatusCode.Unauthorized, "{}"), Ok(Login("token-2")),
+            Ok("""{"branches":[],"categories":[],"currencies":[]}"""), (HttpStatusCode.NoContent, ""));
+        var client = Client(handler, databaseKey: " Gamma ");
+
+        await client.SignInAsync("MOKA", "a@b.c", Password);
+        await client.GetLookupsAsync();
+        await client.SignOutAsync();
+
+        Assert.Equal(["/api/auth/companies", "/api/auth/login", "/api/expenses/lookups", "/api/auth/refresh", "/api/expenses/lookups", "/api/auth/logout"],
+            handler.Sent.Select(x => x.Url[Base.Length..]));
+        Assert.All(handler.Databases, d => Assert.Equal("gamma", d));
+        Assert.Equal(6, handler.Databases.Count);
+
+        // none for production and the main database
+        var plain = new Recorded(Ok(Login()));
+        await Client(plain).SignInAsync("2", "a@b.c", Password);
+        Assert.Null(Assert.Single(plain.Databases));
+
+        // a key SIS does not know: its 404 is said as such
+        var unknown = await Assert.ThrowsAsync<SisException>(() => Client(new Recorded(
+            (HttpStatusCode.NotFound, Problem(404, "This database was not found. Please check the address you were given."))), "nope").SignInAsync("2", "a@b.c", Password));
+        Assert.StartsWith("SIS has no database with this key", unknown.Message);
+    }
+
+    [Theory]
+    [InlineData("gamma", "gamma", null)]
+    [InlineData(" Gamma-2 ", "gamma-2", null)]
+    [InlineData("", null, null)]
+    [InlineData(null, null, null)]
+    [InlineData("-gamma", null, "problem")]
+    [InlineData("gamma db", null, "problem")]
+    [InlineData("gamma_db", null, "problem")]
+    [InlineData("abcdefghijklmnopqrstu", null, "problem")]
+    public void A_database_key_is_read_as_SIS_reads_it(string? typed, string? key, string? problem)
+    {
+        var (k, p) = SisDatabaseKey.Normalize(typed);
+        Assert.Equal(key, k);
+        Assert.Equal(problem is not null, p is not null);
+    }
+
+    /* ---- the same-server pin, against a stand-in server on this computer (no real SIS) ---- */
+
+    [Fact]
+    public async Task The_same_server_pin_connects_to_this_computer_and_keeps_the_real_name_in_the_Host_header()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var served = Task.Run(async () =>
+        {
+            using var tcp = await listener.AcceptTcpClientAsync();
+            await using var stream = tcp.GetStream();
+            var buffer = new byte[4096];
+            var text = new StringBuilder();
+            while (!text.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+            {
+                var n = await stream.ReadAsync(buffer);
+                if (n == 0) break;
+                text.Append(Encoding.ASCII.GetString(buffer, 0, n));
+            }
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"));
+            return text.ToString();
+        });
+
+        // a name that resolves nowhere (.invalid, RFC 2606): only the pin reaches the stand-in
+        using var http = new HttpClient(SisLinkDefaults.CreateHandler(sameServer: true)) { Timeout = TimeSpan.FromSeconds(20) };
+        using var response = await http.GetAsync($"http://sis.invalid:{port}/api/auth/companies");
+        var request = await served;
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.StartsWith("GET /api/auth/companies HTTP/1.1", request);
+        Assert.Contains($"Host: sis.invalid:{port}", request);
+    }
+
+    [Fact]
+    public async Task The_same_server_pin_keeps_the_real_name_for_TLS_and_checks_the_certificate_against_it()
+    {
+        using var key = RSA.Create(2048);
+        var wanted = new CertificateRequest("CN=sis.invalid", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName("sis.invalid");
+        wanted.CertificateExtensions.Add(names.Build());
+        using var made = wanted.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var certificate = X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pfx), null);
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var served = Task.Run(async () =>
+        {
+            using var tcp = await listener.AcceptTcpClientAsync();
+            await using var tls = new SslStream(tcp.GetStream());
+            string? asked = null;
+            try
+            {
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificateSelectionCallback = (_, name) => { asked = name; return certificate; },
+                });
+            }
+            catch (Exception ex) when (ex is AuthenticationException or IOException)
+            {
+                // the client refuses a certificate nobody vouches for: expected
+            }
+            return asked;
+        });
+
+        var handler = Assert.IsType<SocketsHttpHandler>(SisLinkDefaults.CreateHandler(sameServer: true));
+        SslPolicyErrors? seen = null;
+        handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, errors) => { seen = errors; return false; };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.GetAsync($"https://sis.invalid:{port}/api/auth/companies"));
+
+        Assert.Equal("sis.invalid", await served);                                     // SNI: the real name, not 127.0.0.1
+        Assert.NotNull(seen);
+        Assert.False(seen!.Value.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch));  // checked against the real name
+        Assert.True(seen.Value.HasFlag(SslPolicyErrors.RemoteCertificateChainErrors));     // and still checked: self-signed is refused
     }
 
     [Fact]
