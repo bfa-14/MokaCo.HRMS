@@ -24,4 +24,7 @@ public interface IRosterRebuildRepository
 
     /// <summary>attendance.usp_RosterRebuild_FinishPending: the nightly net for runs whose finish never completed.</summary>
     Task<RosterRebuildPendingResult> FinishPendingAsync();
+
+    /// <summary>attendance.usp_RosterRebuild_GetDaysToCheck: the run's days to check, named (as its last finish found them).</summary>
+    Task<IReadOnlyList<RosterRebuildDayToCheck>> GetDaysToCheckAsync(int rebuildId, int? callerUserId);
 }

@@ -6,6 +6,9 @@ public interface IAttendanceService
 {
     Task<ProcessResult> ProcessAsync(DateTime? workDate);
 
+    /// <summary>Whether the employee is set to "No salary, attendance or roster" (script 124): they have no attendance at all.</summary>
+    Task<bool> IsExemptAsync(int employeeId);
+
     /// <summary>
     /// Re-derives ONE day under the current punch-interpretation settings. The ordinary processor
     /// is incremental, so a day already built is never revisited when the rules for reading its

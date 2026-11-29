@@ -9,7 +9,8 @@
 
    1  THE SETTING: hr.EMPLOYEE.IsExempt (BIT, default 0). Meant for the owner; it can be set on anybody. Only a holder
       of the NEW permission EMP_EXEMPT_SET may change it (granted once, when this script creates it, to the roles
-      Owner and Admin; it is on Security > Role permissions, card HR). Every change is kept in hr.EMPLOYEE_EXEMPT_LOG
+      Owner and Admin, with EMP_VIEW where they lack it: the employee's page needs it; it is on Security > Role
+      permissions, card HR). Every change is kept in hr.EMPLOYEE_EXEMPT_LOG
       (who, when, on or off, a note, and what turning it on removed): append-only, an UPDATE or DELETE is refused.
       Change it with hr.usp_Employee_SetExempt; read the changes with hr.usp_Employee_GetExemptHistory.
    2  TURNING IT ON CLEANS WHAT IS NOT PAID, in the same transaction: the person's roster rows (and auto-roster cells)
@@ -103,10 +104,17 @@ WHERE OBJECT_ID(n.Name) IS NOT NULL
                         AND COL_LENGTH(n.Name, N'ChangedByUserId') IS NOT NULL, 0, 1)
            WHEN ISNULL(OBJECT_DEFINITION(OBJECT_ID(n.Name)), N'') LIKE N'%script 124%' THEN 0
            ELSE 1 END = 1;
+/* hr.EMPLOYEE.IsExempt is this script's when it is a BIT NOT NULL carrying the default constraint this script names
+   (DF_EMPLOYEE_IsExempt): a column of that name with another meaning would otherwise be adopted silently, and everybody
+   set to 1 in it would lose their salary, attendance and roster */
 IF COL_LENGTH('hr.EMPLOYEE', 'IsExempt') IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id
+   AND NOT EXISTS (SELECT 1 FROM sys.columns c
+                   JOIN sys.types t ON t.user_type_id = c.user_type_id
+                   JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
+                                                  AND dc.name = N'DF_EMPLOYEE_IsExempt'
                    WHERE c.object_id = OBJECT_ID('hr.EMPLOYEE') AND c.name = N'IsExempt' AND t.name = N'bit' AND c.is_nullable = 0)
-    SET @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END, N'hr.EMPLOYEE.IsExempt (not a BIT NOT NULL)');
+    SET @foreign = CONCAT(@foreign, CASE WHEN @foreign IS NULL THEN N'' ELSE N', ' END,
+                          N'hr.EMPLOYEE.IsExempt (not this script''s: no BIT NOT NULL with the default DF_EMPLOYEE_IsExempt)');
 IF NULLIF(@foreign, N'') IS NOT NULL
 BEGIN
     RAISERROR('124_owner_exemption.sql: this database already has object(s) with a name this script uses, which it did not create: %s. Nothing was applied.', 16, 1, @foreign);
@@ -243,6 +251,17 @@ BEGIN
     WHERE r.Name IN (N'Owner', N'Admin')
       AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
     PRINT CONCAT('EMP_EXEMPT_SET granted now to ', @@ROWCOUNT, ' role(s): Owner and Admin');
+
+    /* the setting is on the employee's page, which the web opens with EMP_VIEW (as the change history reads it): the two
+       roles get it too where they lack it (the stand-in's Owner role had EMP_VIEW_ALL but not EMP_VIEW, so the owner
+       could not reach the checkbox) */
+    INSERT INTO security.ROLE_PERMISSION (RoleId, PermissionId)
+    SELECT r.RoleId, p.PermissionId
+    FROM security.[ROLE] r
+    JOIN security.PERMISSION p ON p.Code = 'EMP_VIEW'
+    WHERE r.Name IN (N'Owner', N'Admin')
+      AND NOT EXISTS (SELECT 1 FROM security.ROLE_PERMISSION x WHERE x.RoleId = r.RoleId AND x.PermissionId = p.PermissionId);
+    PRINT CONCAT('EMP_VIEW (the employee''s page) granted now to ', @@ROWCOUNT, ' of the roles Owner and Admin that lacked it');
 END
 GO
 

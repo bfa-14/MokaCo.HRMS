@@ -23,6 +23,12 @@ public class AttendanceRepository : IAttendanceRepository
     /// outstanding, which is what the nightly job does. It never touches a manual row, and it leaves
     /// punches on unresolved PINs unprocessed rather than losing them.
     /// </summary>
+    public async Task<bool> IsExemptAsync(int employeeId)
+    {
+        using var db = _factory.Create();
+        return (await ExemptEmployees.ReadAsync(db)).Contains(employeeId);
+    }
+
     public async Task<ProcessResult> ProcessRawLogsAsync(DateTime? workDate)
     {
         using var db = _factory.Create();

@@ -7,6 +7,9 @@ public interface IAttendanceRepository
     /* -- the processor -- */
     Task<ProcessResult> ProcessRawLogsAsync(DateTime? workDate);
 
+    /// <summary>Whether the employee is set to "No salary, attendance or roster" (script 124; false without it).</summary>
+    Task<bool> IsExemptAsync(int employeeId);
+
     /// <summary>
     /// Re-derives ONE day from all of its punches. The companion to a punch-interpretation change:
     /// the ordinary processor is incremental, so a day already built is never revisited when the

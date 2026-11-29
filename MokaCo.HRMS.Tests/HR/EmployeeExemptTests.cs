@@ -110,6 +110,16 @@ public class EmployeeExemptTests
     }
 
     [Fact]
+    public void The_roster_bulk_list_loses_the_exempt_people_and_says_how_many()
+    {
+        // generate-bulk {employeeIds:[4844,10]} with 4844 exempt answered "employeesProcessed": 2 for one person rostered
+        Assert.Equal(("10", 1), ExemptEmployees.SplitIds("4844,10", new HashSet<int> { 4844 }));
+        Assert.Equal(("3,1,2", 0), ExemptEmployees.SplitIds(" 3, 1,2,3 ,", new HashSet<int>()));
+        Assert.Equal(("", 1), ExemptEmployees.SplitIds("9,9", new HashSet<int> { 9 }));
+        Assert.Equal(("", 0), ExemptEmployees.SplitIds("", new HashSet<int> { 9 }));
+    }
+
+    [Fact]
     public void The_punches_of_exempt_people_and_the_unresolved_punches_of_their_pins_are_dropped()
     {
         static RawPunch P(long id, int? employee, int device, string pin) => new() { RawLogId = id, EmployeeId = employee, DeviceId = device, EnrollPin = pin };

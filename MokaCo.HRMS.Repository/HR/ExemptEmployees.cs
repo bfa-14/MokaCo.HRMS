@@ -37,6 +37,24 @@ public static class ExemptEmployees
     public static List<T> Without<T>(IEnumerable<T> rows, IReadOnlySet<int> exempt, Func<T, int> employeeOf)
         => exempt.Count == 0 ? rows.ToList() : rows.Where(r => !exempt.Contains(employeeOf(r))).ToList();
 
+    /// <summary>
+    /// A comma-separated list of employee ids ('10,11,12') without the exempt ones: the ids kept (each once, in their
+    /// order) and how many exempt people the list named. The roster's bulk generation skips such a person without a
+    /// word and used to count him as processed.
+    /// </summary>
+    public static (string Kept, int Skipped) SplitIds(string employeeIds, IReadOnlySet<int> exempt)
+    {
+        var ids = (employeeIds ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(v => int.TryParse(v, out var id) ? id : (int?)null)
+            .Where(id => id is not null)
+            .Select(id => id!.Value)
+            .Distinct()
+            .ToList();
+        var kept = ids.Where(id => !exempt.Contains(id)).ToList();
+        return (string.Join(',', kept), ids.Count - kept.Count);
+    }
+
     public const string PinsProcedure = "hr.usp_Employee_GetExemptPins";
 
     /// <summary>

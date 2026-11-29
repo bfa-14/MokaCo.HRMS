@@ -20,6 +20,9 @@ public interface IDayReportService
 /// </summary>
 public class DayReportService : IDayReportService
 {
+    public const string ExemptNoDays =
+        "This person is set to \"No salary, attendance or roster\": there are no attendance days to report.";
+
     private readonly IDayReportRepository _repo;
     private readonly IWorkflowSupportService _support;
 
@@ -38,6 +41,10 @@ public class DayReportService : IDayReportService
                      ?? throw new WorkflowException(400, "This account has no employee record, so it has no days to report.");
             employeeId = me.EmployeeId;
         }
+        // Script 124: such a person has no attendance at all, so a report would reach HR about a day that cannot exist
+        // (a correction from it is refused).
+        if (await _repo.IsExemptAsync(employeeId.Value))
+            throw new WorkflowException(400, ExemptNoDays);
         return await WorkflowSqlErrors.MapAsync(() => _repo.CreateAsync(request, employeeId.Value, callerUserId));
     }
 

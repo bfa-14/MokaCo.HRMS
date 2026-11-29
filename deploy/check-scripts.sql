@@ -91,11 +91,12 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND OBJECT_ID('hr.usp_Employee_GetExemptPins') IS NOT NULL
                                                        AND COL_LENGTH('hr.EMPLOYEE_EXEMPT_LOG', 'RequestsClosed') IS NOT NULL, 1, 0),
        N'hr.usp_Employee_SetExempt, IsExempt, the roster trigger, usp_PayrollRun_DropExemptPayslips, usp_Employee_GetExemptPins, and 10 redefined procedures read IsExempt'),
- (125, N'125_roster_rebuild_from_attendance.sql',  IIF(OBJECT_ID('attendance.usp_RosterRebuild_FinishPending') IS NOT NULL
+ (125, N'125_roster_rebuild_from_attendance.sql',  IIF(OBJECT_ID('attendance.usp_RosterRebuild_GetDaysToCheck') IS NOT NULL
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_RosterMonth_Get')), N'')) > 0
                                                        AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_RosterApproval_Create')), N'')) > 0
-                                                       AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_Reversal_UndoEffects')), N'')) > 0, 1, 0),
-       N'attendance.usp_RosterRebuild_FinishPending; usp_RosterMonth_Get, usp_RosterApproval_Create and usp_Reversal_UndoEffects carry its block (applying 125 again only re-inserts a missing block)'),
+                                                       AND CHARINDEX(N'script 125 (rebuild approval)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('workflow.usp_Reversal_UndoEffects')), N'')) > 0
+                                                      AND CHARINDEX(N'script 125 (lone punch)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0, 1, 0),
+       N'attendance.usp_RosterRebuild_GetDaysToCheck (an earlier copy of 125 lacks it); usp_RosterMonth_Get, usp_RosterApproval_Create, usp_Reversal_UndoEffects, usp_Anomaly_Decide carry its block'),
  (128, N'128_pay_basis_and_line_edits.sql',        IIF(OBJECT_ID('payroll.usp_LineEdit_GetForPayslip') IS NOT NULL
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Generate')), N'')) > 0
                                                        AND CHARINDEX(N'script 128', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.fn_PayslipInputs')), N'')) > 0
