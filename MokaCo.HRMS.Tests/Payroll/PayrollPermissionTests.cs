@@ -54,6 +54,7 @@ public class PayrollPermissionTests
     [InlineData(nameof(PayrollController.GetRunChanges), "PAYROLL_VIEW")]
     [InlineData(nameof(PayrollController.GetPayslipChanges), "PAYROLL_VIEW")]
     [InlineData(nameof(PayrollController.FindPayslip), "PAYROLL_VIEW")]
+    [InlineData(nameof(PayrollController.GetRunPeople), "PAYROLL_VIEW")]
     public void PayrollController_EveryWriteHasItsTrust(string action, string permission)
         => Assert.Equal(permission, PermissionOf(typeof(PayrollController).GetMethod(action)!));
 

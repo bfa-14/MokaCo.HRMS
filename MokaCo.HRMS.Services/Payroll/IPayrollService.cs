@@ -70,6 +70,8 @@ public interface IPayrollService
     /// <summary>Null when nothing was taken back (the procedure answered no row).</summary>
     Task<PayrollChangeResult?> RevertEditAsync(int lineEditId, PayslipEditRevertRequest request, int actedByUserId, bool mayRegenerate);
     Task<PayrollRunChanges> GetRunChangesAsync(int payrollRunId, int? viewerUserId);
+    /// <summary>Script 130: the run's people, their pay basis and the readiness counts of their month.</summary>
+    Task<PayrollRunPeople> GetRunPeopleAsync(int payrollRunId, int? viewerUserId);
     Task<PayslipChanges> GetPayslipChangesAsync(int payslipId, int? viewerUserId);
     Task<PayslipFound?> FindPayslipAsync(int payrollRunId, int employeeId);
 }

@@ -13,12 +13,12 @@ namespace MokaCo.HRMS.Tests.Payroll;
 /// </summary>
 public class PayrollChangeServiceTests
 {
-    private static (PayrollService Service, Mock<IPayrollRepository> Repo) Build(string runType = "Primary")
+    private static (PayrollService Service, Mock<IPayrollRepository> Repo) Build(string runType = "Primary", bool generated = true)
     {
         var repo = new Mock<IPayrollRepository>(MockBehavior.Strict);
         repo.Setup(r => r.GetRunAsync(5)).ReturnsAsync(new PayrollRunDetail
         {
-            Header = new PayrollRunHeader { PayrollRunId = 5, RunType = runType, GeneratedAt = new DateTime(2099, 5, 1, 10, 0, 0) },
+            Header = new PayrollRunHeader { PayrollRunId = 5, RunType = runType, GeneratedAt = generated ? new DateTime(2099, 5, 1, 10, 0, 0) : null },
         });
         repo.Setup(r => r.FindPayslipAsync(5, 42)).ReturnsAsync(new PayslipFound { PayslipId = 900, GeneratedAt = new DateTime(2099, 5, 1, 10, 0, 1) });
         return (new PayrollService(repo.Object), repo);
@@ -68,6 +68,30 @@ public class PayrollChangeServiceTests
         Assert.False(result.Regenerated);
         Assert.Equal(PayrollService.NotRegenerated, result.RegenerateError);
         repo.Verify(r => r.GenerateAsync(It.IsAny<int>(), It.IsAny<int>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Script 130: a basis set on the run page before the first Generate does not generate the run - the first Generate
+    /// stays HR's act, once everyone is set - and nothing reads as "could not be regenerated".
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_basis_set_before_the_first_Generate_does_not_generate_the_run(bool mayRegenerate)
+    {
+        var (svc, repo) = Build(generated: false);
+        repo.Setup(r => r.SetEmployeeBasisAsync(5, 42, "Attendance", "came every day", 7))
+            .ReturnsAsync(new PayrollChangeSaved { PayrollRunId = 5, EmployeeId = 42 });
+
+        var result = await svc.SetEmployeeBasisAsync(5, 42, new PayrollEmployeeBasisRequest { PayBasis = "attendance", Reason = "came every day" }, 7,
+            mayRegenerate);
+
+        Assert.True(result.NotGeneratedYet);
+        Assert.False(result.Regenerated);
+        Assert.Null(result.RegenerateError);
+        Assert.Null(result.PayslipId);
+        repo.Verify(r => r.GenerateAsync(It.IsAny<int>(), It.IsAny<int>()), Times.Never);
+        repo.Verify(r => r.FindPayslipAsync(It.IsAny<int>(), It.IsAny<int>()), Times.Never);
     }
 
     [Fact]

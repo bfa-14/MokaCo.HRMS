@@ -129,7 +129,10 @@ public class PayrollController : ControllerBase
         }
     }
 
-    /// <summary>Moves a generated draft to review. An ungenerated run is refused, and says so.</summary>
+    /// <summary>
+    /// Moves a generated draft to review. An ungenerated run is refused, and says so; SCRIPT 130: so is a run that reads
+    /// out of date (Approve would refuse it), with the names and what changed.
+    /// </summary>
     [HttpPost("runs/{id:int}/send-to-review")]
     [HasPermission("PAYROLL_RUN")]
     public async Task<IActionResult> SendToReview(int id)
@@ -530,6 +533,16 @@ public class PayrollController : ControllerBase
         var changes = await _payroll.GetRunChangesAsync(id, User.UserId());
         return changes.Available && changes.Run is null ? NotFound() : Ok(changes);
     }
+
+    /// <summary>
+    /// SCRIPT 130: the people a primary run pays, each with their pay basis in it and the readiness counts of their own
+    /// month (what would refuse Generate if they were paid by attendance). The run page lists them before the first
+    /// Generate, so a person's basis can be set then, and the pay basis dialog warns from it. The reader's own row is marked
+    /// (isViewerOwn), as on the payslips.
+    /// </summary>
+    [HttpGet("runs/{id:int}/people")]
+    [HasPermission("PAYROLL_VIEW")]
+    public async Task<IActionResult> GetRunPeople(int id) => Ok(await _payroll.GetRunPeopleAsync(id, User.UserId()));
 
     /// <summary>
     /// One payslip's changes: its pay basis with the reason, the edits and their record, the line keys. Here, on the
