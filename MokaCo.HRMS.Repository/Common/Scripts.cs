@@ -106,6 +106,14 @@ public static class Scripts
     public const string PayBasisPolish130 = "docs/130_pay_basis_polish.sql";
 
     /// <summary>
+    /// Punches on the right day: a punch placed on its own day or the day before and read as an IN, an OUT or not at all
+    /// (attendance.PUNCH_PLACEMENT, a block in production's fn_AttributedWorkDate, fn_DayPunchRoles), the automatic rule
+    /// (off until the setting PunchAutoFrom is filled), the "Check the punches" anomaly that holds overtime, giving a manual
+    /// day back to the machine, a time out the next morning, and the processor wrapped (usp_Attendance_ProcessPunches).
+    /// </summary>
+    public const string PunchPlacement131 = "docs/131_punch_placement.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -182,5 +190,12 @@ public static class Scripts
         // 108 and 124 refuse to run over 130 and apply nothing. Without 130 the API sends a run to review through
         // production's procedure, as before.
         new(PayBasisPolish130, "payroll.usp_PayBasis_GetPeople"),
+        // The last procedure the script creates, after its in-place blocks (fn_AttributedWorkDate, usp_Anomaly_Decide, the two
+        // 122 procedures, the rebuild plan), the redefined day rule and anomaly sync and CK_AttAnomaly_Type: a run that stopped
+        // half-way, or a database whose text the script did not recognise (its OWNER CHECK line, nothing applied), reads as
+        // missing. check-scripts.sql also reads every block and 'PunchCheck' in the constraint, so re-running 124 (which stops
+        // at its guard now) or an older script that puts back an old body shows 131 as missing again. Without 131 the API
+        // processes punches through production's usp_Attendance_ProcessRawLogs, as before.
+        new(PunchPlacement131, "attendance.usp_PunchCheck_Decide"),
     ];
 }

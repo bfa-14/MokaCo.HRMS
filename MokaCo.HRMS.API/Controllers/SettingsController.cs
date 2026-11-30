@@ -5,7 +5,9 @@ using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Api.Jobs;
 using MokaCo.HRMS.Model.Core;
 using MokaCo.HRMS.Services.Core;
+using MokaCo.HRMS.Services.Attendance;
 using MokaCo.HRMS.Services.Security.Gate;
+using Quartz;
 
 namespace MokaCo.HRMS.Api.Controllers;
 
@@ -29,13 +31,19 @@ public class SettingsController : ControllerBase
     private readonly ILiveNotifier _live;
     private readonly IMailProbe? _mail;
     private readonly IHostEnvironment? _environment;
+    private readonly ISchedulerFactory? _scheduler;
 
-    public SettingsController(ISettingService settings, ILiveNotifier live, IMailProbe? mail = null, IHostEnvironment? environment = null)
+    /// <summary>Script 131's switch: the first date the automatic punch rule applies to (empty = off).</summary>
+    public const string PunchAutoFromKey = "PunchAutoFrom";
+
+    public SettingsController(ISettingService settings, ILiveNotifier live, IMailProbe? mail = null, IHostEnvironment? environment = null,
+        ISchedulerFactory? scheduler = null)
     {
         _settings = settings;
         _live = live;
         _mail = mail;
         _environment = environment;
+        _scheduler = scheduler;
     }
 
     private int CurrentUserId =>
@@ -80,6 +88,9 @@ public class SettingsController : ControllerBase
     ///
     /// AND ONLY A PLAIN KEY: the procedure takes it as VARCHAR(60), where a look-alike letter becomes its
     /// plain one and the rest of a long key is cut off — "GoogleSİgnInRequired" would land on the gate's row.
+    ///
+    /// PunchAutoFrom (script 131) decides how days ALREADY built read their punches: a change of its date starts
+    /// <see cref="PunchAutoFromChangedJob"/>, which makes those days follow it in the background.
     /// </summary>
     [HttpPut("{key}")]
     [HasPermission("SETTING_MANAGE")]
@@ -92,7 +103,20 @@ public class SettingsController : ControllerBase
         if (SettingValueRules.Problem(key, request.SettingValue) is { } problem)
             return BadRequest(new { error = problem });
 
+        // PunchAutoFrom (script 131) governs days already built: the change is followed in the background.
+        var autoFrom = string.Equals(key, PunchAutoFromKey, StringComparison.OrdinalIgnoreCase);
+        var before = autoFrom ? (await _settings.GetAsync(PunchAutoFromKey))?.SettingValue : null;
+
         await _settings.UpsertAsync(key, request, CurrentUserId);
+        if (autoFrom && PunchPlacementService.AutoFromOf(before) != PunchPlacementService.AutoFromOf(request.SettingValue) && _scheduler is not null)
+        {
+            var scheduler = await _scheduler.GetScheduler();
+            await scheduler.TriggerJob(PunchAutoFromChangedJob.Key, new JobDataMap
+            {
+                [PunchAutoFromChangedJob.Before] = before ?? string.Empty,
+                [PunchAutoFromChangedJob.After] = request.SettingValue ?? string.Empty,
+            });
+        }
         // Settings are read by every module — the standard working day, the expense threshold, the
         // signature grace. Which one changed is not known here, so every topic is signalled.
         await _live.NotifyAsync("workflow", "payroll", "attendance", "hr", "dashboard");

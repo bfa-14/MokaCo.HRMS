@@ -239,6 +239,30 @@ public class WorkedTimeReportTests
     }
 
     [Fact]
+    public void A_day_with_only_its_time_out_is_a_day_worked_at_no_time_and_a_missing_punch()
+    {
+        // Script 131: the evening's out at 00:40 the next morning placed on the 1st, its in forgotten. The record says
+        // Present, out 00:40, 450 worked by the shift's start (held for the missing punch); the report counts the day, no
+        // time until the time in is entered, and points to the missing punch.
+        var input = Input(Nov1, Nov1.AddDays(1), Nov1.AddDays(5));
+        input.EmployeeDays = Employed(1, "Test Person", Nov1, Nov1.AddDays(1), rosterShift: true);
+        var outOnly = Day(1, "Test Person", Nov1, 450, anomaly: true);
+        outOnly.FirstInUtc = null;
+        outOnly.LastOutUtc = Nov1.AddDays(1).AddMinutes(40);
+        input.Records = [outOnly, Day(1, "Test Person", Nov1.AddDays(1), 480)];
+
+        var report = WorkedTimeReportService.Build(input);
+        var row = report.Rows[0];
+        Assert.Equal(2, row.DaysWorked);
+        Assert.Equal(1, row.MissingPunchDays);
+        Assert.Equal(480, row.WorkedMinutes);
+        var day = report.Days.Single(d => d.WorkDate == Nov1);
+        Assert.True(day.MissingPunch);
+        Assert.Equal(0, day.WorkedMinutes);
+        Assert.Equal(0, day.OvertimeMinutes);
+    }
+
+    [Fact]
     public void A_day_HR_credited_counts_even_without_a_punch()
     {
         var input = Input(Nov1, Nov1, Nov1.AddDays(5));

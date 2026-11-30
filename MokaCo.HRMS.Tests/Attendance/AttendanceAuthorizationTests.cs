@@ -40,6 +40,7 @@ public class AttendanceAuthorizationTests
         typeof(AutoRosterController),
         typeof(RosterApprovalsController),
         typeof(ExitPermissionsController),
+        typeof(PunchPlacementController),
     };
 
     /// <summary>
@@ -136,7 +137,7 @@ public class AttendanceAuthorizationTests
         foreach (var controller in new[]
                  {
                      typeof(AttendanceController), typeof(AttendanceCorrectionsController),
-                     typeof(DevicesController)
+                     typeof(DevicesController), typeof(PunchPlacementController)
                  })
         {
             var floor = controller.GetCustomAttributes<HasPermissionAttribute>(inherit: false)

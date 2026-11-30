@@ -186,6 +186,33 @@ public class AccessControllerTests
 
     /* ---- G5: the generic settings endpoint ---- */
 
+    /// <summary>
+    /// Script 131: a new PunchAutoFrom date starts the job that makes the days already built follow it, with the value
+    /// before and after; the same date again, or another key, starts nothing.
+    /// </summary>
+    [Theory]
+    [InlineData("PunchAutoFrom", "", "2026-11-01", true)]
+    [InlineData("punchautofrom", "2026-11-01", "", true)]
+    [InlineData("PunchAutoFrom", "2026-11-01", "2026-11-01", false)]
+    [InlineData("PunchLongDayHours", "4", "5", false)]
+    public async Task A_change_of_PunchAutoFrom_makes_the_days_built_follow_it_in_the_background(string key, string before, string after, bool starts)
+    {
+        var settings = new Mock<ISettingService>();
+        settings.Setup(s => s.GetAsync("PunchAutoFrom")).ReturnsAsync(new Setting { SettingKey = "PunchAutoFrom", SettingValue = before });
+        var live = new Mock<ILiveNotifier>();
+        var scheduler = new Mock<Quartz.IScheduler>();
+        var factory = new Mock<Quartz.ISchedulerFactory>();
+        factory.Setup(f => f.GetScheduler(It.IsAny<CancellationToken>())).ReturnsAsync(scheduler.Object);
+        var controller = new SettingsController(settings.Object, live.Object, scheduler: factory.Object) { ControllerContext = TestPrincipal.For(userId: Caller) };
+
+        Assert.IsType<NoContentResult>(await controller.Upsert(key, new SettingUpsertRequest { SettingValue = after, DataType = "date" }));
+
+        settings.Verify(s => s.UpsertAsync(key, It.IsAny<SettingUpsertRequest>(), Caller), Times.Once);
+        scheduler.Verify(s => s.TriggerJob(MokaCo.HRMS.Api.Jobs.PunchAutoFromChangedJob.Key,
+                It.Is<Quartz.JobDataMap>(m => m.GetString("before") == before && m.GetString("after") == after), It.IsAny<CancellationToken>()),
+            starts ? Times.Once() : Times.Never());
+    }
+
     private static (SettingsController Controller, Mock<ISettingService> Settings, Mock<ILiveNotifier> Live) Settings()
     {
         var settings = new Mock<ISettingService>(MockBehavior.Strict);

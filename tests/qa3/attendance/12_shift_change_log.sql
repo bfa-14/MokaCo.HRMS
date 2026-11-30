@@ -206,11 +206,12 @@ BEGIN CATCH
 END CATCH
 IF NOT EXISTS (SELECT 1 FROM @r) OR @msg IS NOT NULL
     BEGIN SET @fails += 1; SET @msg = ISNULL(@msg, N'(no message)'); RAISERROR('12: a day report with the morning after a night shift was refused (it read today''s hours): %s', 16, 1, @msg); END
-/* a day on the day-shift hours (the 21st) keeps the same-day rule */
+/* a day on the day-shift hours (the 21st) keeps the same-day rule - script 131: up to a time out the next morning
+   (before 12:00) when no punch is counted there, so the next afternoon is refused */
 INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@E, @Night, '2026-09-21', 0);
 SET @msg = NULL;
 BEGIN TRY
-    INSERT INTO @r EXEC attendance.usp_DayReport_Create @EmployeeId = @E, @WorkDate = '2026-09-21', @ClaimedIn = '2026-09-21 08:00', @ClaimedOut = '2026-09-22 06:00',
+    INSERT INTO @r EXEC attendance.usp_DayReport_Create @EmployeeId = @E, @WorkDate = '2026-09-21', @ClaimedIn = '2026-09-21 08:00', @ClaimedOut = '2026-09-22 13:00',
          @Message = N'QA3 next morning on a day shift', @CallerUserId = @UE;
 END TRY
 BEGIN CATCH

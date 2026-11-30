@@ -19,11 +19,13 @@ public class RosterService : IRosterService
 {
     private readonly IRosterRepository _repo;
     private readonly ILogger<RosterService>? _logger;
+    private readonly IPunchPlacementService? _punches;
 
-    public RosterService(IRosterRepository repo, ILogger<RosterService>? logger = null)
+    public RosterService(IRosterRepository repo, ILogger<RosterService>? logger = null, IPunchPlacementService? punches = null)
     {
         _repo = repo;
         _logger = logger;
+        _punches = punches;
     }
 
     public Task<IEnumerable<ShiftAssignment>> GetAsync(DateTime fromDate, DateTime toDate, int? employeeId, int? branchId = null, int? callerUserId = null)
@@ -73,9 +75,22 @@ public class RosterService : IRosterService
     public Task<RosterMonthStatus?> GetMonthAsync(int branchId, DateTime monthDate, int? callerUserId)
         => WorkflowSqlErrors.MapAsync(() => _repo.GetMonthAsync(branchId, monthDate, callerUserId));
 
-    public Task<RosterRederiveResult> RederiveMonthAsync(int branchId, int year, int month, int? callerUserId)
-        => WorkflowSqlErrors.MapAsync(async () =>
+    /// <remarks>
+    /// Script 131: the month's roster is what the automatic placement of punches reads, so the rule runs again for the
+    /// branch-month once the days are derived (it never throws, and does nothing while the rule is off).
+    /// </remarks>
+    public async Task<RosterRederiveResult> RederiveMonthAsync(int branchId, int year, int month, int? callerUserId)
+    {
+        var result = await WorkflowSqlErrors.MapAsync(async () =>
             new RosterRederiveResult { DaysRederived = await _repo.RederiveMonthAsync(branchId, year, month, callerUserId) });
+        if (_punches is not null)
+        {
+            var first = new DateTime(year, month, 1);
+            await _punches.AfterChangeAsync(first, first.AddMonths(1).AddDays(-1), null, branchId, null,
+                $"the roster of branch {branchId} for {first:yyyy-MM} derived again");
+        }
+        return result;
+    }
 
     /* THE APPROVAL HOOK (QA3 ROS-2). Approving a roster month used to change only its status: every day processed while
        the roster was a draft kept the default day it had been judged against, and payroll readiness stayed blocked by

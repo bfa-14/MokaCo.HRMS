@@ -1,3 +1,4 @@
+using MokaCo.HRMS.Repository.Common;
 using MokaCo.HRMS.Services.Attendance;
 using MokaCo.HRMS.Services.Workflow;
 using MokaCo.HRMS.Services.Booking;
@@ -11,7 +12,11 @@ namespace MokaCo.HRMS.Api.Jobs;
 /// the day that has just ended.
 ///
 /// THE ORDER MATTERS, and it is not arbitrary:
-///   1. Process raw punches — build the day records for everyone who actually punched.
+///   0. Script 131: measure the terminals' keys first, so tonight's run reads a check-out key by what the terminal has
+///      shown over the last 60 days.
+///   1. Process raw punches — build the day records for everyone who actually punched. Then re-derive the last three
+///      days (script 131: a punch that came in late can move a day's time out back onto the day before) and sweep the
+///      placements whose punch is gone.
 ///   2. Mark absentees — the processor only sees days that HAVE punches, so somebody who never
 ///      turned up has no record at all until this runs. Without it, payroll never learns they were
 ///      missing. It must therefore run AFTER step 1, or it would write 'Absent' over people whose
@@ -35,6 +40,7 @@ public class NightlyAttendanceJob : IJob
     private readonly IEmployeeService _employees;
     private readonly IShiftService _shifts;
     private readonly IRosterRebuildService _rebuilds;
+    private readonly IPunchPlacementService _punches;
     private readonly ILogger<NightlyAttendanceJob> _logger;
 
     public NightlyAttendanceJob(
@@ -47,9 +53,11 @@ public class NightlyAttendanceJob : IJob
         IEmployeeService employees,
         IShiftService shifts,
         IRosterRebuildService rebuilds,
+        IPunchPlacementService punches,
         ILogger<NightlyAttendanceJob> logger)
     {
         _rebuilds = rebuilds;
+        _punches = punches;
         _shifts = shifts;
         _leaveYear = leaveYear;
         _employees = employees;
@@ -76,6 +84,21 @@ public class NightlyAttendanceJob : IJob
             _logger.LogError(ex, "Nightly attendance: could not bring the shifts to today's hours; the rest of the run goes on.");
         }
 
+        // Script 131: how far each terminal's check-out key can be followed, measured over the last 60 days BEFORE the
+        // processor reads tonight's punches. Its own try: without the script, or on a failure, the run goes on with the
+        // measure of the night before (the startup check already names a missing script).
+        try
+        {
+            await _punches.MeasureKeysQuietlyAsync();
+        }
+        catch (MissingScriptException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Nightly attendance: the terminals' keys could not be measured (attendance.usp_DevicePunchKeys_Measure); the last measure is used, and Devices > Measure now can redo it.");
+        }
+
         // No date: consume EVERYTHING still unprocessed, not just yesterday. If the API was down for
         // two days, a date-scoped run would silently leave the older punches behind forever.
         var processed = await _attendance.ProcessAsync(null);
@@ -87,15 +110,31 @@ public class NightlyAttendanceJob : IJob
         // Yesterday once more, now that it has ended: the hourly run built its days while it was being worked, and
         // something may have changed after its last punch - a roster month approved that afternoon (approval
         // re-derives only up to the day before), a holiday or a shift changed. The same as Daily attendance's
-        // Re-process for one day: manual days and paid periods are left alone. Its own try: a failure here must not
-        // stop the absentees below.
+        // Re-process: manual days and paid periods are left alone. With script 131 the two days before it too: whether
+        // an after-midnight punch is the time out of the day before is decided once the next day's punches are in.
+        // Without the script, yesterday alone, as before. Its own try: a failure here must not stop the absentees below.
         try
         {
-            await _attendance.ReprocessDayAsync(yesterday);
+            await _attendance.ReprocessDaysAsync(yesterday.AddDays(-2), yesterday, yesterday);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Re-processing yesterday ({Yesterday:yyyy-MM-dd}) failed; Daily attendance > Re-process can redo it.", yesterday);
+            _logger.LogError(ex, "Re-processing the days up to yesterday ({Yesterday:yyyy-MM-dd}) failed; Daily attendance > Re-process can redo it.", yesterday);
+        }
+
+        // Script 131: a placement whose raw punch was deleted counts nowhere; tonight it goes. Its own try, as above.
+        try
+        {
+            var swept = await _punches.SweepAsync();
+            if (swept > 0)
+                _logger.LogInformation("Nightly attendance: {Count} placement(s) of punches that no longer exist removed.", swept);
+        }
+        catch (MissingScriptException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Nightly attendance: the leftover punch placements could not be swept (attendance.usp_PunchPlacement_Sweep); it runs again tomorrow night.");
         }
 
         var absentees = await _attendance.MarkAbsenteesAsync(yesterday);
@@ -176,6 +215,13 @@ public class NightlyAttendanceJob : IJob
                     "Roster rebuilds: {Done} unfinished rebuild(s) finished, {Failed} failed{FirstError}.",
                     rebuilds.RunsFinished, rebuilds.RunsFailed,
                     rebuilds.FirstError is null ? string.Empty : $" (first: {rebuilds.FirstError})");
+
+            // Script 131: a rebuilt roster changes what the automatic rule reads (whose shift keeps an after-midnight punch).
+            // The runs finished here are not named, and a rebuild is of a past month: the rule again from the first day of
+            // last month to yesterday, for everybody. It never throws, and does nothing while the rule is off.
+            if (rebuilds.RunsFinished > 0)
+                await _punches.AfterChangeAsync(new DateTime(today.Year, today.Month, 1).AddMonths(-1), yesterday, null, null, null,
+                    "the roster rebuilds finished tonight");
         }
         catch (Exception ex)
         {

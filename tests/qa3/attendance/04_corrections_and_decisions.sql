@@ -60,7 +60,9 @@ END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
 IF @msg IS NULL OR @msg NOT LIKE N'%must be after the in time%'
     BEGIN SET @fails += 1; RAISERROR('04: a correction with the out time before the in time was accepted (%s).', 16, 1, @msg); END
 SET @msg = NULL;
-BEGIN TRY INSERT INTO @c EXEC attendance.usp_Correction_Create @AttendanceId = @Att2, @RequestedBy = @U, @NewLastOutUtc = '2026-09-09 03:00', @Reason = N'QA3 wrong day';
+/* script 131: a time out the next MORNING (before 12:00) is accepted on a day shift when no punch is counted there, so
+   the wrong day is the next afternoon */
+BEGIN TRY INSERT INTO @c EXEC attendance.usp_Correction_Create @AttendanceId = @Att2, @RequestedBy = @U, @NewLastOutUtc = '2026-09-09 13:00', @Reason = N'QA3 wrong day';
 END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
 IF @msg IS NULL OR @msg NOT LIKE N'%does not cross midnight%'
     BEGIN SET @fails += 1; RAISERROR('04: a next-day out time on a day shift was accepted (%s).', 16, 1, @msg); END

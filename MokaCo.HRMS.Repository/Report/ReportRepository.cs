@@ -105,14 +105,29 @@ public class ReportRepository : IReportRepository
             return (standard, days);
         });
 
-    public Task<IEnumerable<WorkedTimePunchDay>> GetWorkedTimePunchDaysAsync(DateTime from, DateTime to, int? employeeId)
-        // Script 117: measured against the shift the first punch fits (its break, its length) - script 114's procedure
-        // measured every such day as a day with no shift at all.
-        => MissingScriptException.GuardAsync(Scripts.ShiftHours117, "report.usp_Report_WorkedTime_PunchDaysByShift", async () =>
+    public async Task<IEnumerable<WorkedTimePunchDay>> GetWorkedTimePunchDaysAsync(DateTime from, DateTime to, int? employeeId)
+    {
+        // Script 131: the same days with their punches read by attendance.fn_DayPunchRoles, as the day rule reads them (a
+        // punch placed on the day before, a trusted check-out key, a repeat press set aside). The same parameters and
+        // columns; without the script, script 117's procedure as before.
+        try
+        {
+            return await PunchDaysWithAsync(Scripts.PunchPlacement131, "report.usp_Report_WorkedTime_PunchDaysRead", from, to, employeeId);
+        }
+        catch (MissingScriptException)
+        {
+            // Script 117: measured against the shift the first punch fits (its break, its length) - script 114's procedure
+            // measured every such day as a day with no shift at all.
+            return await PunchDaysWithAsync(Scripts.ShiftHours117, "report.usp_Report_WorkedTime_PunchDaysByShift", from, to, employeeId);
+        }
+    }
+
+    private Task<IEnumerable<WorkedTimePunchDay>> PunchDaysWithAsync(string script, string procedure, DateTime from, DateTime to, int? employeeId)
+        => MissingScriptException.GuardAsync(script, procedure, async () =>
         {
             using var db = _factory.Create();
             return await db.QueryAsync<WorkedTimePunchDay>(
-                "report.usp_Report_WorkedTime_PunchDaysByShift",
+                procedure,
                 new { From = from.Date, To = to.Date, EmployeeId = employeeId },
                 commandType: CommandType.StoredProcedure);
         });

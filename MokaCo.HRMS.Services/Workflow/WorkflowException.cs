@@ -161,6 +161,18 @@ public static class WorkflowSqlErrors
             || message.StartsWith("A report for this day is already waiting", StringComparison.OrdinalIgnoreCase))
             return new WorkflowException(409, message);
 
+        // Punches on the right day (131_punch_placement.sql): another branch's punches, and the states that refuse a change
+        // whatever was asked - the processor running, a day entered by hand, a correction waiting, a paid day ("Tue 10 Nov is
+        // paid: ...", with a colon: the older "This period is paid — ..." keeps its 400 here).
+        if (message.StartsWith("You can only change the punches of the branches you manage", StringComparison.OrdinalIgnoreCase)
+            || message.StartsWith("You can only see the punches of the branches you manage", StringComparison.OrdinalIgnoreCase))
+            return new WorkflowException(403, message);
+        if (message.StartsWith("Attendance is being processed", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("was entered by hand. Give it back", StringComparison.OrdinalIgnoreCase)
+            || message.StartsWith("A correction request for this day is waiting", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("is paid:", StringComparison.OrdinalIgnoreCase))
+            return new WorkflowException(409, message);
+
         // Everything else the procedures raise is a request-state or input rule, not a 500.
         return new WorkflowException(400, message);
     }

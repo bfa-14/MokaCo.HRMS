@@ -24,11 +24,14 @@ public class RosterRebuildService : IRosterRebuildService
 {
     private readonly IRosterRebuildRepository _repo;
     private readonly ILogger<RosterRebuildService>? _logger;
+    private readonly IPunchPlacementService? _punches;
 
-    public RosterRebuildService(IRosterRebuildRepository repo, ILogger<RosterRebuildService>? logger = null)
+    public RosterRebuildService(IRosterRebuildRepository repo, ILogger<RosterRebuildService>? logger = null,
+        IPunchPlacementService? punches = null)
     {
         _repo = repo;
         _logger = logger;
+        _punches = punches;
     }
 
     public const string BadMonth = "The month must look like 2026-11.";
@@ -83,9 +86,20 @@ public class RosterRebuildService : IRosterRebuildService
                 committed.RebuildId);
             return result;
         }
+        await AfterFinishAsync(committed.RebuildId, committed.FromDate, committed.ToDate, request.BranchId);
         await NameDaysToCheck(result, callerUserId);
         return result;
     }
+
+    /// <summary>
+    /// Script 131: the rebuilt roster is what the automatic placement of punches reads (whose shift keeps an after-midnight
+    /// punch), so the rule runs again for the period and the branch, once the finish has worked the month out. It never
+    /// throws and does nothing while the rule is off (<see cref="IPunchPlacementService.AfterChangeAsync"/>).
+    /// </summary>
+    private Task AfterFinishAsync(int rebuildId, DateTime from, DateTime to, int? branchId)
+        => _punches is null
+            ? Task.CompletedTask
+            : _punches.AfterChangeAsync(from, to, null, branchId, null, $"roster rebuild {rebuildId}");
 
     /// <summary>
     /// "Try again" after a commit whose finish did not complete: works the month out again (unless that was done since),
@@ -110,6 +124,7 @@ public class RosterRebuildService : IRosterRebuildService
             ExcuseLateEarly = finished.ExcuseLateEarly,
         };
         Apply(result, finished);
+        await AfterFinishAsync(finished.RebuildId, finished.FromDate, finished.ToDate, null);
         await NameDaysToCheck(result, callerUserId);
         return result;
     }

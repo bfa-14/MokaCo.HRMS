@@ -139,6 +139,7 @@ builder.Services.AddScoped<IIngestionRepository, IngestionRepository>();
 builder.Services.AddScoped<IAttendanceRepository, AttendanceRepository>();
 builder.Services.AddScoped<ICorrectionRepository, CorrectionRepository>();
 builder.Services.AddScoped<IDayReportRepository, DayReportRepository>();
+builder.Services.AddScoped<IPunchPlacementRepository, PunchPlacementRepository>();
 
 // --- DI: repositories (Report) ---
 builder.Services.AddScoped<IReportRepository, ReportRepository>();
@@ -235,6 +236,8 @@ builder.Services.AddScoped<IRosterService, RosterService>();
 builder.Services.AddScoped<IMyAttendanceService, MyAttendanceService>();
 builder.Services.AddScoped<ITeamShiftsService, TeamShiftsService>();
 builder.Services.AddScoped<IDayReportService, DayReportService>();
+// Script 131, punches on the right day; the roster services also call it after a rebuild or a month's re-derive.
+builder.Services.AddScoped<IPunchPlacementService, PunchPlacementService>();
 builder.Services.AddScoped<IAutoRosterService, AutoRosterService>();
 builder.Services.AddScoped<IRosterRebuildService, RosterRebuildService>();
 builder.Services.AddScoped<IImportService, ImportService>();
@@ -372,6 +375,10 @@ builder.Services.AddQuartz(q =>
         .ForJob(hourlyPunchProcessingJobKey)
         .WithIdentity("HourlyPunchProcessingTrigger")
         .WithCronSchedule("0 30 * * * ?"));
+
+    // Attendance (script 131): PunchAutoFrom changed on the Settings page - the days already built follow it. No schedule:
+    // the settings endpoint triggers it with the value before and after (PunchAutoFromChangedJob).
+    q.AddJob<PunchAutoFromChangedJob>(opts => opts.WithIdentity(PunchAutoFromChangedJob.Key).StoreDurably());
 
     // Bookings: every five minutes, cancel website payment holds whose clock ran out unpaid
     // (booking.usp_Booking_ExpireHolds). Tidying, not enforcement — every availability query
