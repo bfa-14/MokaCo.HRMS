@@ -26,6 +26,19 @@ public sealed class PausesWithWebsiteAttribute : Attribute;
 public sealed class GatewayReturnAttribute : Attribute;
 
 /// <summary>
+/// What an action answers INSTEAD OF 401 while the gate has never managed to read its settings — the database was
+/// down when the API started, so every origin is refused until the first read succeeds. The website's table feedback
+/// answers 503 unavailable, which opens its WhatsApp fallback, as it does when the database fails later (FB-R1-3).
+/// It lets nobody in: the action still does not run.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class WhileGateUnreadAttribute(string error, string code) : Attribute
+{
+    public string Error { get; } = error;
+    public string Code { get; } = code;
+}
+
+/// <summary>
 /// Decides whether a caller may talk to the public booking API at all, before any action runs —
 /// IN THIS ORDER (an action marked <see cref="GatewayReturnAttribute"/> skips all of it):
 ///   1. BookingWebsiteEnabled = '0' and the action <see cref="PausesWithWebsiteAttribute"/> →
@@ -37,7 +50,9 @@ public sealed class GatewayReturnAttribute : Attribute;
 ///   3. X-Booking-Key equals BookingApiKey, and the setting is NOT EMPTY → allowed. Servers and
 ///      curl send no Origin; this is their door. An empty key disables the door.
 ///   4. Otherwise 401 { error: "Not allowed.", code: "unauthorized" } — ONE answer for every
-///      refusal, so a caller is not told which half of the door to keep working on.
+///      refusal, so a caller is not told which half of the door to keep working on. Except while the
+///      settings have never been read: an action marked <see cref="WhileGateUnreadAttribute"/> gets its
+///      own 503 (nobody can be allowed then, whoever asks).
 /// </summary>
 public sealed class PublicBookingAccessAttribute : ActionFilterAttribute
 {
@@ -72,7 +87,10 @@ public sealed class PublicBookingAccessAttribute : ActionFilterAttribute
             return;
         }
 
-        context.Result = Refusal(StatusCodes.Status401Unauthorized, "Not allowed.", "unauthorized");
+        context.Result = !snapshot.Loaded
+                         && context.ActionDescriptor.EndpointMetadata.OfType<WhileGateUnreadAttribute>().FirstOrDefault() is { } unread
+            ? Refusal(StatusCodes.Status503ServiceUnavailable, unread.Error, unread.Code)
+            : Refusal(StatusCodes.Status401Unauthorized, "Not allowed.", "unauthorized");
     }
 
     private static ObjectResult Refusal(int status, string error, string code)

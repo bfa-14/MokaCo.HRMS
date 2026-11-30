@@ -169,6 +169,7 @@ builder.Services.AddScoped<IPayrollRepository, PayrollRepository>();
 builder.Services.AddScoped<IRoomRepository, RoomRepository>();
 builder.Services.AddScoped<IBookingRepository, BookingRepository>();
 builder.Services.AddScoped<IOnlineDepositRepository, OnlineDepositRepository>();
+builder.Services.AddScoped<IWebsiteFeedbackRepository, WebsiteFeedbackRepository>();
 
 // --- DI: services (Security) ---
 builder.Services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
@@ -347,6 +348,13 @@ builder.Services.AddScoped<IOnlineDepositService>(services => new OnlineDepositS
 builder.Services.AddScoped<IGatewayAdminService, GatewayAdminService>();
 builder.Services.AddScoped<IPaymentDeskService, PaymentDeskService>();
 
+// TABLE FEEDBACK FROM THE WEBSITE (script 132, POST /api/public/feedback). The guest's address is counted for the day limit
+// only as a keyed hash, with a key derived from this server's signing key (never the address itself). The server facts say
+// whether this is production: elsewhere the owner's mail says "[TEST] " (and MailGuard keeps it to the test recipients).
+builder.Services.AddSingleton(new FeedbackIpHasher(jwtOptions.SecretKey));
+builder.Services.AddSingleton(new FeedbackServerFacts(builder.Environment.IsProduction()));
+builder.Services.AddScoped<IWebsiteFeedbackService, WebsiteFeedbackService>();
+
 // --- Scheduled jobs (Quartz.NET, in-memory RAMJobStore — no DB job store) ---
 builder.Services.AddQuartz(q =>
 {
@@ -464,6 +472,8 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 //     authentication scheme, so the fallback would demand a JWT the device does not have;
 //   - GateController ([AllowAnonymous] on the class) — the Google sign-in gate is in front of the HRMS
 //     login, and nginx's per-request check carries no token;
+//   - PublicBookingController and PublicFeedbackController ([AllowAnonymous] on the class) — the website's
+//     guests, admitted by their origin or the server key (PublicBookingAccess) and rate-limited;
 //   - the Development-only OpenAPI/Scalar endpoints.
 builder.Services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
 // A signed-in caller refused by [HasPermission] reads which permission is missing ({ error }), not an empty 403.
@@ -477,7 +487,7 @@ builder.Services.AddAuthorization(options =>
 
 // --- Rate limiting: the endpoints a caller reaches without a token ---
 //
-// Per endpoint, by [EnableRateLimiting]: the fingerprint terminals' /iclock, the public booking API,
+// Per endpoint, by [EnableRateLimiting]: the fingerprint terminals' /iclock, the public booking API, the website's feedback,
 // the Google gate's sign-in, and sign-in and refresh themselves (QA3 SEC-6). Everything else in the
 // API is protected by having to log in first, and a limiter there would only ever punish real users.
 // Every limit counts the CLIENT ADDRESS, which behind nginx is X-Forwarded-For — believable since
@@ -514,6 +524,13 @@ builder.Services.AddRateLimiter(options =>
         if (path.StartsWithSegments("/api/public/booking") || path.StartsWithSegments("/api/gate"))
             http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
 
+        // The website's feedback form shows the "error" of a refusal verbatim: { error, code: "rate_limited" }, Retry-After 60.
+        if (path.StartsWithSegments(PublicFeedbackController.Path))
+        {
+            await PublicFeedbackController.WriteTooFastAsync(http, cancellationToken);
+            return;
+        }
+
         // The sign-in page shows the "error" of a refusal: a sentence, not an empty 429 (QA3 SEC-6).
         if (path.StartsWithSegments("/api/auth"))
         {
@@ -546,6 +563,16 @@ builder.Services.AddRateLimiter(options =>
         }));
 
     options.AddPolicy(PublicBookingController.WriteRateLimitPolicy, context =>
+        RateLimitPartition.GetFixedWindowLimiter(ClientPartition(context), _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 5,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
+
+    // The website's table feedback (POST api/public/feedback): a guest answers once, so five in a minute from one address is
+    // already a script. The day limit (20 in 24 hours) is the database's, counted from the stored rows.
+    options.AddPolicy(PublicFeedbackController.RateLimitPolicy, context =>
         RateLimitPartition.GetFixedWindowLimiter(ClientPartition(context), _ => new FixedWindowRateLimiterOptions
         {
             PermitLimit = 5,
@@ -655,12 +682,22 @@ builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 
 // THE PUBLIC BOOKING API ANSWERS EVERY REFUSAL AS { error, code }, model-binding failures included.
 // [ApiController] would otherwise answer a malformed body with a ProblemDetails document the website
-// cannot read a sentence out of. Scoped to that path: every other controller keeps the default.
+// cannot read a sentence out of. Scoped to that path: every other controller keeps the default. The website's feedback,
+// api/public/feedback, reads its body itself (PublicFeedbackController); a form the binder still tries to read before it
+// (multipart without a boundary) gets the feedback's own unreadable-body answer here.
 builder.Services.Configure<ApiBehaviorOptions>(options =>
 {
     var frameworkDefault = options.InvalidModelStateResponseFactory;
     options.InvalidModelStateResponseFactory = context =>
     {
+        if (context.HttpContext.Request.Path.StartsWithSegments(PublicFeedbackController.Path))
+            return new BadRequestObjectResult(new
+            {
+                error = WebsiteFeedbackRules.UnreadableSentence,
+                code = WebsiteFeedbackRules.InvalidInput,
+                field = (string?)null,
+            });
+
         if (!context.HttpContext.Request.Path.StartsWithSegments("/api/public/booking"))
             return frameworkDefault(context);
 

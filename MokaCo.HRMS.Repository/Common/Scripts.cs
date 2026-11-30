@@ -114,6 +114,14 @@ public static class Scripts
     public const string PunchPlacement131 = "docs/131_punch_placement.sql";
 
     /// <summary>
+    /// Table feedback from the website (the QR card's "How was your visit?"): booking.WEBSITE_FEEDBACK, the day limit per
+    /// address hash, the mail queued to the setting FeedbackEmailTo through the bookings mailbox, the staff list and its
+    /// permission FEEDBACK_VIEW. Without it POST /api/public/feedback answers 503 unavailable (the website then offers
+    /// WhatsApp) and the staff list 503.
+    /// </summary>
+    public const string WebsiteFeedback132 = "docs/132_website_feedback.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -197,5 +205,8 @@ public static class Scripts
         // at its guard now) or an older script that puts back an old body shows 131 as missing again. Without 131 the API
         // processes punches through production's usp_Attendance_ProcessRawLogs, as before.
         new(PunchPlacement131, "attendance.usp_PunchCheck_Decide"),
+        // The last procedure the script creates, and only objects of its own (it edits nothing production has): a run that
+        // stopped half-way, or a database whose names it refused (its OWNER CHECK line, nothing applied), reads as missing.
+        new(WebsiteFeedback132, "booking.usp_WebsiteFeedback_Add"),
     ];
 }

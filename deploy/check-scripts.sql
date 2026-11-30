@@ -149,7 +149,12 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND CHARINDEX(N'script 131 (punch placement)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_RosterRebuild_AttributionGaps')), N'')) > 0
                                                        AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_AttAnomaly_Type'
                                                                      AND parent_object_id = OBJECT_ID('attendance.ATTENDANCE_ANOMALY') AND definition LIKE N'%''PunchCheck''%'), 1, 0),
-       N'usp_PunchCheck_Decide; script 131 in fn_AttributedWorkDate, ComputeDay, SyncAnomalies, Anomaly_Decide, Correction_Create, DayReport_Create (2nd), rebuild Plan, AttributionGaps; PunchCheck in CK');
+       N'usp_PunchCheck_Decide; script 131 in fn_AttributedWorkDate, ComputeDay, SyncAnomalies, Anomaly_Decide, Correction_Create, DayReport_Create (2nd), rebuild Plan, AttributionGaps; PunchCheck in CK'),
+ (132, N'132_website_feedback.sql',                IIF(OBJECT_ID('booking.usp_WebsiteFeedback_Add') IS NOT NULL
+                                                       AND OBJECT_ID('booking.usp_WebsiteFeedback_GetList') IS NOT NULL
+                                                       AND COL_LENGTH('booking.WEBSITE_FEEDBACK', 'IpHash') IS NOT NULL
+                                                       AND EXISTS (SELECT 1 FROM security.PERMISSION WHERE Code = 'FEEDBACK_VIEW'), 1, 0),
+       N'booking.usp_WebsiteFeedback_Add, _GetList, WEBSITE_FEEDBACK.IpHash, permission FEEDBACK_VIEW');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

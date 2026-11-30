@@ -29,7 +29,7 @@ public class PublicBookingAccessTests
         ApiKey: "");
 
     private static async Task<(int? Status, string? Code, bool Reached)> Run(
-        PublicBookingSnapshot snapshot, string? origin = null, string? key = null, bool pauses = false)
+        PublicBookingSnapshot snapshot, string? origin = null, string? key = null, bool pauses = false, object? marker = null)
     {
         var services = new ServiceCollection().AddSingleton<IPublicBookingGate>(new StubGate(snapshot)).BuildServiceProvider();
         var http = new DefaultHttpContext { RequestServices = services };
@@ -38,7 +38,7 @@ public class PublicBookingAccessTests
 
         var descriptor = new ControllerActionDescriptor
         {
-            EndpointMetadata = pauses ? [new PausesWithWebsiteAttribute()] : [],
+            EndpointMetadata = new[] { pauses ? new PausesWithWebsiteAttribute() : null, marker }.OfType<object>().ToList(),
         };
         var actionContext = new ActionContext(http, new RouteData(), descriptor, new ModelStateDictionary());
         var context = new ActionExecutingContext(actionContext, [], new Dictionary<string, object?>(), controller: new object());
@@ -119,6 +119,34 @@ public class PublicBookingAccessTests
         var paused = Open with { WebsiteEnabled = false };
         Assert.True((await Run(paused, origin: "http://localhost:4321")).Reached);
         Assert.Equal(401, (await Run(paused)).Status);
+    }
+
+    /* Script 132 (FB-R1-3): the database was down when the API started, so the gate has never read its settings and
+       refuses every origin. The website's feedback says 503 unavailable then (its WhatsApp fallback), not 401. */
+    [Fact]
+    public async Task Never_read_settings_answer_an_actions_own_503_and_still_let_nobody_in()
+    {
+        var unread = new WhileGateUnreadAttribute("Sorry, we could not send your feedback right now.", "unavailable");
+        Assert.False(PublicBookingSnapshot.Closed.Loaded);
+
+        var (status, code, reached) = await Run(PublicBookingSnapshot.Closed, origin: "https://mokanco.com.lb", marker: unread);
+        Assert.False(reached);
+        Assert.Equal(503, status);
+        Assert.Equal("unavailable", code);
+        Assert.Equal(503, (await Run(PublicBookingSnapshot.Closed, key: "anything", marker: unread)).Status);
+
+        // The booking API's actions keep their answers: 401, and "paused" for quote and create.
+        Assert.Equal(401, (await Run(PublicBookingSnapshot.Closed, origin: "https://mokanco.com.lb")).Status);
+        Assert.Equal("paused", (await Run(PublicBookingSnapshot.Closed, origin: "https://mokanco.com.lb", pauses: true)).Code);
+    }
+
+    [Fact]
+    public async Task Once_read_the_marked_action_refuses_a_stranger_with_401_as_before()
+    {
+        var unread = new WhileGateUnreadAttribute("Sorry, we could not send your feedback right now.", "unavailable");
+        Assert.True(Open.Loaded);
+        Assert.Equal(401, (await Run(Open, origin: "https://evil.example", marker: unread)).Status);
+        Assert.True((await Run(Open, origin: "https://mokanco.com.lb", marker: unread)).Reached);
     }
 
     [Fact]

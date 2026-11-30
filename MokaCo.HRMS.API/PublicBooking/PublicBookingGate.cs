@@ -14,7 +14,14 @@ namespace MokaCo.HRMS.Api.PublicBooking;
 public sealed record PublicBookingSnapshot(bool WebsiteEnabled, string[] Origins, string ApiKey)
 {
     /// <summary>Refuse everything — what the gate answers until a read succeeds. An allowlist nobody has managed to load should permit nothing.</summary>
-    public static readonly PublicBookingSnapshot Closed = new(WebsiteEnabled: false, Origins: [], ApiKey: string.Empty);
+    public static readonly PublicBookingSnapshot Closed = new(WebsiteEnabled: false, Origins: [], ApiKey: string.Empty) { Loaded = false };
+
+    /// <summary>
+    /// False only for <see cref="Closed"/> before the first successful read (the database was down when the API started):
+    /// the refusals then come from not knowing the settings, not from the caller. An action marked
+    /// <see cref="WhileGateUnreadAttribute"/> says so instead of 401.
+    /// </summary>
+    public bool Loaded { get; init; } = true;
 
     /// <summary>
     /// ORDINAL, CASE-INSENSITIVE, EXACT. An origin is a scheme, a host and a port and nothing else,
