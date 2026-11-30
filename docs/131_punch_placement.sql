@@ -31,7 +31,8 @@
      HR tools                            place / keep / read as / set aside / take back a punch, with a preview of both
                                          days and "the same for the following days"; give a manual day back to the
                                          machine; decide a check. A time out the next morning is accepted by a
-                                         correction and a day report when no punch is counted there.
+                                         correction when no punch is counted there, and by an employee's day report
+                                         as it is (HR places such a punch before accepting it).
      usp_Attendance_ProcessPunches       the API's processor: production's usp_Attendance_ProcessRawLogs, unchanged,
                                          wrapped (the rule first, the changed days and the day after re-derived).
 
@@ -309,25 +310,14 @@ INSERT INTO @blocks (Seq, Name, Anchor, Marker, Block) VALUES
      N'    END')),
  (4, N'attendance.usp_DayReport_Create',
      N'DECLARE @LastDay DATE = CASE WHEN @Overnight = 1 THEN DATEADD(DAY, 1, @WorkDate) ELSE @WorkDate END;',
-     N'script 131 (out the next morning)',
+     N'script 131 (report: out the next morning)',
      CONCAT(@nl,
-     N'    /* script 131 (out the next morning): a time out the next morning (before 12:00) is accepted for a day whose shift does', @nl,
-     N'       not cross midnight, or that has no roster row, when no punch at or before it is counted on the next day; a punch', @nl,
-     N'       counted there is placed on this day instead (Daily attendance, the day, Punches) */', @nl,
+     N'    /* script 131 (report: out the next morning): a time out the next morning (before 12:00) is accepted for a day whose', @nl,
+     N'       shift does not cross midnight, or that has no roster row. The employee''s report goes to HR as it is: a punch counted', @nl,
+     N'       on the next day is HR''s to place on this day before accepting it (the correction refuses that time until then) */', @nl,
      N'    IF @Overnight = 0 AND @ClaimedOut IS NOT NULL AND CAST(@ClaimedOut AS DATE) = DATEADD(DAY, 1, @WorkDate)', @nl,
      N'       AND CAST(@ClaimedOut AS TIME) < ''12:00'' AND (@ClaimedIn IS NULL OR CAST(@ClaimedIn AS DATE) = @WorkDate)', @nl,
-     N'    BEGIN', @nl,
-     N'        DECLARE @s131Counted DATETIME2 = (SELECT MIN(k.PunchTimeUtc) FROM attendance.fn_DayPunchRoles(@EmployeeId, DATEADD(DAY, 1, @WorkDate)) k', @nl,
-     N'                                          WHERE CAST(k.PunchTimeUtc AS DATE) = DATEADD(DAY, 1, @WorkDate) AND k.PunchTimeUtc <= @ClaimedOut);', @nl,
-     N'        IF @s131Counted IS NOT NULL', @nl,
-     N'        BEGIN', @nl,
-     N'            DECLARE @s131Msg NVARCHAR(400) = CONCAT(FORMAT(@s131Counted, ''HH:mm'', ''en-US''), N'' on '', FORMAT(@s131Counted, ''d MMM'', ''en-US''),', @nl,
-     N'                N'' is counted on '', FORMAT(@s131Counted, ''d MMM'', ''en-US''), N'': make that punch the time out of '', FORMAT(@WorkDate, ''d MMM'', ''en-US''),', @nl,
-     N'                N'' instead (Daily attendance, the day, Punches).'');', @nl,
-     N'            RAISERROR(''%s'', 16, 1, @s131Msg); RETURN 1;', @nl,
-     N'        END', @nl,
-     N'        SET @LastDay = DATEADD(DAY, 1, @WorkDate);', @nl,
-     N'    END')),
+     N'        SET @LastDay = DATEADD(DAY, 1, @WorkDate);')),
  (5, N'attendance.fn_RosterRebuild_Plan',
      N'ON x.EmployeeId = p.EmployeeId AND x.RawLogId = p.RawLogId AND x.T = p.T;',
      N'script 131 (punch placement)',
@@ -348,17 +338,59 @@ INSERT INTO @blocks (Seq, Name, Anchor, Marker, Block) VALUES
      N'    FROM @p p', @nl,
      N'    JOIN attendance.PUNCH_PLACEMENT pp ON pp.EmployeeId = p.EmployeeId AND pp.PunchTimeUtc = p.T AND pp.[Role] = ''SKIP'';'));
 
+/* block 4 replaces the earlier block of this script (its first text, on a database that already holds it): that block,
+   found exactly once in the code, is what the new one takes the place of - the anchor stays where it was */
+DECLARE @earlier TABLE (Seq INT PRIMARY KEY, Marker NVARCHAR(80), Block NVARCHAR(MAX));
+INSERT INTO @earlier (Seq, Marker, Block) VALUES
+ (4, N'script 131 (out the next morning)',
+     CONCAT(@nl,
+     N'    /* script 131 (out the next morning): a time out the next morning (before 12:00) is accepted for a day whose shift does', @nl,
+     N'       not cross midnight, or that has no roster row, when no punch at or before it is counted on the next day; a punch', @nl,
+     N'       counted there is placed on this day instead (Daily attendance, the day, Punches) */', @nl,
+     N'    IF @Overnight = 0 AND @ClaimedOut IS NOT NULL AND CAST(@ClaimedOut AS DATE) = DATEADD(DAY, 1, @WorkDate)', @nl,
+     N'       AND CAST(@ClaimedOut AS TIME) < ''12:00'' AND (@ClaimedIn IS NULL OR CAST(@ClaimedIn AS DATE) = @WorkDate)', @nl,
+     N'    BEGIN', @nl,
+     N'        DECLARE @s131Counted DATETIME2 = (SELECT MIN(k.PunchTimeUtc) FROM attendance.fn_DayPunchRoles(@EmployeeId, DATEADD(DAY, 1, @WorkDate)) k', @nl,
+     N'                                          WHERE CAST(k.PunchTimeUtc AS DATE) = DATEADD(DAY, 1, @WorkDate) AND k.PunchTimeUtc <= @ClaimedOut);', @nl,
+     N'        IF @s131Counted IS NOT NULL', @nl,
+     N'        BEGIN', @nl,
+     N'            DECLARE @s131Msg NVARCHAR(400) = CONCAT(FORMAT(@s131Counted, ''HH:mm'', ''en-US''), N'' on '', FORMAT(@s131Counted, ''d MMM'', ''en-US''),', @nl,
+     N'                N'' is counted on '', FORMAT(@s131Counted, ''d MMM'', ''en-US''), N'': make that punch the time out of '', FORMAT(@WorkDate, ''d MMM'', ''en-US''),', @nl,
+     N'                N'' instead (Daily attendance, the day, Punches).'');', @nl,
+     N'            RAISERROR(''%s'', 16, 1, @s131Msg); RETURN 1;', @nl,
+     N'        END', @nl,
+     N'        SET @LastDay = DATEADD(DAY, 1, @WorkDate);', @nl,
+     N'    END'));
+DECLARE @OldMarker NVARCHAR(80), @OldBlock NVARCHAR(MAX), @OldAt INT;
+
 DECLARE b_cur CURSOR LOCAL STATIC FOR SELECT Seq, Name, Anchor, Marker, Block FROM @blocks ORDER BY Seq;
 OPEN b_cur; FETCH NEXT FROM b_cur INTO @Seq, @Name, @Anchor, @Marker, @Block;
 WHILE @@FETCH_STATUS = 0
 BEGIN
     SET @Def = OBJECT_DEFINITION(OBJECT_ID(@Name));
-    SELECT @Count = 0, @At = 0;
-    IF @Def IS NOT NULL AND CHARINDEX(@Marker, @Def) = 0
+    SELECT @Count = 0, @At = 0, @OldMarker = NULL, @OldBlock = NULL, @OldAt = 0;
+    SELECT @OldMarker = Marker, @OldBlock = Block FROM @earlier WHERE Seq = @Seq;
+    IF @Def IS NOT NULL AND CHARINDEX(@Marker, @Def) = 0 AND @OldMarker IS NOT NULL AND CHARINDEX(@OldMarker, @Def) > 0
+    BEGIN
+        /* the earlier block is there: found exactly once after the anchor, it is replaced (a copy anywhere else, or an
+           edited one, is an OWNER CHECK) */
+        EXEC #s131_find @Def = @Def, @Anchor = @Anchor, @Count = @Count OUTPUT, @At = @At OUTPUT;
+        SET @OldAt = CASE WHEN @Count = 1 AND SUBSTRING(@Def, @At + DATALENGTH(@Anchor) / 2, DATALENGTH(@OldBlock) / 2) = @OldBlock
+                               AND (DATALENGTH(@Def) - DATALENGTH(REPLACE(@Def, @OldBlock, N''))) = DATALENGTH(@OldBlock)
+                          THEN @At + DATALENGTH(@Anchor) / 2 ELSE 0 END;
+        IF @OldAt = 0 SET @Count = 0;
+    END
+    ELSE IF @Def IS NOT NULL AND CHARINDEX(@Marker, @Def) = 0
         EXEC #s131_find @Def = @Def, @Anchor = @Anchor, @Count = @Count OUTPUT, @At = @At OUTPUT;
     SET @Head = CASE WHEN @Def IS NULL THEN 0 ELSE security.fn_FullAccess_HeaderAt(@Def, @Name) END;
     IF @Def IS NOT NULL AND CHARINDEX(@Marker, @Def) > 0
         INSERT INTO #s131_edit (Seq, Name, Marker, NewText) VALUES (@Seq, @Name, @Marker, NULL);
+    ELSE IF @OldAt > 0 AND @Head > 0
+    BEGIN
+        SET @Def = STUFF(@Def, @OldAt, DATALENGTH(@OldBlock) / 2, @Block);
+        SET @Def = STUFF(@Def, @Head, 6, N'ALTER');
+        INSERT INTO #s131_edit (Seq, Name, Marker, NewText) VALUES (@Seq, @Name, @Marker, @Def);
+    END
     ELSE IF @Def IS NULL OR @Count <> 1 OR @Head = 0
         INSERT INTO #s131_owner (Line) VALUES (CONCAT(N'OWNER CHECK (131): ', @Name,
             CASE WHEN @Def IS NULL THEN N' does not exist here'
@@ -378,13 +410,15 @@ CLOSE b_cur; DEALLOCATE b_cur;
 
 /* ---- 1c. the two redefined procedures, recognised by the SHA-256 of their text (carriage returns left out), never by
    words in it (trap 49): the body a database with scripts 124..130 holds (before), this script's own (own131 - the
-   section 5 bodies, measured on the stand-in after this script), or the earlier text of this script that never reached
-   production (earlier131, replaced). Anything else - a later script's version too - is an OWNER CHECK. ---- */
+   section 5 bodies, measured on the stand-in after this script), or an earlier text of this script that never reached
+   production (earlier131, replaced: the first one, and the one of the first review a test server may hold). Anything
+   else - a later script's version too - is an OWNER CHECK. ---- */
 DECLARE @known TABLE (Name NVARCHAR(128), Sha VARBINARY(32));
 INSERT INTO @known (Name, Sha) VALUES
  (N'attendance.usp_Attendance_ComputeDay',    0x85BC619660C73AFDA52E93D1DD37AF0C055AA8CE173EE7ED0B06AC47FCF9876E /* before (124) */),
- (N'attendance.usp_Attendance_ComputeDay',    0xE2B5E10F397CF55D9CE8C53A1D970C6FD29FF4075FBDE92078FEDA089D216F00 /* own131 */),
+ (N'attendance.usp_Attendance_ComputeDay',    0x8DC631D5EE1CE7C9FA39A07600A235F58CF57041E6BEAA1181403369D554707B /* own131 */),
  (N'attendance.usp_Attendance_ComputeDay',    0x7507F40F6454364FD1435C8CF96F888F57FA82CE42481A08509CF730D414BE04 /* earlier131 */),
+ (N'attendance.usp_Attendance_ComputeDay',    0xE2B5E10F397CF55D9CE8C53A1D970C6FD29FF4075FBDE92078FEDA089D216F00 /* earlier131 (first review) */),
  (N'attendance.usp_Attendance_SyncAnomalies', 0x0F87FD37275CAC620465D3E28692EBB044D46359AB2734E1C35EEBE8F762D298 /* before (83) */),
  (N'attendance.usp_Attendance_SyncAnomalies', 0x11CC1EEB4BC5DEB19F4EE029683B1264574581BC912DA57770E3BA086B32BDB1 /* own131 (unchanged since the earlier text) */);
 INSERT INTO #s131_owner (Line)
@@ -740,7 +774,11 @@ GO
         punch of a rostered working day (approved month) after the shift's start, nearer its end than its start and no
         later than its end + OvernightAttributionHours (Forced 'Lone': the night or evening whose IN was forgotten);
      4. every other punch alternates around the forced ones, and backwards before the first ('Alternate'), or keeps its
-        key ('Device'). With nothing forced this is exactly (Seq - 1) % 2, the old rule. */
+        key ('Device'). With nothing forced this is exactly (Seq - 1) % 2, the old rule.
+   A trusted key that would put an OUT before the day's IN with nothing paired is followed only where it can be the day
+   before's time out (the small hours of its date, or near the end of a night - where the automatic rule moves it there);
+   anywhere else it is a check-out key pressed at arrival, which a trusted terminal still shows on a few days, and the day
+   is read again without it. */
 IF OBJECTPROPERTY(OBJECT_ID('attendance.fn_DayPunchRoles'), 'IsInlineFunction') = 1
     DROP FUNCTION attendance.fn_DayPunchRoles;
 GO
@@ -811,18 +849,47 @@ BEGIN
                                                                    WHERE SettingKey = 'OvernightAttributionHours') AS INT), 4), @E);
     END
 
-    DECLARE @F INT = (SELECT MIN(Seq) FROM @k WHERE Forced IS NOT NULL);
+    DECLARE @F INT, @Pass INT = 1;
+    DECLARE @eff TABLE (Seq INT NOT NULL PRIMARY KEY, EffType SMALLINT NOT NULL);
+    WHILE @Pass <= 2
+    BEGIN
+        SET @F = (SELECT MIN(Seq) FROM @k WHERE Forced IS NOT NULL);
+        DELETE FROM @eff;
+        INSERT INTO @eff (Seq, EffType)
+        SELECT k.Seq,
+               CAST(CASE WHEN k.Forced IS NOT NULL THEN k.Forced
+                         WHEN @Mode <> 'Alternate' THEN k.PunchType
+                         WHEN @F IS NULL THEN (k.Seq - 1) % 2
+                         WHEN k.Seq < @F THEN CASE WHEN (@F - k.Seq) % 2 = 0 THEN f.Forced ELSE 1 - f.Forced END
+                         ELSE CASE WHEN (k.Seq - l.Seq) % 2 = 0 THEN l.Forced ELSE 1 - l.Forced END END AS SMALLINT)
+        FROM @k k
+        JOIN @k f ON f.Seq = ISNULL(@F, 1)
+        OUTER APPLY (SELECT TOP (1) x.Seq, x.Forced FROM @k x WHERE x.Forced IS NOT NULL AND x.Seq <= k.Seq ORDER BY x.Seq DESC) l;
+        /* a trusted key's OUT before an IN, and no IN followed by an OUT anywhere: that key is not followed unless it can be
+           the day before's out */
+        IF @Pass = 1
+           AND EXISTS (SELECT 1 FROM @k kk JOIN @eff i ON i.Seq > kk.Seq AND i.EffType = 0 WHERE kk.Why = 'Key')
+           AND NOT EXISTS (SELECT 1 FROM @eff i JOIN @eff o ON o.Seq > i.Seq AND o.EffType = 1 WHERE i.EffType = 0)
+        BEGIN
+            DECLARE @Cut TIME = attendance.fn_PunchCutoff(@WorkDate), @NightOut INT = (SELECT NightOutWindow FROM attendance.fn_PunchConst());
+            UPDATE kk SET Forced = NULL, Why = NULL
+            FROM @k kk
+            WHERE kk.Why = 'Key'
+              AND EXISTS (SELECT 1 FROM @eff i WHERE i.Seq > kk.Seq AND i.EffType = 0)
+              AND NOT (CAST(kk.PunchTimeUtc AS DATE) = @WorkDate AND CAST(kk.PunchTimeUtc AS TIME) < @Cut)
+              AND NOT EXISTS (SELECT 1 FROM attendance.SHIFT s
+                              CROSS APPLY attendance.fn_ShiftHoursOn(s.ShiftId, CAST(kk.PunchTimeUtc AS DATE)) h
+                              WHERE s.IsActive = 1 AND h.CrossesMidnight = 1
+                                AND ABS(DATEDIFF(MINUTE, DATEADD(MINUTE, DATEDIFF(MINUTE, 0, h.EndTime), CAST(CAST(kk.PunchTimeUtc AS DATE) AS DATETIME2)),
+                                                 kk.PunchTimeUtc)) <= @NightOut);
+            SET @Pass = CASE WHEN @@ROWCOUNT > 0 THEN 2 ELSE 3 END;
+        END
+        ELSE SET @Pass = 3;
+    END
     INSERT INTO @out (Seq, RawLogId, PunchTimeUtc, PunchType, [Source], DeviceId, EffType, Forced)
-    SELECT k.Seq, k.RawLogId, k.PunchTimeUtc, k.PunchType, k.[Source], k.DeviceId,
-           CAST(CASE WHEN k.Forced IS NOT NULL THEN k.Forced
-                     WHEN @Mode <> 'Alternate' THEN k.PunchType
-                     WHEN @F IS NULL THEN (k.Seq - 1) % 2
-                     WHEN k.Seq < @F THEN CASE WHEN (@F - k.Seq) % 2 = 0 THEN f.Forced ELSE 1 - f.Forced END
-                     ELSE CASE WHEN (k.Seq - l.Seq) % 2 = 0 THEN l.Forced ELSE 1 - l.Forced END END AS SMALLINT),
-           k.Why
+    SELECT k.Seq, k.RawLogId, k.PunchTimeUtc, k.PunchType, k.[Source], k.DeviceId, e.EffType, k.Why
     FROM @k k
-    JOIN @k f ON f.Seq = ISNULL(@F, 1)
-    OUTER APPLY (SELECT TOP (1) x.Seq, x.Forced FROM @k x WHERE x.Forced IS NOT NULL AND x.Seq <= k.Seq ORDER BY x.Seq DESC) l;
+    JOIN @eff e ON e.Seq = k.Seq;
     RETURN;
 END;
 GO
@@ -1241,9 +1308,15 @@ BEGIN
 
     /* script 131 (punch placement): a day whose IN is missing (its punches start with an OUT) is measured from the
        rostered shift's start while the missing punch waits - no lateness, no silent deduction, and its overtime is 0
-       (below); with no shift there is nothing to measure (worked 0) */
-    DECLARE @s131RuleIn DATETIME2 = CASE WHEN @s131Reads = 1 AND @FirstIn IS NULL AND @LastOut IS NOT NULL AND @ShiftStartUtc IS NOT NULL
+       (below); with no shift there is nothing to measure (worked 0). A day whose only OUT comes before its only IN,
+       nothing paired (a placed role the punches do not bear out), measures nothing either - no lateness, no early
+       departure, nothing worked - and waits as a missing punch. */
+    DECLARE @s131Inverted BIT = CASE WHEN @s131Reads = 1 AND @Pairs = 0 AND @FirstIn IS NOT NULL AND @LastOut IS NOT NULL
+                                          AND @LastOut < @FirstIn THEN 1 ELSE 0 END;
+    DECLARE @s131RuleIn DATETIME2 = CASE WHEN @s131Inverted = 1 THEN NULL
+                                         WHEN @s131Reads = 1 AND @FirstIn IS NULL AND @LastOut IS NOT NULL AND @ShiftStartUtc IS NOT NULL
                                               AND @ShiftStartUtc < @LastOut THEN @ShiftStartUtc ELSE @FirstIn END;
+    DECLARE @s131RuleOut DATETIME2 = CASE WHEN @s131Inverted = 1 THEN NULL ELSE @LastOut END;
     /* ---- the rule ---- */
     DECLARE @r TABLE ([Status] VARCHAR(20), LateMinutes INT, LateDeductMinutes INT, EarlyExitMinutes INT, MidDayGapMinutes INT,
                       ExitActualMinutes INT, ExitApprovedMinutes INT, ExitVarianceMinutes INT, OvertimeMinutes INT, WorkedMinutes INT,
@@ -1255,7 +1328,7 @@ BEGIN
            CoveredMinutes, DayFraction, IsFullDay, ShortfallMinutes, BreakApplied, StandardMinutes, EarlyDeductMinutes,
            PermEdgeMinutes, PermGapMinutes
     FROM attendance.fn_AttendanceDayRule(@ShiftStartUtc, @ShiftEndUtc, @Break, @Tolerance, @Standard,
-                                         @s131RuleIn, @LastOut, @Gap, @Approved, @Disposition, @OtApproved,     -- script 131
+                                         @s131RuleIn, @s131RuleOut, @Gap, @Approved, @Disposition, @OtApproved, -- script 131
                                          @LateDecision, @EarlyDecision, @FullDayThreshold, @IsRest, @OnLeave, @Holiday,
                                          @PermLate, @PermEarly, @DstExtra);
 
@@ -1275,14 +1348,16 @@ BEGIN
                       ShortfallMinutes = CASE WHEN DayFraction >= 1 THEN 0 ELSE ShortfallMinutes END;
     END
 
-    /* script 131 (punch placement): punches with no IN (a punch read as the day's OUT whose IN was forgotten) are a day
-       at work with a missing punch, never 'Absent', and nothing is measured as overtime */
-    IF @s131Reads = 1 AND @HasPunches = 1 AND @FirstIn IS NULL AND @LastOut IS NOT NULL
+    /* script 131 (punch placement): punches with no IN (a punch read as the day's OUT whose IN was forgotten), or with
+       nothing paired the right way round, are a day at work with a missing punch, never 'Absent', and nothing is
+       measured as overtime */
+    IF @s131Reads = 1 AND @HasPunches = 1 AND (@FirstIn IS NULL OR @s131Inverted = 1) AND @LastOut IS NOT NULL
         UPDATE @r SET [Status] = CASE WHEN [Status] = 'Absent' THEN 'Present' ELSE [Status] END, OvertimeMinutes = 0;
 
     /* script 131 (punch check): from PunchAutoFrom, a day whose punches need a person -
          LongDay    a pair longer than the day's span (@s131Span: the rostered shift, else the shift the first punch fits,
-                    else the longest active shift) + PunchLongDayHours, with no approved overtime request;
+                    else the longest active shift) + PunchLongDayHours + the overtime approved for the day (none on a
+                    public holiday: overtime is not paid there, the holiday premium follows the worked minutes);
          OffShift   an approved working roster day whose pairs (120 minutes or more) cover less than half the shift;
          DayBefore  its first punch, on its own date and before the cutoff, not placed by HR, may be the time out of the
                     day before: that day has no punch, or ends on an IN at most 20 h before it, or no active shift starts
@@ -1298,7 +1373,7 @@ BEGIN
         DECLARE @s131Hours INT = ISNULL(TRY_CAST((SELECT SettingValue FROM core.SETTING WHERE SettingKey = 'PunchLongDayHours') AS INT), 4);
         DECLARE @s131Max INT = (SELECT MaxStretch FROM attendance.fn_PunchConst());
         SET @s131SpanUsed = COALESCE(@s131Span, attendance.fn_PunchLimit(@WorkDate) - 60 * @s131Hours);
-        IF EXISTS (SELECT 1 FROM @ivl WHERE [Minutes] > @s131SpanUsed + 60 * @s131Hours) AND @OtApproved = 0
+        IF EXISTS (SELECT 1 FROM @ivl WHERE [Minutes] > @s131SpanUsed + 60 * @s131Hours + CASE WHEN @Holiday = 1 THEN 0 ELSE @OtApproved END)
             SET @s131Reasons = 'LongDay';
         IF @ShiftStartUtc IS NOT NULL AND @IsRest = 0 AND @OnLeave = 0 AND @Holiday = 0 AND @Pairs > 0 AND @Gross >= 120
            AND 2 * ISNULL((SELECT SUM(CASE WHEN o.e > o.s THEN DATEDIFF(MINUTE, o.s, o.e) ELSE 0 END)
@@ -1774,8 +1849,9 @@ END;
 GO
 
 /* the days a call moved punches on (its log rows: the day before each punch, its own day, the day after - the old day,
-   the new day and the day after each), plus a span of one person; each day once, in date order. No INSERT ... EXEC: the
-   days are read back from PUNCH_PLACEMENT_LOG (traps 14, 33). */
+   the new day and the day after each; only that person's when @EmployeeId is given, for a run shared by several people),
+   plus a span of one person; each day once, in date order. No INSERT ... EXEC: the days are read back from
+   PUNCH_PLACEMENT_LOG (traps 14, 33). */
 CREATE OR ALTER PROCEDURE attendance.usp_PunchPlacement_RederiveRun
     @RunId      UNIQUEIDENTIFIER,
     @EmployeeId INT  = NULL,
@@ -1794,7 +1870,7 @@ BEGIN
         SELECT DISTINCT l.EmployeeId, DATEADD(DAY, n.n, CAST(l.PunchTimeUtc AS DATE))
         FROM attendance.PUNCH_PLACEMENT_LOG l
         CROSS JOIN (VALUES (-1), (0), (1)) n(n)
-        WHERE l.RunId = @RunId;
+        WHERE l.RunId = @RunId AND (@EmployeeId IS NULL OR l.EmployeeId = @EmployeeId);
     IF @EmployeeId IS NOT NULL AND @From IS NOT NULL
     BEGIN
         DECLARE @x DATE = @From;
@@ -1849,7 +1925,9 @@ GO
    @Role NULL = keep it on @WorkDate as it comes. The checks come first and write nothing (no XACT_ABORT while refusing,
    traps 45 and 51); then, under the processor's application lock, one transaction: the give-back when asked, the
    placement (and the following days when asked), the rule for the days around them, every changed day and the day after
-   re-derived. A dry run does the same and rolls it back. Five result sets (SQL_CONTRACT 1.2). */
+   re-derived. A dry run does the same and rolls it back. Five result sets (SQL_CONTRACT 1.2). The caller must manage
+   every day the call writes: the punch's own date, the day it counts on now and the day it joins (a day given back
+   with it included); the following days stop at the first one of a branch the caller does not manage. */
 CREATE OR ALTER PROCEDURE attendance.usp_PunchPlacement_Place
     @CallerUserId     INT,
     @EmployeeId       INT,
@@ -1881,6 +1959,8 @@ BEGIN
     IF @WorkDate IS NULL OR (@WorkDate <> @Own AND @WorkDate <> DATEADD(DAY, -1, @Own))
     BEGIN RAISERROR('This punch can count only on its own day or the day before.', 16, 1); RETURN 1; END
     SET @Cur = attendance.fn_AttributedWorkDate(@EmployeeId, @T);
+    IF attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @WorkDate) = 0 OR attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @Cur) = 0
+    BEGIN RAISERROR('You can only change the punches of the branches you manage.', 16, 1); RETURN 1; END
     IF payroll.fn_IsPeriodPaid(@EmployeeId, @Cur) = 1
     BEGIN
         SET @msg = CONCAT(FORMAT(@Cur, 'ddd d MMM', 'en-US'), N' is paid: a punch cannot be taken off a paid day. Raise a payroll adjustment instead.');
@@ -1930,14 +2010,36 @@ BEGIN
         BEGIN TRAN;
         SAVE TRAN s131_place;
 
-        /* "the same for the following days": each next date's punch nearest P's time of day (for the day before: that
-           date's first punch), within 120 minutes, not placed by HR, its days open and not entered by hand; at most
-           ChainDays, stopping at the first date without one */
+        /* "the same for the following days" (DESIGN 6.1), only where the pattern can be checked - matching a time of day
+           alone would take each next day's genuine punch:
+             Out   the time out of the day before: each next date's first punch, within 120 minutes of P's time of day,
+                   whose day before has no punch or ends on an IN with no out once the punches before it in the chain are
+                   placed (tried in a savepoint rolled back at once) - a night's out again;
+             Keep  kept on its own day, for a first punch the rule placed on the day before or an open "Check the punches"
+                   (DayBefore) suggests: each next date's first punch, within 120 minutes, in the same situation.
+           Every other choice (read as an IN or an OUT, set aside, keep a punch nobody moved) has none. Not placed by HR, its
+           days open, not entered by hand and of a branch the caller manages; at most ChainDays, stopping at the first date
+           without one. */
         DECLARE @Tod INT = DATEDIFF(MINUTE, CAST(@Own AS DATETIME2), @T), @Off INT = DATEDIFF(DAY, @Own, @WorkDate),
                 @Chain INT = (SELECT ChainDays FROM attendance.fn_PunchConst()), @k INT = 1, @X DATE, @Q DATETIME2, @QRaw BIGINT,
-                @QDay DATE, @QCur DATE, @Hire DATE, @Term DATE;
+                @QDay DATE, @QCur DATE, @Hire DATE, @Term DATE, @Pattern VARCHAR(4) = NULL;
         SELECT @Hire = HireDate, @Term = TerminationDate FROM hr.EMPLOYEE WHERE EmployeeId = @EmployeeId;
-        WHILE @k <= @Chain
+        IF @Role = 'OUT' AND @Off = -1
+            SET @Pattern = 'Out';
+        ELSE IF @Role IS NULL AND @Off = 0
+                AND (EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT pp WHERE pp.EmployeeId = @EmployeeId AND pp.PunchTimeUtc = @T
+                               AND pp.[Source] = 'Auto' AND pp.WorkDate = DATEADD(DAY, -1, @Own))
+                     OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY an JOIN attendance.PUNCH_CHECK pc ON pc.AnomalyId = an.AnomalyId
+                                WHERE an.EmployeeId = @EmployeeId AND an.WorkDate = @Own AND an.[Type] = 'PunchCheck' AND an.Decision IS NULL
+                                  AND CHARINDEX('DayBefore', pc.Reasons) > 0 AND pc.SuggestPunchUtc = @T))
+            SET @Pattern = 'Keep';
+        IF @Pattern = 'Out'
+        BEGIN
+            SAVE TRAN s131_chain;
+            EXEC attendance.usp_PunchPlacement_Put @EmployeeId = @EmployeeId, @PunchTimeUtc = @T, @RawLogId = @RawLogId, @WorkDate = @WorkDate,
+                 @Role = @Role, @Reason = NULL, @ByUserId = @CallerUserId, @RunId = @RunId;
+        END
+        WHILE @Pattern IS NOT NULL AND @k <= @Chain
         BEGIN
             SET @X = DATEADD(DAY, @k, @Own);
             SELECT @Q = NULL, @QRaw = NULL;
@@ -1946,17 +2048,34 @@ BEGIN
             WHERE r.EmployeeId = @EmployeeId AND r.PunchTimeUtc >= CAST(@X AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 1, @X) AS DATETIME2)
               AND NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT s WHERE s.EmployeeId = r.EmployeeId AND s.PunchTimeUtc = r.PunchTimeUtc
                                 AND s.[Role] = 'SKIP' AND s.[Source] <> 'Auto')
-            ORDER BY CASE WHEN @Off = -1 THEN 0 ELSE ABS(DATEDIFF(MINUTE, CAST(@X AS DATETIME2), r.PunchTimeUtc) - @Tod) END, r.PunchTimeUtc, r.RawLogId;
+            ORDER BY r.PunchTimeUtc, r.RawLogId;
             IF @Q IS NULL OR ABS(DATEDIFF(MINUTE, CAST(@X AS DATETIME2), @Q) - @Tod) > 120 BREAK;
             IF EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT pp WHERE pp.EmployeeId = @EmployeeId AND pp.PunchTimeUtc = @Q AND pp.[Source] <> 'Auto') BREAK;
             SELECT @QDay = DATEADD(DAY, @Off, @X), @QCur = attendance.fn_AttributedWorkDate(@EmployeeId, @Q);
             IF payroll.fn_IsPeriodPaid(@EmployeeId, @QCur) = 1 OR payroll.fn_IsPeriodPaid(@EmployeeId, @QDay) = 1
                OR @QDay < @Hire OR @QDay > @Term
                OR EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a WHERE a.EmployeeId = @EmployeeId AND a.WorkDate IN (@QDay, @QCur) AND a.IsManual = 1)
+               OR attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @X) = 0 OR attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @QDay) = 0
+               OR attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @QCur) = 0
+                BREAK;
+            IF @Pattern = 'Out'
+               AND EXISTS (SELECT 1 FROM (SELECT TOP (1) l.EffType FROM attendance.fn_DayPunchRoles(@EmployeeId, DATEADD(DAY, -1, @X)) l
+                                          WHERE l.PunchTimeUtc <> @Q ORDER BY l.Seq DESC) z WHERE z.EffType = 1)
+                BREAK;
+            IF @Pattern = 'Keep'
+               AND NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT pp WHERE pp.EmployeeId = @EmployeeId AND pp.PunchTimeUtc = @Q
+                                 AND pp.[Source] = 'Auto' AND pp.WorkDate = DATEADD(DAY, -1, @X))
+               AND NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY an JOIN attendance.PUNCH_CHECK pc ON pc.AnomalyId = an.AnomalyId
+                               WHERE an.EmployeeId = @EmployeeId AND an.WorkDate = @X AND an.[Type] = 'PunchCheck' AND an.Decision IS NULL
+                                 AND CHARINDEX('DayBefore', pc.Reasons) > 0 AND pc.SuggestPunchUtc = @Q)
                 BREAK;
             INSERT INTO @fol (K, RawLogId, PunchTimeUtc, WorkDate) VALUES (@k, @QRaw, @Q, @QDay);
+            IF @Pattern = 'Out'
+                EXEC attendance.usp_PunchPlacement_Put @EmployeeId = @EmployeeId, @PunchTimeUtc = @Q, @RawLogId = @QRaw, @WorkDate = @QDay,
+                     @Role = @Role, @Reason = NULL, @ByUserId = @CallerUserId, @RunId = @RunId;
             SET @k += 1;
         END
+        IF @Pattern = 'Out' ROLLBACK TRAN s131_chain;
 
         /* the days: around P (and the following punches when applied), wide enough for what the rule may move */
         DECLARE @Last DATE = CASE WHEN @ApplyToFollowing = 1 AND EXISTS (SELECT 1 FROM @fol)
@@ -2049,7 +2168,13 @@ BEGIN
 END;
 GO
 
-/* ---------------------------------------------------------------- 6e. HR takes a placement back (HR's or the rule's) */
+/* ---------------------------------------------------------------- 6e. HR takes a placement back (HR's or the rule's)
+   The punch goes back to the day attendance.fn_AttributedWorkDate gives it without the placement (its own day, or the day
+   before for a rostered night crossing midnight), read under the lock with the row taken away and put back at once,
+   before anything is written. Refused, as a placement is, when either day - the one it counts on now and the one it
+   would go back to - is of a branch the caller does not manage, entered by hand (a manual day's figures were made with or
+   without this punch: taking it away would count it twice or nowhere) or paid; a refusal after the lock releases it
+   first, still without XACT_ABORT (trap 51). */
 CREATE OR ALTER PROCEDURE attendance.usp_PunchPlacement_TakeBack
     @CallerUserId INT,
     @EmployeeId   INT,
@@ -2059,7 +2184,7 @@ AS
 BEGIN
     /* script 131 */
     SET NOCOUNT ON;
-    DECLARE @msg NVARCHAR(600), @T DATETIME2, @RawEmp INT, @Own DATE, @PW DATE, @PS VARCHAR(4), @PR VARCHAR(4);
+    DECLARE @msg NVARCHAR(600), @T DATETIME2, @RawEmp INT, @Own DATE, @PW DATE, @PS VARCHAR(4), @PR VARCHAR(4), @Back DATE;
     SET @DryRun = ISNULL(@DryRun, 0);
     SELECT @T = PunchTimeUtc, @RawEmp = EmployeeId FROM attendance.RAW_DEVICE_LOG WHERE RawLogId = @RawLogId;
     IF @T IS NULL OR ISNULL(@RawEmp, -1) <> @EmployeeId
@@ -2070,9 +2195,16 @@ BEGIN
     SELECT @PW = WorkDate, @PS = [Source], @PR = [Role] FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @EmployeeId AND PunchTimeUtc = @T;
     IF @PW IS NULL
     BEGIN RAISERROR('This punch has no placement to take back.', 16, 1); RETURN 1; END
+    IF attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @PW) = 0
+    BEGIN RAISERROR('You can only change the punches of the branches you manage.', 16, 1); RETURN 1; END
     IF payroll.fn_IsPeriodPaid(@EmployeeId, @PW) = 1
     BEGIN
         SET @msg = CONCAT(FORMAT(@PW, 'ddd d MMM', 'en-US'), N' is paid: a punch cannot be taken off a paid day. Raise a payroll adjustment instead.');
+        RAISERROR('%s', 16, 1, @msg); RETURN 1;
+    END
+    IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @EmployeeId AND WorkDate = @PW AND IsManual = 1)
+    BEGIN
+        SET @msg = CONCAT(FORMAT(@PW, 'ddd d MMM', 'en-US'), N' was entered by hand. Give it back to the machine first.');
         RAISERROR('%s', 16, 1, @msg); RETURN 1;
     END
 
@@ -2081,6 +2213,27 @@ BEGIN
                                @LockOwner = 'Session', @LockTimeout = 15000;
     IF @lock < 0
     BEGIN RAISERROR('Attendance is being processed; try again in a moment.', 16, 1); RETURN 1; END
+
+    /* the day it would go back to */
+    BEGIN TRAN;
+    SAVE TRAN s131_back;
+    DELETE FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @EmployeeId AND PunchTimeUtc = @T;
+    SET @Back = attendance.fn_AttributedWorkDate(@EmployeeId, @T);
+    ROLLBACK TRAN s131_back;
+    COMMIT TRAN;
+    SET @msg = CASE WHEN @Back = @PW THEN NULL
+                    WHEN attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @Back) = 0
+                        THEN N'You can only change the punches of the branches you manage.'
+                    WHEN EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @EmployeeId AND WorkDate = @Back AND IsManual = 1)
+                        THEN CONCAT(FORMAT(@Back, 'ddd d MMM', 'en-US'), N' was entered by hand. Give it back to the machine first.')
+                    WHEN payroll.fn_IsPeriodPaid(@EmployeeId, @Back) = 1
+                        THEN CONCAT(FORMAT(@Back, 'ddd d MMM', 'en-US'), N' is paid: a punch cannot be put back on a paid day. Raise a payroll adjustment instead.')
+               END;
+    IF @msg IS NOT NULL
+    BEGIN
+        EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+        RAISERROR('%s', 16, 1, @msg); RETURN 1;
+    END
 
     SET XACT_ABORT ON;
     DECLARE @RunId UNIQUEIDENTIFIER = NEWID();
@@ -2255,7 +2408,9 @@ END;
 GO
 /* ---------------------------------------------------------------- 6g. the day drawer's Punches section */
 /* Every punch from the day before to noon of the next day: the day it counts on, how it is read and why, its
-   placement; the three days with their manual / paid / check state; the day's punch check. */
+   placement; the three days with their manual / paid / check state; the day's punch check. A caller who manages the
+   person's branch on the day but not on the day before or after (a transfer) gets that day's row without its figures
+   and none of the punches that are only that day's (neither dated nor counted on a day the caller may see). */
 CREATE OR ALTER PROCEDURE attendance.usp_PunchPlacement_GetDay
     @EmployeeId   INT,
     @WorkDate     DATE,
@@ -2277,14 +2432,16 @@ BEGIN
            CAST(ISNULL(a.IsManual, 0) AS BIT) AS IsManual,
            CASE WHEN a.IsManual = 1 THEN COALESCE(c.AtUtc, a.ProcessedUtc) END AS ManualAtUtc,
            CASE WHEN a.IsManual = 1 THEN COALESCE(ce.FullName, cu.Username) END AS ManualBy,
-           a.HrNote, payroll.fn_IsPeriodPaid(@EmployeeId, d.WorkDate) AS IsPaid,
+           a.HrNote, CAST(CASE WHEN attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, d.WorkDate) = 1
+                               THEN payroll.fn_IsPeriodPaid(@EmployeeId, d.WorkDate) ELSE 0 END AS BIT) AS IsPaid,
            CAST(CASE WHEN EXISTS (SELECT 1 FROM attendance.ATTENDANCE_CORRECTION x WHERE x.AttendanceId = a.AttendanceId AND x.ApprovalStatus = 'Pending')
                      THEN 1 ELSE 0 END AS BIT) AS PendingCorrection,
            CAST(CASE WHEN EXISTS (SELECT 1 FROM attendance.ATTENDANCE_ANOMALY an WHERE an.AttendanceId = a.AttendanceId AND an.[Type] = 'PunchCheck'
                                     AND an.Decision IS NULL) THEN 1 ELSE 0 END AS BIT) AS HasOpenCheck,
-           f.HeldMinutes
+           CASE WHEN a.AttendanceId IS NULL THEN 0 ELSE f.HeldMinutes END AS HeldMinutes
     FROM (VALUES (DATEADD(DAY, -1, @WorkDate)), (@WorkDate), (DATEADD(DAY, 1, @WorkDate))) d(WorkDate)
     LEFT JOIN attendance.ATTENDANCE_RECORD a ON a.EmployeeId = @EmployeeId AND a.WorkDate = d.WorkDate
+                                              AND attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, d.WorkDate) = 1
     /* who entered the day by hand, when the database says it: the latest approved correction, or the latest anomaly
        decided by entering its time (Correct); an entry through Edit day records no author (ManualBy NULL, ManualAtUtc the
        time the day was last saved) */
@@ -2327,6 +2484,8 @@ BEGIN
     WHERE r.EmployeeId = @EmployeeId
       AND r.PunchTimeUtc >= CAST(DATEADD(DAY, -1, @WorkDate) AS DATETIME2)
       AND r.PunchTimeUtc <  DATEADD(HOUR, 12, CAST(DATEADD(DAY, 1, @WorkDate) AS DATETIME2))
+      AND (attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, CAST(r.PunchTimeUtc AS DATE)) = 1
+           OR attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, attendance.fn_AttributedWorkDate(@EmployeeId, r.PunchTimeUtc)) = 1)
     ORDER BY r.PunchTimeUtc, r.RawLogId;
 
     SELECT c.AnomalyId, c.AttendanceId, c.EmployeeId, c.FullName, c.WorkDate, c.BranchId, c.BranchName, c.Reasons, c.HeldMinutes, c.Decision,
@@ -2352,6 +2511,7 @@ BEGIN
     BEGIN RAISERROR('Choose the first and the last day of the period (the last on or after the first).', 16, 1); RETURN 1; END
     IF attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, @To) = 0
     BEGIN RAISERROR('You can only see the punches of the branches you manage.', 16, 1); RETURN 1; END
+    /* a punch of a day the caller may not see (before a transfer) is left out */
     SELECT l.LogId, l.EmployeeId, l.PunchTimeUtc, l.RawLogId, l.[Action], l.OldWorkDate, l.NewWorkDate, l.OldRole, l.NewRole, l.[Source], l.Reason,
            l.ByUserId, COALESCE(ue.FullName, u.Username) AS ByName, l.AtUtc
     FROM attendance.PUNCH_PLACEMENT_LOG l
@@ -2359,6 +2519,7 @@ BEGIN
     OUTER APPLY (SELECT TOP (1) y.FullName FROM hr.EMPLOYEE y WHERE y.UserId = l.ByUserId AND y.IsDeleted = 0 ORDER BY y.EmployeeId) ue
     WHERE l.EmployeeId = @EmployeeId
       AND l.PunchTimeUtc >= CAST(@From AS DATETIME2) AND l.PunchTimeUtc < DATEADD(HOUR, 12, CAST(DATEADD(DAY, 1, @To) AS DATETIME2))
+      AND attendance.fn_PunchCallerMay(@CallerUserId, @EmployeeId, CAST(l.PunchTimeUtc AS DATE)) = 1
     ORDER BY l.AtUtc DESC, l.LogId DESC;
     RETURN 0;
 END;
@@ -2391,9 +2552,12 @@ GO
    the span: the rule, then every day From .. To+1 re-derived. One person at a time, each in its own transaction under
    the processor's application lock, taken again for each person: the hourly processing and the readers of the records
    wait for one person at most, never for the whole month (a real run keeps each person's work as it goes - running it
-   again gives the same). A dry run with PunchAutoFrom empty (or later than @From) runs as if it were @From, for each
-   person's own transaction only, and rolls each person back as soon as their figures are read. "Moves" lists the
-   placements the run makes or changes, not the ones that would stay as they are. */
+   again gives the same). The rule looks at From's first punch as the possible out of the day before, so that day is
+   re-derived too, with every day the run moved a punch on (and its neighbours), as every other caller of the rule does.
+   A dry run with PunchAutoFrom empty (or later than @From) runs as if it were @From, for each person's own transaction
+   only, and rolls each person back as soon as their figures are read. "Moves" lists the placements the run makes or
+   changes, and the ones it takes away (the punch back on the day it counts on without them), not the ones that would
+   stay as they are. */
 CREATE OR ALTER PROCEDURE attendance.usp_PunchPlacement_AutoRange
     @From         DATE,
     @To           DATE,
@@ -2436,7 +2600,7 @@ BEGIN
     DECLARE @RunId UNIQUEIDENTIFIER = NEWID(), @e INT, @AF DATE = DATEADD(DAY, -1, @From), @RT DATE = DATEADD(DAY, 1, @To), @tran NVARCHAR(40);
     DECLARE @before TABLE (EmployeeId INT NOT NULL, PunchTimeUtc DATETIME2 NOT NULL, WorkDate DATE NULL, PRIMARY KEY (EmployeeId, PunchTimeUtc));
     DECLARE @prior TABLE (EmployeeId INT NOT NULL, PunchTimeUtc DATETIME2 NOT NULL, WorkDate DATE NOT NULL, [Role] VARCHAR(4) NULL,
-                          PRIMARY KEY (EmployeeId, PunchTimeUtc));
+                          RawLogId BIGINT NULL, PRIMARY KEY (EmployeeId, PunchTimeUtc));
     DECLARE @moves TABLE (EmployeeId INT, RawLogId BIGINT, PunchTimeUtc DATETIME2, ToWorkDate DATE, [Role] VARCHAR(4), Reason NVARCHAR(400));
     DECLARE @days TABLE (EmployeeId INT NOT NULL, WorkDate DATE NOT NULL, PRIMARY KEY (EmployeeId, WorkDate));
     DECLARE @snap TABLE (Phase CHAR(1) NOT NULL, EmployeeId INT NOT NULL, WorkDate DATE NOT NULL, AttendanceId BIGINT NULL, [Status] VARCHAR(20) NULL,
@@ -2444,9 +2608,9 @@ BEGIN
                          HeldMinutes INT NOT NULL, Anomalies VARCHAR(200) NOT NULL, CheckReasons VARCHAR(60) NOT NULL, IsManual BIT NOT NULL,
                          IsPaid BIT NOT NULL, PRIMARY KEY (Phase, EmployeeId, WorkDate));
     INSERT INTO @days (EmployeeId, WorkDate)
-    SELECT p.EmployeeId, DATEADD(DAY, n.n, @From)
+    SELECT p.EmployeeId, DATEADD(DAY, n.n, @AF)
     FROM @people p
-    CROSS JOIN (SELECT TOP (DATEDIFF(DAY, @From, @To) + 2) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n FROM sys.all_objects) n;
+    CROSS JOIN (SELECT TOP (DATEDIFF(DAY, @AF, @To) + 2) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n FROM sys.all_objects) n;
     BEGIN TRY
         DECLARE p_cur CURSOR LOCAL STATIC FOR SELECT EmployeeId FROM @people ORDER BY EmployeeId;
         OPEN p_cur; FETCH NEXT FROM p_cur INTO @e;
@@ -2471,8 +2635,8 @@ BEGIN
             FROM attendance.RAW_DEVICE_LOG r
             WHERE r.EmployeeId = @e AND r.PunchTimeUtc >= CAST(@From AS DATETIME2) AND r.PunchTimeUtc < @T2
             GROUP BY r.EmployeeId, r.PunchTimeUtc;
-            INSERT INTO @prior (EmployeeId, PunchTimeUtc, WorkDate, [Role])
-            SELECT pp.EmployeeId, pp.PunchTimeUtc, pp.WorkDate, pp.[Role]
+            INSERT INTO @prior (EmployeeId, PunchTimeUtc, WorkDate, [Role], RawLogId)
+            SELECT pp.EmployeeId, pp.PunchTimeUtc, pp.WorkDate, pp.[Role], pp.RawLogId
             FROM attendance.PUNCH_PLACEMENT pp
             WHERE pp.EmployeeId = @e AND pp.[Source] = 'Auto' AND pp.PunchTimeUtc >= CAST(@From AS DATETIME2) AND pp.PunchTimeUtc < @T2;
             INSERT INTO @snap SELECT 'B', d.EmployeeId, d.WorkDate, f.AttendanceId, f.[Status], f.FirstInUtc, f.LastOutUtc, f.WorkedMinutes, f.OvertimeMinutes,
@@ -2481,15 +2645,24 @@ BEGIN
             WHERE d.EmployeeId = @e;
 
             EXEC attendance.usp_PunchPlacement_Auto @EmployeeId = @e, @From = @AF, @To = @To, @RunId = @RunId;
-            EXEC attendance.usp_PunchPlacement_RederiveDays @EmployeeId = @e, @From = @From, @To = @RT;
+            /* the day before From .. To+1, and every day this person's punches moved on and its neighbours */
+            EXEC attendance.usp_PunchPlacement_RederiveRun @RunId = @RunId, @EmployeeId = @e, @From = @AF, @To = @RT;
 
-            /* the placements made or changed (a row the run left exactly as it was is no move) */
+            /* the placements made or changed (a row the run left exactly as it was is no move), and the ones taken away:
+               the punch back on the day it counts on without them (no code, no role) */
             INSERT INTO @moves (EmployeeId, RawLogId, PunchTimeUtc, ToWorkDate, [Role], Reason)
             SELECT pp.EmployeeId, pp.RawLogId, pp.PunchTimeUtc, pp.WorkDate, pp.[Role], pp.Reason
             FROM attendance.PUNCH_PLACEMENT pp
             WHERE pp.EmployeeId = @e AND pp.[Source] = 'Auto' AND pp.PunchTimeUtc >= CAST(@From AS DATETIME2) AND pp.PunchTimeUtc < @T2
               AND NOT EXISTS (SELECT 1 FROM @prior o WHERE o.EmployeeId = pp.EmployeeId AND o.PunchTimeUtc = pp.PunchTimeUtc
                                 AND o.WorkDate = pp.WorkDate AND ISNULL(o.[Role], '') = ISNULL(pp.[Role], ''));
+            INSERT INTO @moves (EmployeeId, RawLogId, PunchTimeUtc, ToWorkDate, [Role], Reason)
+            SELECT o.EmployeeId, o.RawLogId, o.PunchTimeUtc, attendance.fn_AttributedWorkDate(o.EmployeeId, o.PunchTimeUtc), NULL,
+                   N'The rule no longer places it.'
+            FROM @prior o
+            WHERE o.EmployeeId = @e
+              AND NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT pp WHERE pp.EmployeeId = o.EmployeeId AND pp.PunchTimeUtc = o.PunchTimeUtc
+                                AND pp.[Source] = 'Auto');
             INSERT INTO @snap SELECT 'A', d.EmployeeId, d.WorkDate, f.AttendanceId, f.[Status], f.FirstInUtc, f.LastOutUtc, f.WorkedMinutes, f.OvertimeMinutes,
                                      f.HeldMinutes, f.Anomalies, f.CheckReasons, f.IsManual, f.IsPaid
             FROM @days d CROSS APPLY attendance.fn_PunchDayFigures(d.EmployeeId, d.WorkDate) f
@@ -2557,7 +2730,9 @@ GO
    and re-derives every day of the span for everybody with a punch in it: the days the rule moved punches on, the checks
    and the trusted keys' readings all go back to the old reading. HR's own placements stay, and so does a rule's row
    whose day or whose punch's own day is paid or entered by hand (trap 43: its figures were made with it; KeptRows
-   counts them - take one back from the day drawer once its day is open). */
+   counts them - take one back from the day drawer once its day is open). The processor's lock is taken again for each
+   person's days, as in usp_PunchPlacement_AutoRange (the API runs this in the background when PunchAutoFrom is
+   emptied or moved later). */
 CREATE OR ALTER PROCEDURE attendance.usp_PunchPlacement_RemoveAuto
     @From       DATE = NULL,
     @To         DATE = NULL,
@@ -2626,18 +2801,26 @@ BEGIN
         OPEN p_cur; FETCH NEXT FROM p_cur INTO @e;
         WHILE @@FETCH_STATUS = 0
         BEGIN
+            IF @lock IS NULL
+            BEGIN
+                EXEC @lock = sp_getapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockMode = 'Exclusive',
+                                           @LockOwner = 'Session', @LockTimeout = 15000;
+                IF @lock < 0 RAISERROR('Attendance is being processed; try again in a moment.', 16, 1);
+            END
             EXEC attendance.usp_PunchPlacement_RederiveDays @EmployeeId = @e, @From = @From, @To = @RT;
             SET @Days += DATEDIFF(DAY, @From, @RT) + 1;
+            EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+            SET @lock = NULL;
             FETCH NEXT FROM p_cur INTO @e;
         END
         CLOSE p_cur; DEALLOCATE p_cur;
     END TRY
     BEGIN CATCH
         IF XACT_STATE() <> 0 ROLLBACK TRAN;
-        EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+        IF @lock >= 0 EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
         THROW;
     END CATCH;
-    EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+    IF @lock >= 0 EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
     IF ISNULL(@Quiet, 0) = 0 SELECT @Removed AS RemovedRows, @Days AS DaysRederived, @Kept AS KeptRows;
     RETURN 0;
 END;
@@ -2842,7 +3025,10 @@ GO
 
 /* HR's Re-process button and the nightly job: the rule for the span and a day either side, script 76's
    usp_Attendance_ReprocessDay for each day (called, never re-created: it is 76's marker, trap 19), then every day a
-   placement moved on and the day after each re-derived. @WorkDate is the one parameter of the old call. */
+   placement moved on and the day after each re-derived. @WorkDate is the one parameter of the old call. The processor's
+   lock is taken for each person's rule, each day and the re-derive in turn, never for the whole span (a month for every
+   person would hold HR's placements and the terminals' pushes for its whole length); taken again within 15 s or the
+   same refusal - what is done stays, and running it again gives the same. */
 CREATE OR ALTER PROCEDURE attendance.usp_Attendance_ReprocessDays
     @From       DATE = NULL,
     @To         DATE = NULL,
@@ -2860,6 +3046,7 @@ BEGIN
     IF @From IS NULL BEGIN RAISERROR('WorkDate is required.', 16, 1); RETURN 1; END
     IF @To < @From
     BEGIN RAISERROR('Choose the first and the last day of the period (the last on or after the first).', 16, 1); RETURN 1; END
+    /* the processor busy now: refused before anything is done */
     DECLARE @lock INT;
     EXEC @lock = sp_getapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockMode = 'Exclusive',
                                @LockOwner = 'Session', @LockTimeout = 15000;
@@ -2868,38 +3055,53 @@ BEGIN
     SET XACT_ABORT ON;
     BEGIN TRY
         DECLARE @RunId UNIQUEIDENTIFIER = NEWID(), @e INT, @d DATE, @n INT, @AF DATE = DATEADD(DAY, -2, @From), @AT DATE = DATEADD(DAY, 1, @To);
+        /* the steps in order, each under the lock on its own: each person's rule, each day, then the re-derive */
+        DECLARE @steps TABLE (Step INT IDENTITY(1,1) PRIMARY KEY, EmployeeId INT NULL, WorkDate DATE NULL);
         IF attendance.fn_PunchAutoFrom() IS NOT NULL OR EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE [Source] = 'Auto')
-        BEGIN
-            DECLARE @people TABLE (EmployeeId INT NOT NULL PRIMARY KEY);
-            INSERT INTO @people (EmployeeId)
+            INSERT INTO @steps (EmployeeId)
             SELECT DISTINCT r.EmployeeId FROM attendance.RAW_DEVICE_LOG r
             WHERE r.EmployeeId IS NOT NULL AND (@EmployeeId IS NULL OR r.EmployeeId = @EmployeeId)
-              AND r.PunchTimeUtc >= CAST(DATEADD(DAY, -1, @From) AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 3, @To) AS DATETIME2);
-            DECLARE p_cur CURSOR LOCAL STATIC FOR SELECT EmployeeId FROM @people ORDER BY EmployeeId;
-            OPEN p_cur; FETCH NEXT FROM p_cur INTO @e;
-            WHILE @@FETCH_STATUS = 0
-            BEGIN
-                EXEC attendance.usp_PunchPlacement_Auto @EmployeeId = @e, @From = @AF, @To = @AT, @RunId = @RunId;
-                FETCH NEXT FROM p_cur INTO @e;
-            END
-            CLOSE p_cur; DEALLOCATE p_cur;
-        END
+              AND r.PunchTimeUtc >= CAST(DATEADD(DAY, -1, @From) AS DATETIME2) AND r.PunchTimeUtc < CAST(DATEADD(DAY, 3, @To) AS DATETIME2)
+            ORDER BY r.EmployeeId;
         SET @d = @From;
         WHILE @d <= @To
         BEGIN
-            SET @n = 0;
-            EXEC attendance.usp_Attendance_ReprocessDay @WorkDate = @d, @EmployeeId = @EmployeeId, @Quiet = 1, @DaysOut = @n OUTPUT;
-            SET @DaysOut += ISNULL(@n, 0);
+            INSERT INTO @steps (WorkDate) VALUES (@d);
             SET @d = DATEADD(DAY, 1, @d);
         END
-        EXEC attendance.usp_PunchPlacement_RederiveRun @RunId = @RunId;
+        INSERT INTO @steps (EmployeeId, WorkDate) VALUES (NULL, NULL);          -- the re-derive, last
+        DECLARE s_cur CURSOR LOCAL STATIC FOR SELECT EmployeeId, WorkDate FROM @steps ORDER BY Step;
+        OPEN s_cur; FETCH NEXT FROM s_cur INTO @e, @d;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            IF @lock IS NULL
+            BEGIN
+                EXEC @lock = sp_getapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockMode = 'Exclusive',
+                                           @LockOwner = 'Session', @LockTimeout = 15000;
+                IF @lock < 0 RAISERROR('Attendance is being processed; try again in a moment.', 16, 1);
+            END
+            IF @e IS NOT NULL
+                EXEC attendance.usp_PunchPlacement_Auto @EmployeeId = @e, @From = @AF, @To = @AT, @RunId = @RunId;
+            ELSE IF @d IS NOT NULL
+            BEGIN
+                SET @n = 0;
+                EXEC attendance.usp_Attendance_ReprocessDay @WorkDate = @d, @EmployeeId = @EmployeeId, @Quiet = 1, @DaysOut = @n OUTPUT;
+                SET @DaysOut += ISNULL(@n, 0);
+            END
+            ELSE
+                EXEC attendance.usp_PunchPlacement_RederiveRun @RunId = @RunId;
+            EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+            SET @lock = NULL;
+            FETCH NEXT FROM s_cur INTO @e, @d;
+        END
+        CLOSE s_cur; DEALLOCATE s_cur;
     END TRY
     BEGIN CATCH
         IF XACT_STATE() <> 0 ROLLBACK TRAN;
-        EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+        IF @lock >= 0 EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
         THROW;
     END CATCH;
-    EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
+    IF @lock >= 0 EXEC sp_releaseapplock @Resource = N'attendance.usp_Attendance_ProcessRawLogs', @LockOwner = 'Session';
     IF ISNULL(@Quiet, 0) = 0 SELECT @DaysOut AS EmployeeDaysProcessed;
     RETURN 0;
 END;

@@ -376,6 +376,10 @@ builder.Services.AddQuartz(q =>
         .WithIdentity("HourlyPunchProcessingTrigger")
         .WithCronSchedule("0 30 * * * ?"));
 
+    // Attendance (script 131): PunchAutoFrom changed on the Settings page - the days already built follow it. No schedule:
+    // the settings endpoint triggers it with the value before and after (PunchAutoFromChangedJob).
+    q.AddJob<PunchAutoFromChangedJob>(opts => opts.WithIdentity(PunchAutoFromChangedJob.Key).StoreDurably());
+
     // Bookings: every five minutes, cancel website payment holds whose clock ran out unpaid
     // (booking.usp_Booking_ExpireHolds). Tidying, not enforcement — every availability query
     // already excludes an expired hold. See BookingHoldExpiryJob.

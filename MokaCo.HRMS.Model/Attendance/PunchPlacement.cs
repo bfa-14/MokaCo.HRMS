@@ -228,8 +228,20 @@ public class PunchAutoMove
     /// <summary>Where it would count.</summary>
     public DateTime ToWorkDate { get; set; }
     public string? Role { get; set; }
+
+    /// <summary>The rule's code; null for a placement the run takes away (the punch back on the day it counts on without it).</summary>
     public string? ReasonCode { get; set; }
     public string? Reason { get; set; }
+}
+
+/// <summary>What attendance.usp_PunchPlacement_RemoveAuto did (PunchAutoFrom emptied or moved later).</summary>
+public class PunchAutoRemoval
+{
+    public int RemovedRows { get; set; }
+    public int DaysRederived { get; set; }
+
+    /// <summary>Placements left on a paid day or a day entered by hand.</summary>
+    public int KeptRows { get; set; }
 }
 
 /// <summary>POST api/attendance/punch-placements/dry-run: what the automatic rule would do over a period.</summary>

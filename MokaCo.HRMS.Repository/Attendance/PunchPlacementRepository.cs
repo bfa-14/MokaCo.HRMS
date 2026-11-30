@@ -154,6 +154,18 @@ public class PunchPlacementRepository : IPunchPlacementRepository
                 commandType: CommandType.StoredProcedure, commandTimeout: RangeTimeoutSeconds) ?? 0;
         });
 
+    /// <summary>The switch-off works out again every day it covers, for everybody: longer than a month's run.</summary>
+    public const int SwitchTimeoutSeconds = 1800;
+
+    public Task<PunchAutoRemoval> RemoveAutoAsync(DateTime? from, DateTime? to)
+        => Guard("attendance.usp_PunchPlacement_RemoveAuto", async () =>
+        {
+            using var db = _factory.Create();
+            return await db.QuerySingleOrDefaultAsync<PunchAutoRemoval>(
+                "attendance.usp_PunchPlacement_RemoveAuto", new { From = from?.Date, To = to?.Date, Quiet = false },
+                commandType: CommandType.StoredProcedure, commandTimeout: SwitchTimeoutSeconds) ?? new PunchAutoRemoval();
+        });
+
     /* ---- the same reads on a connection the caller holds (and its transaction, if any) ---- */
 
     public static Task<DayPunches> GetDayOnAsync(IDbConnection db, IDbTransaction? tx, int employeeId, DateTime workDate, int? callerUserId)

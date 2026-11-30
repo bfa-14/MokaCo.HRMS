@@ -84,6 +84,11 @@ public class WorkedTimeReportService : IWorkedTimeReportService
         => r.Status != "Leave"
            && ((r.FirstInUtc is not null && r.Status is "Present" or "RestDay" or "Holiday") || (r.IsManual && r.WorkedMinutes > 0));
 
+    /// <summary>Script 131: a time out with no time in (a punch read as the day's out whose in was forgotten, never a day
+    /// entered by hand) - a day at work that counts no time until the time in is entered, and a missing punch to fix.</summary>
+    public static bool IsOutOnly(AttendanceRecord r)
+        => !r.IsManual && r.FirstInUtc is null && r.LastOutUtc is not null && r.Status is "Present" or "RestDay" or "Holiday";
+
     /// <summary>The time worked on an attendance day, extra time included. On a day with an approved roster shift the
     /// day's WorkedMinutes is the shift window and the time after it is OvertimeMinutes; elsewhere WorkedMinutes is
     /// already first in to last out (its overtime is inside it).</summary>
@@ -188,11 +193,13 @@ public class WorkedTimeReportService : IWorkedTimeReportService
             var row = rows[r.EmployeeId];
             var worked = IsWorked(r);
             var minutes = worked ? WorkedOf(r, day.HasRosterShift) : 0;
-            if (worked)
+            // A day with only its time out is a day worked at 0 minutes, as a day not on the roster with the same punches.
+            var atWork = worked || IsOutOnly(r);
+            if (atWork)
             {
                 row.DaysWorked++;
                 row.WorkedMinutes += minutes;
-                row.OvertimeMinutes += r.OvertimeMinutes;
+                row.OvertimeMinutes += worked ? r.OvertimeMinutes : 0;
                 if (r.HasAnomaly) row.MissingPunchDays++;
             }
             report.Days.Add(new WorkedTimeDay
@@ -205,7 +212,7 @@ public class WorkedTimeReportService : IWorkedTimeReportService
                 LastOut = r.LastOutUtc,
                 WorkedMinutes = minutes,
                 OvertimeMinutes = worked ? r.OvertimeMinutes : 0,
-                MissingPunch = worked && r.HasAnomaly,
+                MissingPunch = atWork && r.HasAnomaly,
                 IsManual = r.IsManual,
                 Note = r.Status == "Holiday" ? day.HolidayName : null,
                 NoteAr = r.Status == "Holiday" ? day.HolidayNameAr : null,

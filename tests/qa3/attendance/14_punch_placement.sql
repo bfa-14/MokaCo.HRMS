@@ -25,6 +25,12 @@
      placed_then_manual, placed_then_paid
                               (trap 43) an automatic placement stays once its day is entered by hand or paid: the
                               processor, the nightly re-process, a month's run and the switch-off leave it alone
+     day_before_of_a_run, take_back_refusals, branch_scope_each_day, following_only_the_pattern, inverted_day,
+     long_day_with_request    the second review: a month's run works out the day before its span again; take back is
+                              refused off a manual day and onto a manual or paid one; a branch manager writes only days
+                              of the branch they manage; "the same for the following days" only for the time out of the
+                              day before and the kept first punch; a check-out key pressed at arrival, and an OUT before
+                              the only IN; an approved overtime request widens the long day by its own minutes
      concurrency              the single-session half: every procedure that changes placements takes the processor's
                               application lock first and refuses while it is not free (the two-session check is manual,
                               at the end of this file)
@@ -660,6 +666,8 @@ IF OBJECT_ID('tempdb..#s131t_On') IS NOT NULL DROP PROCEDURE #s131t_On;
 IF OBJECT_ID('tempdb..#s131t_Rederive') IS NOT NULL DROP PROCEDURE #s131t_Rederive;
 IF OBJECT_ID('tempdb..#s131t_Capture') IS NOT NULL DROP PROCEDURE #s131t_Capture;
 IF OBJECT_ID('tempdb..#s131t_Diff') IS NOT NULL DROP PROCEDURE #s131t_Diff;
+IF OBJECT_ID('tempdb..#s131t_AddPerson') IS NOT NULL DROP PROCEDURE #s131t_AddPerson;
+IF OBJECT_ID('tempdb..#s131t_AddPunch') IS NOT NULL DROP PROCEDURE #s131t_AddPunch;
 GO
 /* the settings the figures were measured with (inside the phase's transaction) */
 CREATE PROCEDURE #s131t_Settings @AutoFrom NVARCHAR(10) = N'' AS
@@ -815,6 +823,32 @@ BEGIN
     FROM attendance.ATTENDANCE_RECORD a
     JOIN hr.EMPLOYEE e ON e.EmployeeId = a.EmployeeId
     WHERE e.FullName LIKE N'QA3 PP %';
+END;
+GO
+/* a phase's own person (after #s131t_Seed): branch R or U, terminal R (keys not measured), U (trusted), K (ignored) or Z
+   (always 0), hired 2025-01-01, no roster row (the phase adds its own) */
+CREATE PROCEDURE #s131t_AddPerson @Code VARCHAR(10), @Br CHAR(1), @Dev CHAR(1), @Pin VARCHAR(10) AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @B INT = (SELECT v FROM #s131t_ctx WHERE k = CASE @Br WHEN 'R' THEN 'brR' ELSE 'brU' END),
+            @D INT = (SELECT v FROM #s131t_ctx WHERE k = 'dev' + @Dev), @E INT,
+            @Dep INT = (SELECT TOP 1 DepartmentId FROM hr.DEPARTMENT ORDER BY DepartmentId),
+            @Pos INT = (SELECT TOP 1 PositionId FROM hr.[POSITION] ORDER BY PositionId);
+    INSERT INTO hr.EMPLOYEE (BranchId, DepartmentId, PositionId, FullName, HireDate) VALUES (@B, @Dep, @Pos, N'QA3 PP ' + @Code, '2025-01-01');
+    SET @E = SCOPE_IDENTITY();
+    INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom) VALUES (@E, @B, '2025-01-01');
+    INSERT INTO attendance.EMPLOYEE_DEVICE (EmployeeId, DeviceId, EnrollPin) VALUES (@E, @D, @Pin);
+END;
+GO
+/* one raw punch of a phase's own person, unprocessed, as a pull inserts it */
+CREATE PROCEDURE #s131t_AddPunch @Code VARCHAR(10), @T DATETIME2, @K SMALLINT = 0 AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO attendance.RAW_DEVICE_LOG (DeviceId, EnrollPin, EmployeeId, PunchTimeUtc, PunchType, [Source], DedupHash, IsProcessed, CreatedUtc)
+    SELECT ed.DeviceId, ed.EnrollPin, e.EmployeeId, @T, @K, 'Pull',
+           CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(ed.DeviceId, '|', ed.EnrollPin, '|', CONVERT(VARCHAR(30), @T, 126), '|', @K)), 2), 0, SYSUTCDATETIME()
+    FROM hr.EMPLOYEE e JOIN attendance.EMPLOYEE_DEVICE ed ON ed.EmployeeId = e.EmployeeId
+    WHERE e.FullName = N'QA3 PP ' + @Code;
 END;
 GO
 /* the differences between a snapshot and the expected lines (or another snapshot) of the people named (NULL = every
@@ -1969,11 +2003,15 @@ BEGIN TRY INSERT INTO @c EXEC attendance.usp_Correction_Create @AttendanceId = @
            @NewLastOutUtc = '2026-11-11 00:40', @Reason = N'QA3 out after midnight'; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
 IF ISNULL(@msg, N'') <> @refused
     BEGIN SET @fails += 1; RAISERROR('14 correction_next_morning: a correction out at the punch the 11th counts was not refused with its sentence (%s).', 16, 1, @msg); END
+/* the employee's own report with that time goes to HR as it is (its sentence would send them to a page they do not
+   have): HR places 00:40 on the 10th before accepting it, the correction above refusing the time until then */
 SET @msg = NULL;
+DELETE FROM @rep;
 BEGIN TRY INSERT INTO @rep EXEC attendance.usp_DayReport_Create @EmployeeId = @E, @WorkDate = '2026-11-10', @ClaimedIn = '2026-11-10 15:00',
            @ClaimedOut = '2026-11-11 00:40', @Message = N'QA3 I left at 00:40', @CallerUserId = @Hr; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
-IF ISNULL(@msg, N'') <> @refused
-    BEGIN SET @fails += 1; RAISERROR('14 correction_next_morning: a day report out at the punch the 11th counts was not refused with its sentence (%s).', 16, 1, @msg); END
+IF @msg IS NOT NULL OR NOT EXISTS (SELECT 1 FROM attendance.DAY_REPORT r JOIN @rep x ON x.ReportId = r.ReportId WHERE r.ClaimedOut = '2026-11-11 00:40')
+    BEGIN SET @fails += 1; RAISERROR('14 correction_next_morning: a day report out at the punch the 11th counts was not sent to HR as it is (%s).', 16, 1, @msg); END
+DELETE FROM attendance.DAY_REPORT WHERE ReportId IN (SELECT ReportId FROM @rep);
 SET @msg = NULL;
 BEGIN TRY INSERT INTO @c EXEC attendance.usp_Correction_Create @AttendanceId = @att, @RequestedBy = @Hr, @NewFirstInUtc = '2026-11-11 00:10',
            @NewLastOutUtc = '2026-11-11 08:00', @Reason = N'QA3 in on the next day'; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
@@ -2015,9 +2053,292 @@ ROLLBACK;
 IF @fails = 0 PRINT 'ok 14_punch_placement_rebuild_agrees';
 GO
 
+/* ======================================== day_before_of_a_run: a month's run moves the 1st's first punch to the 31st ========================================
+   AR (rostered Evening 15-23 on Sat 31 Oct, Morning on Sun 1 Nov): 31 Oct 15:00, 1 Nov 00:50 (stored as check-in), 07:58,
+   16:03. usp_PunchPlacement_AutoRange for November (what the API runs after a roster change of November) looks at the
+   1st's first punch as the 31st's out: the 31st is worked out again with it, both ways - the punch on one day, never on
+   none or two. */
+IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRAN;
+DECLARE @fails INT = 0;
+EXEC #s131t_Settings;
+EXEC #s131t_Seed '';
+EXEC #s131t_AddPerson 'AR', 'R', 'R', '941';
+DECLARE @E INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP AR'), @BR INT = (SELECT v FROM #s131t_ctx WHERE k = 'brR');
+INSERT INTO attendance.ROSTER_MONTH (BranchId, MonthDate, [Status], ApprovedAt) VALUES (@BR, '2026-10-01', 'Approved', SYSUTCDATETIME());
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay)
+VALUES (@E, (SELECT v FROM #s131t_ctx WHERE k = 'shE'), '2026-10-31', 0), (@E, (SELECT v FROM #s131t_ctx WHERE k = 'shM'), '2026-11-01', 0);
+EXEC #s131t_AddPunch 'AR', '2026-10-31 15:00', 0;
+EXEC #s131t_AddPunch 'AR', '2026-11-01 00:50', 0;
+EXEC #s131t_AddPunch 'AR', '2026-11-01 07:58', 0;
+EXEC #s131t_AddPunch 'AR', '2026-11-01 16:03', 1;
+SAVE TRAN s131t_dbr;
+/* processed while the rule is off, then the rule on from 1 Oct and November's run: the 31st gets 00:50 as its out */
+EXEC attendance.usp_Attendance_ProcessPunches @Quiet = 1;
+UPDATE core.SETTING SET SettingValue = N'2026-10-01' WHERE SettingKey = 'PunchAutoFrom';
+EXEC attendance.usp_PunchPlacement_AutoRange @From = '2026-11-01', @To = '2026-11-30', @EmployeeId = @E;
+IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-10-31' AND FirstInUtc = '2026-10-31 15:00'
+                 AND LastOutUtc = '2026-11-01 00:50' AND WorkedMinutes = 450 AND OvertimeMinutes = 110 AND HasAnomaly = 0)
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-01' AND FirstInUtc = '2026-11-01 07:58'
+                    AND LastOutUtc = '2026-11-01 16:03' AND WorkedMinutes = 450)
+    BEGIN SET @fails += 1; RAISERROR('14 day_before_of_a_run: after November''s run 00:50 is the 31st''s out, yet the 31st was not worked out again (15:00 -> 00:50, 450, 110).', 16, 1); END
+ROLLBACK TRAN s131t_dbr;
+/* the rule on from 1 Oct when processed (00:50 on the 31st), then moved to 1 Nov and November's run: 00:50 back on the 1st only */
+UPDATE core.SETTING SET SettingValue = N'2026-10-01' WHERE SettingKey = 'PunchAutoFrom';
+EXEC attendance.usp_Attendance_ProcessPunches @Quiet = 1;
+IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-10-31' AND LastOutUtc = '2026-11-01 00:50')
+    BEGIN SET @fails += 1; RAISERROR('14 day_before_of_a_run: with the rule on from 1 Oct the processor did not make 00:50 the 31st''s out.', 16, 1); END
+UPDATE core.SETTING SET SettingValue = N'2026-11-01' WHERE SettingKey = 'PunchAutoFrom';
+EXEC attendance.usp_PunchPlacement_AutoRange @From = '2026-11-01', @To = '2026-11-30', @EmployeeId = @E;
+IF EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E)
+   OR NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT_LOG WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-01 00:50' AND [Action] = 'Removed' AND [Source] = 'Auto')
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-10-31' AND FirstInUtc = '2026-10-31 15:00'
+                    AND LastOutUtc IS NULL AND WorkedMinutes = 0 AND OvertimeMinutes = 0 AND HasAnomaly = 1)
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-01' AND FirstInUtc = '2026-11-01 00:50')
+    BEGIN SET @fails += 1; RAISERROR('14 day_before_of_a_run: the rule''s row taken away by November''s run left 00:50 on the 31st too (counted twice).', 16, 1); END
+ROLLBACK;
+IF @fails = 0 PRINT 'ok 14_punch_placement_day_before_of_a_run';
+GO
+
+/* ======================================== take_back_refusals: the day it counts on now and the day it would go back to ========================================
+   Take back is refused like a placement when the day the punch counts on now was entered by hand (EA0: the rule put
+   00:40 on 10 Nov, then HR entered the 10th's time in) - its manual figures hold 00:40, and the 11th would count it
+   again - and when the day it would go back to was entered by hand or is paid; nothing is written, the lock is free. */
+IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @msg NVARCHAR(2048), @an BIGINT, @raw BIGINT, @logs INT,
+        @Hr INT = (SELECT TOP 1 u.UserId FROM security.[USER] u WHERE u.IsActive = 1 AND security.fn_UserHasFullAccess(u.UserId) = 1 ORDER BY u.UserId);
+DECLARE @r TABLE (c1 BIGINT);
+EXEC #s131t_Settings;
+EXEC #s131t_Seed 'EA0';
+DECLARE @E INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP EA0');
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-11 00:40');
+SAVE TRAN s131t_tb;
+/* (1) the rule's row on a day since entered by hand */
+EXEC #s131t_On @Codes = 'EA0';
+SET @an = (SELECT AnomalyId FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = '2026-11-10' AND [Type] = 'MissingPunch');
+EXEC attendance.usp_Anomaly_Decide @AnomalyId = @an, @Decision = 'Correct', @CorrectedTimeUtc = '2026-11-10 15:00', @DecidedByUserId = @Hr;
+SET @logs = (SELECT COUNT(*) FROM attendance.PUNCH_PLACEMENT_LOG WHERE EmployeeId = @E);
+SET @msg = NULL;
+BEGIN TRY EXEC attendance.usp_PunchPlacement_TakeBack @CallerUserId = @Hr, @EmployeeId = @E, @RawLogId = @raw, @DryRun = 1; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@msg, N'') <> N'Tue 10 Nov was entered by hand. Give it back to the machine first.'
+   OR NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-11 00:40' AND WorkDate = '2026-11-10')
+   OR (SELECT COUNT(*) FROM attendance.PUNCH_PLACEMENT_LOG WHERE EmployeeId = @E) <> @logs
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-11' AND FirstInUtc = '2026-11-11 14:55')
+    BEGIN SET @fails += 1; RAISERROR('14 take_back_refusals: taking 00:40 off the manual 10 Nov was not refused, or wrote something (%s).', 16, 1, @msg); END
+ROLLBACK TRAN s131t_tb;
+/* (2) HR made 00:40 the 10th's out, then the 11th - where it would go back - was entered by hand */
+EXEC attendance.usp_Attendance_ProcessPunches @Quiet = 1;
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Hr, @EmployeeId = @E, @RawLogId = @raw, @WorkDate = '2026-11-10', @Role = 'OUT';
+EXEC attendance.usp_Attendance_ManualUpsert @EmployeeId = @E, @WorkDate = '2026-11-11', @FirstInUtc = '2026-11-11 14:55', @LastOutUtc = '2026-11-11 23:05', @Quiet = 1;
+SET @logs = (SELECT COUNT(*) FROM attendance.PUNCH_PLACEMENT_LOG WHERE EmployeeId = @E);
+SET @msg = NULL;
+BEGIN TRY EXEC attendance.usp_PunchPlacement_TakeBack @CallerUserId = @Hr, @EmployeeId = @E, @RawLogId = @raw; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@msg, N'') <> N'Wed 11 Nov was entered by hand. Give it back to the machine first.'
+   OR NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-11 00:40' AND WorkDate = '2026-11-10')
+   OR (SELECT COUNT(*) FROM attendance.PUNCH_PLACEMENT_LOG WHERE EmployeeId = @E) <> @logs
+   OR APPLOCK_MODE('public', N'attendance.usp_Attendance_ProcessRawLogs', 'Session') <> 'NoLock'
+    BEGIN SET @fails += 1; RAISERROR('14 take_back_refusals: sending 00:40 back to the manual 11 Nov was not refused (or kept the lock) (%s).', 16, 1, @msg); END
+/* (3) the day it would go back to is paid (November paid, October open): AR's 00:50 on 31 Oct */
+EXEC #s131t_AddPerson 'AR', 'R', 'R', '941';
+DECLARE @A INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP AR'), @BR INT = (SELECT v FROM #s131t_ctx WHERE k = 'brR');
+INSERT INTO attendance.ROSTER_MONTH (BranchId, MonthDate, [Status], ApprovedAt) VALUES (@BR, '2026-10-01', 'Approved', SYSUTCDATETIME());
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay)
+VALUES (@A, (SELECT v FROM #s131t_ctx WHERE k = 'shE'), '2026-10-31', 0), (@A, (SELECT v FROM #s131t_ctx WHERE k = 'shM'), '2026-11-01', 0);
+EXEC #s131t_AddPunch 'AR', '2026-10-31 15:00', 0;
+EXEC #s131t_AddPunch 'AR', '2026-11-01 00:50', 0;
+EXEC #s131t_AddPunch 'AR', '2026-11-01 07:58', 0;
+EXEC #s131t_AddPunch 'AR', '2026-11-01 16:03', 1;
+UPDATE core.SETTING SET SettingValue = N'2026-10-01' WHERE SettingKey = 'PunchAutoFrom';
+EXEC attendance.usp_Attendance_ProcessPunches @Quiet = 1;
+INSERT INTO payroll.PAYROLL_RUN (PeriodYearMonth, PeriodStart, PeriodEnd, PrimaryCurrency, CreatedByUserId, RunType, [Status])
+VALUES ('2026-11', '2026-11-01', '2026-11-30', 'USD', @Hr, 'Primary', 'Approved');
+INSERT INTO payroll.PAYSLIP (PayrollRunId, EmployeeId, EmployeeName) VALUES (SCOPE_IDENTITY(), @A, N'QA3 PP AR');
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @A AND PunchTimeUtc = '2026-11-01 00:50');
+SET @msg = NULL;
+BEGIN TRY EXEC attendance.usp_PunchPlacement_TakeBack @CallerUserId = @Hr, @EmployeeId = @A, @RawLogId = @raw; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@msg, N'') <> N'Sun 1 Nov is paid: a punch cannot be put back on a paid day. Raise a payroll adjustment instead.'
+   OR NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @A AND PunchTimeUtc = '2026-11-01 00:50' AND WorkDate = '2026-10-31')
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @A AND WorkDate = '2026-10-31' AND LastOutUtc = '2026-11-01 00:50' AND WorkedMinutes = 450)
+   OR APPLOCK_MODE('public', N'attendance.usp_Attendance_ProcessRawLogs', 'Session') <> 'NoLock'
+    BEGIN SET @fails += 1; RAISERROR('14 take_back_refusals: sending 00:50 back to the paid 1 Nov was not refused (or changed the 31st) (%s).', 16, 1, @msg); END
+ROLLBACK;
+IF @fails = 0 PRINT 'ok 14_punch_placement_take_back_refusals';
+GO
+
+/* ======================================== branch_scope_each_day: a branch manager changes only days of the branch they manage ========================================
+   ALK moves from the unrostered branch to the rostered one on 25 Nov; MGR manages the rostered branch only. A placement
+   or a take-back is refused when any day it writes is the other branch's (the day the punch joins, a day given back with
+   it, the day a take-back leaves); "the same for the following days" stops at the first day of the other branch. */
+IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @msg NVARCHAR(2048), @raw BIGINT, @n INT,
+        @Hr INT = (SELECT TOP 1 u.UserId FROM security.[USER] u WHERE u.IsActive = 1 AND security.fn_UserHasFullAccess(u.UserId) = 1 ORDER BY u.UserId);
+DECLARE @scope NVARCHAR(200) = N'You can only change the punches of the branches you manage.';
+EXEC #s131t_Settings;
+EXEC #s131t_Seed 'ALK';
+EXEC #s131t_AddPerson 'MGR', 'R', 'R', '942';
+DECLARE @E INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP ALK'), @BR INT = (SELECT v FROM #s131t_ctx WHERE k = 'brR'),
+        @BU INT = (SELECT v FROM #s131t_ctx WHERE k = 'brU');
+INSERT INTO security.[USER] (Username, PasswordHash, IsActive) VALUES (N'qa3.pp.manager', N'x', 1);
+DECLARE @Mgr INT = (SELECT UserId FROM security.[USER] WHERE Username = N'qa3.pp.manager');
+UPDATE hr.EMPLOYEE SET UserId = @Mgr WHERE FullName = N'QA3 PP MGR';
+UPDATE hr.BRANCH SET ManagerEmployeeId = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP MGR') WHERE BranchId = @BR;
+SAVE TRAN s131t_sc;
+INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom) VALUES (@E, @BR, '2026-11-25');
+IF attendance.fn_PunchCallerMay(@Mgr, @E, '2026-11-25') <> 1 OR attendance.fn_PunchCallerMay(@Mgr, @E, '2026-11-24') <> 0
+    BEGIN SET @fails += 1; RAISERROR('14 branch_scope_each_day: the manager should manage ALK on the 25th and not on the 24th.', 16, 1); END
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-25 00:49');
+/* the 25th's 00:49 made the time out of the 24th (the other branch's), with and without giving the 24th back */
+SET @msg = NULL;
+BEGIN TRY EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Mgr, @EmployeeId = @E, @RawLogId = @raw, @WorkDate = '2026-11-24', @Role = 'OUT', @DryRun = 1;
+END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@msg, N'') <> @scope
+    BEGIN SET @fails += 1; RAISERROR('14 branch_scope_each_day: the manager placed a punch on the other branch''s 24th (%s).', 16, 1, @msg); END
+EXEC attendance.usp_Attendance_ManualUpsert @EmployeeId = @E, @WorkDate = '2026-11-24', @FirstInUtc = '2026-11-24 06:49', @LastOutUtc = '2026-11-24 23:59', @Quiet = 1;
+SET @msg = NULL;
+BEGIN TRY EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Mgr, @EmployeeId = @E, @RawLogId = @raw, @WorkDate = '2026-11-24', @Role = 'OUT',
+                @GiveBackManualDay = 1; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@msg, N'') <> @scope OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-24' AND IsManual = 1)
+   OR EXISTS (SELECT 1 FROM attendance.MANUAL_DAY_RELEASE WHERE EmployeeId = @E)
+    BEGIN SET @fails += 1; RAISERROR('14 branch_scope_each_day: the manager gave the other branch''s 24th back to the machine (%s).', 16, 1, @msg); END
+/* HR placed it there; the manager may not take it back off the 24th either */
+SET @n = (SELECT AttendanceId FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-24');
+EXEC attendance.usp_Attendance_GiveBackDay @CallerUserId = @Hr, @AttendanceId = @n;
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Hr, @EmployeeId = @E, @RawLogId = @raw, @WorkDate = '2026-11-24', @Role = 'OUT';
+SET @msg = NULL;
+BEGIN TRY EXEC attendance.usp_PunchPlacement_TakeBack @CallerUserId = @Mgr, @EmployeeId = @E, @RawLogId = @raw; END TRY BEGIN CATCH SET @msg = ERROR_MESSAGE(); END CATCH;
+IF ISNULL(@msg, N'') <> @scope OR NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-25 00:49')
+    BEGIN SET @fails += 1; RAISERROR('14 branch_scope_each_day: the manager took a punch back off the other branch''s 24th (%s).', 16, 1, @msg); END
+ROLLBACK TRAN s131t_sc;
+/* ALK in the rostered branch from 1 Nov and in the other one again from 27 Nov: the following days stop at the 26th */
+INSERT INTO hr.EMPLOYEE_BRANCH_HISTORY (EmployeeId, BranchId, EffectiveFrom) VALUES (@E, @BR, '2026-11-01'), (@E, @BU, '2026-11-27');
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Mgr, @EmployeeId = @E, @RawLogId = @raw, @WorkDate = '2026-11-24', @Role = 'OUT', @ApplyToFollowing = 1;
+SET @n = (SELECT COUNT(*) FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E AND [Source] = 'HR');
+IF @n <> 2 OR NOT EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-26 00:40' AND WorkDate = '2026-11-25')
+   OR EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E AND PunchTimeUtc >= '2026-11-27')
+    BEGIN SET @fails += 1; RAISERROR('14 branch_scope_each_day: the following days did not stop before the other branch''s 27th (%d placed).', 16, 1, @n); END
+ROLLBACK;
+IF @fails = 0 PRINT 'ok 14_punch_placement_branch_scope_each_day';
+GO
+
+/* ======================================== following_only_the_pattern: "the same for the following days" ========================================
+   Offered only where the next days can be checked to be the same case: the time out of the day before (ALK: in
+   ali_untrusted), and "keep it on its day" for a first punch a DayBefore check asks about (ALK's 25th-30th here). Setting
+   a punch aside (RP's 16:00) or reading one as an IN matches nothing: each next day's genuine punch stays. */
+IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @raw BIGINT, @n INT,
+        @Hr INT = (SELECT TOP 1 u.UserId FROM security.[USER] u WHERE u.IsActive = 1 AND security.fn_UserHasFullAccess(u.UserId) = 1 ORDER BY u.UserId);
+EXEC #s131t_Settings;
+EXEC #s131t_Seed 'RP,ALK';
+DECLARE @RP INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP RP'), @ALK INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP ALK');
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @RP AND PunchTimeUtc = '2026-11-10 16:00');
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Hr, @EmployeeId = @RP, @RawLogId = @raw, @WorkDate = '2026-11-10', @Role = 'SKIP', @ApplyToFollowing = 1;
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @RP AND PunchTimeUtc = '2026-11-10 08:00');
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Hr, @EmployeeId = @RP, @RawLogId = @raw, @WorkDate = '2026-11-10', @Role = 'IN', @ApplyToFollowing = 1;
+IF (SELECT COUNT(*) FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @RP) <> 2
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @RP AND WorkDate = '2026-11-11' AND FirstInUtc = '2026-11-11 08:00'
+                    AND LastOutUtc = '2026-11-11 16:01' AND WorkedMinutes = 451 AND HasAnomaly = 0)
+    BEGIN SET @fails += 1; RAISERROR('14 following_only_the_pattern: setting aside or reading a punch as an IN took the 11th''s genuine punch too.', 16, 1); END
+/* ALK with the rule on: the 25th's 00:49 kept on the 25th, and the same for the following days (26th-30th, each with its check) */
+EXEC #s131t_On @Codes = 'ALK';
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @ALK AND PunchTimeUtc = '2026-11-25 00:49');
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Hr, @EmployeeId = @ALK, @RawLogId = @raw, @WorkDate = '2026-11-25', @Role = NULL, @ApplyToFollowing = 1;
+IF (SELECT STRING_AGG(FORMAT(PunchTimeUtc, 'dd HH:mm', 'en-US'), ' ') WITHIN GROUP (ORDER BY PunchTimeUtc) FROM attendance.PUNCH_PLACEMENT
+    WHERE EmployeeId = @ALK AND [Source] = 'HR' AND [Role] IS NULL AND WorkDate = CAST(PunchTimeUtc AS DATE))
+   <> '25 00:49 26 00:40 27 00:13 28 00:29 29 00:19 30 00:28'
+    BEGIN SET @fails += 1; RAISERROR('14 following_only_the_pattern: "keep it on its day" for the 25th did not keep the 26th-30th the same way.', 16, 1); END
+ROLLBACK;
+IF @fails = 0 PRINT 'ok 14_punch_placement_following_only_the_pattern';
+GO
+
+/* ======================================== inverted_day: an OUT before the day's only IN ========================================
+   KT on a terminal whose check-out keys are trusted, rostered Morning on 10 Nov: 08:04 pressed with check-out at
+   arrival, 16:02 with no key. Neither in the small hours nor near a night's end (06:00 + 120 minutes), the key cannot be
+   the 9th's out, so the day reads as it comes (08:04 -> 16:02). A placement that leaves an OUT before the only IN (HR
+   reads 08:04 as an OUT) measures nothing: no late, no early, a missing punch to fix - never eight hours late and eight
+   hours early. */
+IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @raw BIGINT,
+        @Hr INT = (SELECT TOP 1 u.UserId FROM security.[USER] u WHERE u.IsActive = 1 AND security.fn_UserHasFullAccess(u.UserId) = 1 ORDER BY u.UserId);
+EXEC #s131t_Settings @AutoFrom = N'2026-11-01';
+EXEC #s131t_Seed '';
+EXEC #s131t_AddPerson 'KT', 'R', 'U', '943';
+DECLARE @E INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP KT');
+INSERT INTO attendance.SHIFT_ASSIGNMENT (EmployeeId, ShiftId, WorkDate, IsRestDay) VALUES (@E, (SELECT v FROM #s131t_ctx WHERE k = 'shM'), '2026-11-10', 0);
+EXEC #s131t_AddPunch 'KT', '2026-11-10 08:04', 1;
+EXEC #s131t_AddPunch 'KT', '2026-11-10 16:02', 0;
+EXEC attendance.usp_Attendance_ProcessPunches @Quiet = 1;
+IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-10' AND FirstInUtc = '2026-11-10 08:04'
+                 AND LastOutUtc = '2026-11-10 16:02' AND WorkedMinutes = 446 AND LateMinutes = 0 AND EarlyExitMinutes = 0 AND HasAnomaly = 0)
+   OR EXISTS (SELECT 1 FROM attendance.fn_DayPunchRoles(@E, '2026-11-10') WHERE Forced IS NOT NULL)
+   OR EXISTS (SELECT 1 FROM attendance.PUNCH_PLACEMENT WHERE EmployeeId = @E)
+    BEGIN SET @fails += 1; RAISERROR('14 inverted_day: a trusted check-out key pressed at arrival turned the day around.', 16, 1); END
+SET @raw = (SELECT RawLogId FROM attendance.RAW_DEVICE_LOG WHERE EmployeeId = @E AND PunchTimeUtc = '2026-11-10 08:04');
+EXEC attendance.usp_PunchPlacement_Place @CallerUserId = @Hr, @EmployeeId = @E, @RawLogId = @raw, @WorkDate = '2026-11-10', @Role = 'OUT';
+IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @E AND WorkDate = '2026-11-10' AND FirstInUtc = '2026-11-10 16:02'
+                 AND LastOutUtc = '2026-11-10 08:04' AND WorkedMinutes = 0 AND LateMinutes = 0 AND EarlyExitMinutes = 0 AND OvertimeMinutes = 0
+                 AND DayFraction = 0 AND CoveredMinutes = 0 AND HasAnomaly = 1 AND [Status] = 'Present')
+   OR (SELECT STRING_AGG([Type], ',') FROM attendance.ATTENDANCE_ANOMALY WHERE EmployeeId = @E AND WorkDate = '2026-11-10') <> 'MissingPunch'
+    BEGIN SET @fails += 1; RAISERROR('14 inverted_day: an OUT before the only IN measured lateness or an early departure (it is a missing punch only).', 16, 1); END
+ROLLBACK;
+IF @fails = 0 PRINT 'ok 14_punch_placement_inverted_day';
+GO
+
+/* ======================================== long_day_with_request: an approved overtime request widens the long day by its minutes ========================================
+   ALI's 24th (06:49 -> 25 00:49, 1050 worked, 600 measured overtime): with 240 approved it is still held (the pair is
+   1080, more than 480 + 240 + 240); with 400 approved it is not (480 + 240 + 400). On a public holiday a request widens
+   nothing: DBL's real double (07:00-23:00) with 600 approved stays held at the standard. */
+IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRAN;
+DECLARE @fails INT = 0, @ri INT,
+        @u INT = (SELECT TOP 1 UserId FROM security.[USER] ORDER BY UserId),
+        @Type INT = (SELECT TOP 1 RequestTypeId FROM workflow.REQUEST_TYPE WHERE Code = 'OVERTIME'),
+        @Def INT;
+SET @Def = (SELECT TOP 1 WorkflowDefinitionId FROM workflow.WORKFLOW_DEFINITION WHERE RequestTypeId = @Type ORDER BY WorkflowDefinitionId);
+EXEC #s131t_Settings;
+EXEC #s131t_Seed 'ALI,DBL', @Process = 0;
+DECLARE @ALI INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP ALI'), @DBL INT = (SELECT EmployeeId FROM hr.EMPLOYEE WHERE FullName = N'QA3 PP DBL'),
+        @BU INT = (SELECT v FROM #s131t_ctx WHERE k = 'brU');
+INSERT INTO core.HOLIDAY (HolidayDate, [Name], IsPaid, BranchId) VALUES ('2026-11-10', N'QA3 PP holiday', 1, @BU);
+INSERT INTO workflow.REQUEST_INSTANCE (RequestTypeId, WorkflowDefinitionId, EmployeeId, RaisedByUserId, [Status], Title, SubmittedAt, ClosedAt, ClosedReason)
+VALUES (@Type, @Def, @ALI, @u, 'Approved', N'QA3 PP overtime', '2026-11-20', '2026-11-21', N'Approved');
+SET @ri = SCOPE_IDENTITY();
+INSERT INTO workflow.OVERTIME_REQUEST (RequestInstanceId, EmployeeId, WorkDate, RequestedMinutes, ApprovedMinutes, RateMultiplier, Reason)
+VALUES (@ri, @ALI, '2026-11-24', 240, 240, 1.50, N'QA3 PP');
+INSERT INTO workflow.REQUEST_INSTANCE (RequestTypeId, WorkflowDefinitionId, EmployeeId, RaisedByUserId, [Status], Title, SubmittedAt, ClosedAt, ClosedReason)
+VALUES (@Type, @Def, @DBL, @u, 'Approved', N'QA3 PP overtime', '2026-11-05', '2026-11-06', N'Approved');
+INSERT INTO workflow.OVERTIME_REQUEST (RequestInstanceId, EmployeeId, WorkDate, RequestedMinutes, ApprovedMinutes, RateMultiplier, Reason)
+VALUES (SCOPE_IDENTITY(), @DBL, '2026-11-10', 600, 600, 1.50, N'QA3 PP');
+EXEC attendance.usp_Attendance_ProcessRawLogs @Quiet = 1;
+EXEC #s131t_On @Codes = 'ALI,DBL';
+IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a JOIN attendance.ATTENDANCE_ANOMALY an ON an.AttendanceId = a.AttendanceId AND an.[Type] = 'PunchCheck'
+               JOIN attendance.PUNCH_CHECK pc ON pc.AnomalyId = an.AnomalyId
+               WHERE a.EmployeeId = @ALI AND a.WorkDate = '2026-11-24' AND a.LastOutUtc = '2026-11-25 00:49' AND a.OvertimeMinutes = 0
+                 AND CHARINDEX('LongDay', pc.Reasons) > 0 AND pc.HeldMinutes = 600)
+    BEGIN SET @fails += 1; RAISERROR('14 long_day_with_request: 240 approved minutes silenced the check of a pair 6 hours longer than the shift and the request.', 16, 1); END
+IF NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a JOIN attendance.ATTENDANCE_ANOMALY an ON an.AttendanceId = a.AttendanceId AND an.[Type] = 'PunchCheck'
+               JOIN attendance.PUNCH_CHECK pc ON pc.AnomalyId = an.AnomalyId
+               WHERE a.EmployeeId = @DBL AND a.WorkDate = '2026-11-10' AND a.[Status] = 'Holiday' AND a.WorkedMinutes = 450 AND pc.Reasons = 'LongDay')
+    BEGIN SET @fails += 1; RAISERROR('14 long_day_with_request: on a public holiday an approved request lifted the long-day check (the premium follows the worked minutes).', 16, 1); END
+UPDATE workflow.OVERTIME_REQUEST SET ApprovedMinutes = 400, RequestedMinutes = 400 WHERE RequestInstanceId = @ri;
+EXEC #s131t_Rederive @From = '2026-11-24', @To = '2026-11-24', @Codes = 'ALI';
+IF EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD a JOIN attendance.ATTENDANCE_ANOMALY an ON an.AttendanceId = a.AttendanceId AND an.[Type] = 'PunchCheck'
+           JOIN attendance.PUNCH_CHECK pc ON pc.AnomalyId = an.AnomalyId
+           WHERE a.EmployeeId = @ALI AND a.WorkDate = '2026-11-24' AND CHARINDEX('LongDay', pc.Reasons) > 0)
+   OR NOT EXISTS (SELECT 1 FROM attendance.ATTENDANCE_RECORD WHERE EmployeeId = @ALI AND WorkDate = '2026-11-24' AND OvertimeMinutes = 600)
+    BEGIN SET @fails += 1; RAISERROR('14 long_day_with_request: a request covering the stretch (400) still held the long day.', 16, 1); END
+ROLLBACK;
+IF @fails = 0 PRINT 'ok 14_punch_placement_long_day_with_request';
+GO
+
 /* ======================================== concurrency: the single-session half ======================================== */
 /* every procedure that changes placements or days takes the processor's own application lock (15 s) before it writes, and
-   an HR action refuses while it is not free (the two-session check is manual, at the end of this file) */
+   an HR action refuses while it is not free (the two-session check is manual, at the end of this file); the ones that
+   work through many people or days (a month's run, the re-process of a span, the switch-off) take it again for each
+   person or day, so a placement or a terminal's push waits for one step at most */
 DECLARE @missing NVARCHAR(2000) = (
     SELECT STRING_AGG(o.name, N', ')
     FROM sys.objects o JOIN sys.sql_modules m ON m.object_id = o.object_id
@@ -2032,6 +2353,11 @@ IF @missing IS NOT NULL OR (SELECT COUNT(*) FROM sys.objects WHERE [schema_id] =
                                          'usp_PunchPlacement_AutoRange', 'usp_PunchPlacement_RemoveAuto', 'usp_Attendance_ProcessPunches',
                                          'usp_Attendance_ReprocessDays')) <> 8
     RAISERROR(N'14 concurrency: these do not take the processor''s lock before writing (or do not refuse while it is held): %s', 16, 1, @missing);
+ELSE IF EXISTS (SELECT 1 FROM sys.objects o JOIN sys.sql_modules m ON m.object_id = o.object_id
+                WHERE o.[schema_id] = SCHEMA_ID('attendance')
+                  AND o.name IN ('usp_PunchPlacement_AutoRange', 'usp_Attendance_ReprocessDays', 'usp_PunchPlacement_RemoveAuto')
+                  AND m.[definition] NOT LIKE N'%IF @lock IS NULL%sp_getapplock%sp_releaseapplock%SET @lock = NULL%')
+    RAISERROR(N'14 concurrency: a month''s run, the re-process of a span or the switch-off holds the processor''s lock for its whole length.', 16, 1);
 ELSE PRINT 'ok 14_punch_placement_concurrency';
 GO
 
@@ -2215,7 +2541,8 @@ FROM (SELECT v.Obj, v.Marker, v.Want,
                    (N'attendance.usp_Anomaly_Decide', N'script 125 (late arrival on a lone punch)', 1),
                    (N'attendance.usp_Anomaly_Decide', N'script 125 (lone punch)', 1),
                    (N'attendance.usp_Correction_Create', N'script 131 (out the next morning)', 1),
-                   (N'attendance.usp_DayReport_Create', N'script 131 (out the next morning)', 1),
+                   (N'attendance.usp_DayReport_Create', N'script 131 (report: out the next morning)', 1),
+                   (N'attendance.usp_DayReport_Create', N'script 131 (out the next morning)', 0),   -- the earlier block, replaced
                    (N'attendance.fn_RosterRebuild_Plan', N'script 131 (punch placement)', 1),
                    (N'attendance.fn_RosterRebuild_AttributionGaps', N'script 131 (punch placement)', 1),
                    (N'attendance.usp_Attendance_ComputeDay', N'IN FORCE ON THAT DAY', 0)) v (Obj, Marker, Want)) x
@@ -2244,4 +2571,8 @@ GO
                  @RawLogId = <a punch>, @WorkDate = <its day>, @Role = 'OUT';
    B waits 15 s and is refused with 'Attendance is being processed; try again in a moment.'; no PUNCH_PLACEMENT or
    PUNCH_PLACEMENT_LOG row is written. The same for _TakeBack, usp_Attendance_GiveBackDay, usp_PunchCheck_Decide and
-   usp_PunchPlacement_AutoRange; usp_Attendance_ProcessPunches answers EmployeeDaysProcessed 0 instead (as the processor). */
+   usp_PunchPlacement_AutoRange; usp_Attendance_ProcessPunches answers EmployeeDaysProcessed 0 instead (as the processor).
+   And the other way round: session A runs EXEC attendance.usp_Attendance_ReprocessDays @From = '2026-11-01', @To =
+   '2026-11-30' on a copy with many people (tens of seconds); session B, started meanwhile, places a punch or runs
+   usp_Attendance_ProcessPunches: B answers within a few seconds (the lock is taken again for each person and each day),
+   never with the 15-second refusal. */

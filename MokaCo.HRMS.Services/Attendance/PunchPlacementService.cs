@@ -32,6 +32,16 @@ public interface IPunchPlacementService
     /// </summary>
     Task<bool> AfterChangeAsync(DateTime from, DateTime to, int? employeeId, int? branchId, int? deviceId, string what);
 
+    /// <summary>
+    /// PunchAutoFrom was changed (Settings): the days already built follow it. Emptied or moved later, the rule's placements
+    /// before the new date go and those days are worked out again (attendance.usp_PunchPlacement_RemoveAuto, its checks
+    /// with them); filled or moved, the rule runs from the new date - at the earliest the first of last month, the months
+    /// before are normally paid - to today (usp_PunchPlacement_AutoRange). Paid days and days entered by hand stay as they
+    /// are. Never throws: the setting is saved; a failure is logged (Daily attendance > Re-process does the same for a
+    /// period). False when nothing ran.
+    /// </summary>
+    Task<bool> AfterAutoFromChangeAsync(DateTime? before, DateTime? after);
+
     /* the nightly job's steps (each throws on failure: the job logs and goes on) */
     Task MeasureKeysQuietlyAsync();
     Task<int> SweepAsync();
@@ -175,6 +185,52 @@ public class PunchPlacementService : IPunchPlacementService
         }
     }
 
+    public async Task<bool> AfterAutoFromChangeAsync(DateTime? before, DateTime? after)
+    {
+        if (before == after)
+            return false;
+        try
+        {
+            var removed = await _repo.RemoveAutoAsync(null, after?.AddDays(-1));
+            if (removed.RemovedRows > 0 || removed.KeptRows > 0)
+                _logger?.LogInformation(
+                    "Punches on the right day: PunchAutoFrom is now {After}; {Removed} automatic placement(s) before it removed, {Kept} kept on paid or manual days.",
+                    after?.ToString("yyyy-MM-dd") ?? "empty", removed.RemovedRows, removed.KeptRows);
+            if (after is { } from)
+            {
+                var today = Booking.BeirutTime.Now.Date;
+                var start = AutoRunStart(from, today);
+                if (start <= today)
+                    await _repo.AutoRangeAsync(start, today, null, null, null, false, null);
+            }
+            return true;
+        }
+        catch (MissingScriptException missing)
+        {
+            _warning?.FellBack(missing, "the days already built do not follow the change of PunchAutoFrom");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex,
+                "Punches on the right day: the days already built could not follow PunchAutoFrom ({Before} -> {After}); the setting is saved. "
+                + "Daily attendance > Re-process the months concerned does the same.",
+                before?.ToString("yyyy-MM-dd") ?? "empty", after?.ToString("yyyy-MM-dd") ?? "empty");
+            return false;
+        }
+    }
+
+    /// <summary>Where the rule runs from once PunchAutoFrom is set: that date, or the first of last month when it is earlier.</summary>
+    public static DateTime AutoRunStart(DateTime autoFrom, DateTime today)
+    {
+        var lastMonth = new DateTime(today.Year, today.Month, 1).AddMonths(-1);
+        return autoFrom.Date < lastMonth ? lastMonth : autoFrom.Date;
+    }
+
+    /// <summary>A PunchAutoFrom value as a date; null when it is empty (the automatic rule is off) or not a date.</summary>
+    public static DateTime? AutoFromOf(string? value)
+        => DateTime.TryParseExact(value?.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ? day : null;
+
     public async Task MeasureKeysQuietlyAsync() => await _repo.MeasureDeviceKeysAsync(true);
 
     public Task<int> SweepAsync() => _repo.SweepAsync();
@@ -185,9 +241,7 @@ public class PunchPlacementService : IPunchPlacementService
     private async Task<DateTime?> AutoFromAsync()
     {
         var setting = await _settings.GetAsync("PunchAutoFrom");
-        return DateTime.TryParseExact(setting?.SettingValue?.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
-            ? day
-            : null;
+        return AutoFromOf(setting?.SettingValue);
     }
 
     /// <summary>The period's problem in a sentence (the end before the start, longer than <see cref="MaxDays"/>), or null.</summary>

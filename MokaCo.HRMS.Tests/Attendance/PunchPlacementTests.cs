@@ -159,6 +159,7 @@ public class PunchPlacementTests
     [InlineData("Key use must be Auto, Trust or Ignore.", 400)]
     [InlineData("Attendance is being processed; try again in a moment.", 409)]
     [InlineData("You can only change the punches of the branches you manage.", 403)]
+    [InlineData("Sun 1 Nov is paid: a punch cannot be put back on a paid day. Raise a payroll adjustment instead.", 409)]
     public void The_placement_service_adds_its_own_404s_and_the_paid_period(string message, int status)
         => Assert.Equal(status, PunchPlacementService.RefusalStatus(message));
 
@@ -361,6 +362,55 @@ public class PunchPlacementTests
 
         Assert.False(await service.AfterChangeAsync(new DateTime(2026, 11, 1), new DateTime(2026, 11, 30), null, null, 4, "the key use of terminal 4"));
         Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning && l.Text.Contains("terminal 4"));
+    }
+
+    /* ---- PunchAutoFrom changed: the days already built follow it ---- */
+
+    [Fact]
+    public async Task Switching_the_rule_off_takes_every_automatic_placement_away_and_runs_nothing()
+    {
+        var (service, repo, _, _, _) = Service(autoFrom: "");
+        repo.Setup(r => r.RemoveAutoAsync(null, null)).ReturnsAsync(new PunchAutoRemoval { RemovedRows = 25, DaysRederived = 400 });
+
+        Assert.True(await service.AfterAutoFromChangeAsync(new DateTime(2026, 11, 1), null));
+        repo.VerifyAll();
+        repo.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Switching_the_rule_on_or_moving_it_takes_away_what_is_before_and_runs_it_from_its_date()
+    {
+        var (service, repo, _, _, _) = Service(autoFrom: "");
+        var today = MokaCo.HRMS.Services.Booking.BeirutTime.Now.Date;
+        var from = today.AddDays(-3);
+        repo.Setup(r => r.RemoveAutoAsync(null, from.AddDays(-1))).ReturnsAsync(new PunchAutoRemoval());
+        repo.Setup(r => r.AutoRangeAsync(from, today, null, null, null, false, null)).ReturnsAsync(new PunchAutoDryRun());
+
+        Assert.True(await service.AfterAutoFromChangeAsync(null, from));
+        Assert.True(await service.AfterAutoFromChangeAsync(from.AddDays(-20), from));
+        repo.VerifyAll();
+        Assert.False(await service.AfterAutoFromChangeAsync(from, from));     // unchanged: nothing
+    }
+
+    [Fact]
+    public void The_rule_switched_on_from_long_ago_runs_from_the_first_of_last_month()
+    {
+        Assert.Equal(new DateTime(2026, 10, 1), PunchPlacementService.AutoRunStart(new DateTime(2026, 1, 1), new DateTime(2026, 11, 30)));
+        Assert.Equal(new DateTime(2026, 11, 15), PunchPlacementService.AutoRunStart(new DateTime(2026, 11, 15), new DateTime(2026, 11, 30)));
+        Assert.Equal(new DateTime(2026, 12, 1), PunchPlacementService.AutoRunStart(new DateTime(2026, 12, 1), new DateTime(2027, 1, 5)));
+        Assert.Null(PunchPlacementService.AutoFromOf(""));
+        Assert.Null(PunchPlacementService.AutoFromOf("1 Nov"));
+        Assert.Equal(new DateTime(2026, 11, 1), PunchPlacementService.AutoFromOf(" 2026-11-01 "));
+    }
+
+    [Fact]
+    public async Task A_failure_after_PunchAutoFrom_changed_is_logged_never_thrown()
+    {
+        var (service, repo, _, _, log) = Service(autoFrom: "");
+        repo.Setup(r => r.RemoveAutoAsync(null, null)).ThrowsAsync(SqlError(50000, "Attendance is being processed; try again in a moment."));
+
+        Assert.False(await service.AfterAutoFromChangeAsync(new DateTime(2026, 11, 1), null));
+        Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning && l.Text.Contains("PunchAutoFrom"));
     }
 
     [Fact]

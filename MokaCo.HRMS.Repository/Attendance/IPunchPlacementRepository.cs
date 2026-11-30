@@ -44,4 +44,11 @@ public interface IPunchPlacementRepository
 
     /// <summary>Removes the placements whose raw punch no longer exists; how many.</summary>
     Task<int> SweepAsync();
+
+    /// <summary>
+    /// The automatic rule's placements of the punches dated <paramref name="from"/> .. <paramref name="to"/> + 1 removed and
+    /// those days worked out again (attendance.usp_PunchPlacement_RemoveAuto; null = from the first / to the last one): what
+    /// emptying PunchAutoFrom, or moving it later, leaves behind. A placement on a paid day or a day entered by hand stays.
+    /// </summary>
+    Task<PunchAutoRemoval> RemoveAutoAsync(DateTime? from, DateTime? to);
 }
