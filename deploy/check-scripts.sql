@@ -137,7 +137,19 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND OBJECT_ID('payroll.usp_PayrollRun_SendToReviewChecked') IS NOT NULL
                                                        AND CHARINDEX(N'script 130', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_AssertReady')), N'')) > 0
                                                        AND CHARINDEX(N'script 130', ISNULL(OBJECT_DEFINITION(OBJECT_ID('payroll.usp_PayrollRun_Approve')), N'')) > 0, 1, 0),
-       N'usp_PayBasis_GetPeople with @ViewerUserId (an earlier copy of the script lacks it), usp_PayrollRun_SendToReviewChecked; script 130 in AssertReady and Approve');
+       N'usp_PayBasis_GetPeople with @ViewerUserId (an earlier copy of the script lacks it), usp_PayrollRun_SendToReviewChecked; script 130 in AssertReady and Approve'),
+ (131, N'131_punch_placement.sql',                 IIF(OBJECT_ID('attendance.usp_PunchCheck_Decide') IS NOT NULL
+                                                       AND CHARINDEX(N'script 131 (punch placement)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_AttributedWorkDate')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Attendance_ComputeDay')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Attendance_SyncAnomalies')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131 (punch check)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Anomaly_Decide')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131 (out the next morning)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_Correction_Create')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131 (out the next morning)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.usp_DayReport_Create')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131 (punch placement)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_RosterRebuild_Plan')), N'')) > 0
+                                                       AND CHARINDEX(N'script 131 (punch placement)', ISNULL(OBJECT_DEFINITION(OBJECT_ID('attendance.fn_RosterRebuild_AttributionGaps')), N'')) > 0
+                                                       AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_AttAnomaly_Type'
+                                                                     AND parent_object_id = OBJECT_ID('attendance.ATTENDANCE_ANOMALY') AND definition LIKE N'%''PunchCheck''%'), 1, 0),
+       N'usp_PunchCheck_Decide; script 131 in fn_AttributedWorkDate, ComputeDay, SyncAnomalies, Anomaly_Decide, Correction_Create, DayReport_Create, rebuild Plan, AttributionGaps; PunchCheck in the CK');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

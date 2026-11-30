@@ -139,6 +139,7 @@ builder.Services.AddScoped<IIngestionRepository, IngestionRepository>();
 builder.Services.AddScoped<IAttendanceRepository, AttendanceRepository>();
 builder.Services.AddScoped<ICorrectionRepository, CorrectionRepository>();
 builder.Services.AddScoped<IDayReportRepository, DayReportRepository>();
+builder.Services.AddScoped<IPunchPlacementRepository, PunchPlacementRepository>();
 
 // --- DI: repositories (Report) ---
 builder.Services.AddScoped<IReportRepository, ReportRepository>();
@@ -235,6 +236,8 @@ builder.Services.AddScoped<IRosterService, RosterService>();
 builder.Services.AddScoped<IMyAttendanceService, MyAttendanceService>();
 builder.Services.AddScoped<ITeamShiftsService, TeamShiftsService>();
 builder.Services.AddScoped<IDayReportService, DayReportService>();
+// Script 131, punches on the right day; the roster services also call it after a rebuild or a month's re-derive.
+builder.Services.AddScoped<IPunchPlacementService, PunchPlacementService>();
 builder.Services.AddScoped<IAutoRosterService, AutoRosterService>();
 builder.Services.AddScoped<IRosterRebuildService, RosterRebuildService>();
 builder.Services.AddScoped<IImportService, ImportService>();

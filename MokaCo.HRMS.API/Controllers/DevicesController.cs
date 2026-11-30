@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Services.Attendance;
+using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Api.Controllers;
 
@@ -247,6 +248,65 @@ public class DevicesController : ControllerBase
     [HttpGet("enrollments")]
     [HasPermission("ATTENDANCE_VIEW")]
     public async Task<IActionResult> GetEnrollments() => Ok(await _devices.GetEnrollmentsAsync());
+
+    /* ── Punch keys (script 131): how each terminal's keys are used ──────────────────────────────────────────────
+       A check-out key is deliberate; a check-in key is often just what the terminal stores when nobody presses one. So a
+       check-out key is followed only on a terminal whose keys are measured as reliable (Automatic) or set to be followed
+       (Trust), and from the PunchAutoFrom date only. Reading is the class floor; changing is DEVICE_MANAGE, because it
+       changes how people's punches are read and so what they are paid.
+       ─────────────────────────────────────────────────────────────────────────────────────────────────────────── */
+
+    /// <summary>One row per terminal: its key use and the last measure (null measures: never measured).</summary>
+    [HttpGet("punch-keys")]
+    [HasPermission("ATTENDANCE_VIEW")]
+    public async Task<IActionResult> GetPunchKeys([FromServices] IPunchPlacementService punches)
+    {
+        try
+        {
+            return Ok(await punches.GetDeviceKeysAsync());
+        }
+        catch (WorkflowException ex)
+        {
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Auto, Trust or Ignore for one terminal; the answer is its row. The automatic rule then runs again for the terminal's
+    /// people (this month and the last, as the system); a failure there does not fail the change.
+    /// </summary>
+    [HttpPost("{id:int}/punch-keys")]
+    [HasPermission("DEVICE_MANAGE")]
+    public async Task<IActionResult> SetPunchKeys(int id, [FromBody] DevicePunchKeysRequest request, [FromServices] IPunchPlacementService punches)
+    {
+        try
+        {
+            var row = await punches.SetDeviceKeysAsync(id, request, User.UserId());
+            await _live.NotifyAsync("attendance", "payroll", "dashboard");
+            return Ok(row);
+        }
+        catch (WorkflowException ex)
+        {
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>Measures every terminal's keys over the last 60 days now (it also runs every night); every terminal's row.</summary>
+    [HttpPost("punch-keys/measure")]
+    [HasPermission("DEVICE_MANAGE")]
+    public async Task<IActionResult> MeasurePunchKeys([FromServices] IPunchPlacementService punches)
+    {
+        try
+        {
+            var rows = await punches.MeasureDeviceKeysAsync();
+            await _live.NotifyAsync("attendance");
+            return Ok(rows);
+        }
+        catch (WorkflowException ex)
+        {
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
+    }
 
     /// <summary>
     /// Maps a device PIN to a person. It is RETROACTIVE: punches that already arrived on that PIN

@@ -44,22 +44,25 @@ public class AttendanceService : IAttendanceService
     /// not seen, so changing how punches are READ — the direction mode, the debounce window — means
     /// nothing to the days already built under the old reading. This is how yesterday catches up.
     /// </summary>
-    public Task<ProcessResult> ReprocessDayAsync(DateTime workDate) => _repo.ReprocessDayAsync(workDate);
+    /// <remarks>
+    /// Script 131 runs it under the processor's lock: while a run holds it, the refusal "Attendance is being processed; try
+    /// again in a moment." becomes a 409 with its sentence.
+    /// </remarks>
+    public Task<ProcessResult> ReprocessDayAsync(DateTime workDate)
+        => WorkflowSqlErrors.MapAsync(() => _repo.ReprocessDayAsync(workDate));
+
+    public Task<ProcessResult> ReprocessDaysAsync(DateTime fromDate, DateTime toDate, DateTime fallbackFrom)
+        => WorkflowSqlErrors.MapAsync(() => _repo.ReprocessDaysAsync(fromDate, toDate, fallbackFrom));
 
     /// <summary>Run AFTER the processor: it writes the records for people who were rostered but never punched at all.</summary>
     public Task<MarkAbsenteesResult> MarkAbsenteesAsync(DateTime workDate) => _repo.MarkAbsenteesAsync(workDate);
 
-    public async Task<ProcessResult> ReprocessRangeAsync(DateTime fromDate, DateTime toDate)
-    {
-        var total = new ProcessResult();
-        foreach (var day in DayRange.Days(fromDate, toDate))
-        {
-            var r = await _repo.ReprocessDayAsync(day);
-            total.EmployeeDaysProcessed += r.EmployeeDaysProcessed;
-            total.LateDaysReprocessed += r.LateDaysReprocessed;
-        }
-        return total;
-    }
+    /// <summary>
+    /// The whole range in one call with script 131 (the automatic rule is worked out once for the span, not once per day);
+    /// without it, script 76's day re-derive one day after the other, as before.
+    /// </summary>
+    public Task<ProcessResult> ReprocessRangeAsync(DateTime fromDate, DateTime toDate)
+        => WorkflowSqlErrors.MapAsync(() => _repo.ReprocessDaysAsync(fromDate, toDate));
 
     public async Task<MarkAbsenteesResult> MarkAbsenteesRangeAsync(DateTime fromDate, DateTime toDate)
     {

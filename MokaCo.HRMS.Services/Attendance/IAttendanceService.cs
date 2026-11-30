@@ -18,8 +18,15 @@ public interface IAttendanceService
 
     Task<MarkAbsenteesResult> MarkAbsenteesAsync(DateTime workDate);
 
-    /// <summary>Re-process every day of a range (at most DayRange.MaxDays), one day after the other.</summary>
+    /// <summary>Re-process every day of a range (at most DayRange.MaxDays): in one call with script 131, else one day after the other.</summary>
     Task<ProcessResult> ReprocessRangeAsync(DateTime fromDate, DateTime toDate);
+
+    /// <summary>
+    /// The nightly re-derive: from <paramref name="fromDate"/> to <paramref name="toDate"/> with script 131 (a punch that
+    /// arrived late can move a day's time out back onto the day before); without it only <paramref name="fallbackFrom"/>
+    /// to <paramref name="toDate"/>, as before.
+    /// </summary>
+    Task<ProcessResult> ReprocessDaysAsync(DateTime fromDate, DateTime toDate, DateTime fallbackFrom);
 
     /// <summary>Mark absentees on every day of a range (at most DayRange.MaxDays).</summary>
     Task<MarkAbsenteesResult> MarkAbsenteesRangeAsync(DateTime fromDate, DateTime toDate);

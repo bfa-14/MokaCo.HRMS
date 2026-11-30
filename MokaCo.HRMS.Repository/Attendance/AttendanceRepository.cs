@@ -18,18 +18,50 @@ public class AttendanceRepository : IAttendanceRepository
     private readonly IDbConnectionFactory _factory;
     public AttendanceRepository(IDbConnectionFactory factory) => _factory = factory;
 
-    /// <summary>
-    /// Turns unprocessed raw punches into employee-day records. Passing no date consumes EVERYTHING
-    /// outstanding, which is what the nightly job does. It never touches a manual row, and it leaves
-    /// punches on unresolved PINs unprocessed rather than losing them.
-    /// </summary>
     public async Task<bool> IsExemptAsync(int employeeId)
     {
         using var db = _factory.Create();
         return (await ExemptEmployees.ReadAsync(db)).Contains(employeeId);
     }
 
-    public async Task<ProcessResult> ProcessRawLogsAsync(DateTime? workDate)
+    /// <summary>
+    /// The processor and the day re-derive wait up to 15 seconds for the processor's lock; with script 131 they also work
+    /// out the punches' days (the automatic rule) and the days a punch moved on. A long night or a month of re-processing
+    /// takes longer than Dapper's 30-second default.
+    /// </summary>
+    public const int ProcessTimeoutSeconds = 300;
+    public const int ReprocessTimeoutSeconds = 600;
+
+    /// <summary>
+    /// Script 131's processor first (attendance.usp_Attendance_ProcessPunches: the same parameters and result as
+    /// production's usp_Attendance_ProcessRawLogs, which it runs unchanged between the automatic rule and the re-derive of
+    /// the days a punch moved on); on a database without the script, production's processor as before. Processing never
+    /// stops because a database is behind: the startup check (SchemaCheck) and /health name the missing script.
+    /// </summary>
+    public static async Task<T> OrBefore131Async<T>(string procedure, Func<Task<T>> current, Func<Task<T>> before)
+    {
+        try
+        {
+            return await MissingScriptException.GuardAsync(Scripts.PunchPlacement131, procedure, current);
+        }
+        catch (MissingScriptException)
+        {
+            return await before();
+        }
+    }
+
+    /// <summary>
+    /// Turns unprocessed raw punches into employee-day records. Passing no date consumes EVERYTHING
+    /// outstanding, which is what the nightly job does. It never touches a manual row, and it leaves
+    /// punches on unresolved PINs unprocessed rather than losing them.
+    /// </summary>
+    public Task<ProcessResult> ProcessRawLogsAsync(DateTime? workDate)
+        => OrBefore131Async(
+            "attendance.usp_Attendance_ProcessPunches",
+            () => ProcessWithAsync("attendance.usp_Attendance_ProcessPunches", workDate, ProcessTimeoutSeconds),
+            () => ProcessWithAsync("attendance.usp_Attendance_ProcessRawLogs", workDate, null));
+
+    private async Task<ProcessResult> ProcessWithAsync(string procedure, DateTime? workDate, int? timeoutSeconds)
     {
         using var db = _factory.Create();
 
@@ -40,7 +72,7 @@ public class AttendanceRepository : IAttendanceRepository
         parameters.Add("LateDaysOut", dbType: DbType.Int32, direction: ParameterDirection.Output);
 
         var result = await db.QuerySingleAsync<ProcessResult>(
-            "attendance.usp_Attendance_ProcessRawLogs", parameters, commandType: CommandType.StoredProcedure);
+            procedure, parameters, commandType: CommandType.StoredProcedure, commandTimeout: timeoutSeconds);
         result.LateDaysReprocessed = parameters.Get<int?>("LateDaysOut") ?? 0;
         return result;
     }
@@ -57,14 +89,42 @@ public class AttendanceRepository : IAttendanceRepository
     /// Manual and corrected rows stay untouched: a human's decision about a day outranks any amount
     /// of re-derivation.
     /// </summary>
-    public async Task<ProcessResult> ReprocessDayAsync(DateTime workDate)
-    {
-        using var db = _factory.Create();
-        return await db.QuerySingleAsync<ProcessResult>(
-            "attendance.usp_Attendance_ReprocessDay",
-            new { WorkDate = workDate.Date },
-            commandType: CommandType.StoredProcedure);
-    }
+    public Task<ProcessResult> ReprocessDayAsync(DateTime workDate) => ReprocessDaysAsync(workDate, workDate);
+
+    /// <summary>
+    /// Re-derives every day of a span. Script 131's attendance.usp_Attendance_ReprocessDays first: the automatic rule for
+    /// the span and a day either side, script 76's usp_Attendance_ReprocessDay for each day, then every day a punch moved
+    /// on and the day after each - under the processor's lock, so a busy processor refuses it ("Attendance is being
+    /// processed"). On a database without the script, usp_Attendance_ReprocessDay for each day from
+    /// <paramref name="fallbackFrom"/> (default: <paramref name="from"/>) to <paramref name="to"/>, as before.
+    /// </summary>
+    public Task<ProcessResult> ReprocessDaysAsync(DateTime from, DateTime to, DateTime? fallbackFrom = null)
+        => OrBefore131Async(
+            "attendance.usp_Attendance_ReprocessDays",
+            async () =>
+            {
+                using var db = _factory.Create();
+                return await db.QuerySingleAsync<ProcessResult>(
+                    "attendance.usp_Attendance_ReprocessDays",
+                    new { From = from.Date, To = to.Date },
+                    commandType: CommandType.StoredProcedure,
+                    commandTimeout: ReprocessTimeoutSeconds);
+            },
+            async () =>
+            {
+                var total = new ProcessResult();
+                for (var day = (fallbackFrom ?? from).Date; day <= to.Date; day = day.AddDays(1))
+                {
+                    using var db = _factory.Create();
+                    var one = await db.QuerySingleAsync<ProcessResult>(
+                        "attendance.usp_Attendance_ReprocessDay",
+                        new { WorkDate = day },
+                        commandType: CommandType.StoredProcedure);
+                    total.EmployeeDaysProcessed += one.EmployeeDaysProcessed;
+                    total.LateDaysReprocessed += one.LateDaysReprocessed;
+                }
+                return total;
+            });
 
     /// <summary>
     /// Writes records for people who were rostered but produced NO punches at all. The processor only

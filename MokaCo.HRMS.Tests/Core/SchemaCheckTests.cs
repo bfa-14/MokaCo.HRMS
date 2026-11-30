@@ -183,6 +183,26 @@ public class SchemaCheckTests
     }
 
     /// <summary>
+    /// Script 131 edits production's own objects in place (trap 50) and stops with an OWNER CHECK line, applying nothing,
+    /// when it does not recognise them: its marker must be a procedure only it creates, created LAST, so a database it
+    /// stopped on - or a run that stopped half-way - reads as missing, and the API keeps production's processor.
+    /// </summary>
+    [Fact]
+    public void Script_131_is_checked_by_the_punch_check_decision_it_creates_last()
+    {
+        var marker = Assert.Single(Scripts.Required, m => m.Script == Scripts.PunchPlacement131);
+        Assert.Equal("attendance.usp_PunchCheck_Decide", marker.Object);
+        Assert.Same(marker, Scripts.Required[^1]);
+
+        var text = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Docs())!, Scripts.PunchPlacement131));
+        var creates = Regex.Matches(text, @"CREATE\s+(?:OR\s+ALTER\s+)?(?:PROCEDURE|PROC|FUNCTION|TABLE|VIEW|TRIGGER)\s+\[?(\w+)\]?\.\[?(\w+)\]?",
+            RegexOptions.IgnoreCase);
+        Assert.NotEmpty(creates);
+        var last = creates[^1];
+        Assert.Equal("attendance.usp_PunchCheck_Decide", $"{last.Groups[1].Value}.{last.Groups[2].Value}");
+    }
+
+    /// <summary>
     /// Procedures production had before QA3 that no repo script created: those the handover of 7 Oct names.
     /// "Alone creates its marker" cannot see them, and a marker among them reads as applied on production
     /// whatever ran: 99 was checked by hr.usp_LeaveYear_Undo, so production skipped 99 (19-21 Oct).

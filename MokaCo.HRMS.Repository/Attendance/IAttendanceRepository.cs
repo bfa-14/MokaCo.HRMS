@@ -17,6 +17,13 @@ public interface IAttendanceRepository
     /// </summary>
     Task<ProcessResult> ReprocessDayAsync(DateTime workDate);
 
+    /// <summary>
+    /// Re-derives every day from <paramref name="from"/> to <paramref name="to"/> (script 131: with the automatic rule and
+    /// the days a punch moved on, under the processor's lock). Without script 131, script 76's day re-derive for each day
+    /// from <paramref name="fallbackFrom"/> (default: <paramref name="from"/>), as before.
+    /// </summary>
+    Task<ProcessResult> ReprocessDaysAsync(DateTime from, DateTime to, DateTime? fallbackFrom = null);
+
     Task<MarkAbsenteesResult> MarkAbsenteesAsync(DateTime workDate);
     Task<MarkLeaveDaysResult> MarkLeaveDaysAsync(string periodYearMonth);
 
