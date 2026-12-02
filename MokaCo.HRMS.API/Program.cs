@@ -31,6 +31,7 @@ using MokaCo.HRMS.Services.Payroll;
 using MokaCo.HRMS.Services.Payroll.Sis;
 using MokaCo.HRMS.Services.Booking;
 using MokaCo.HRMS.Services.Booking.Payments;
+using MokaCo.HRMS.Services.Booking.Sis;
 using MokaCo.HRMS.Api.Hubs;
 using MokaCo.HRMS.Api.Jobs;
 using MokaCo.HRMS.Api.Controllers;
@@ -309,11 +310,22 @@ builder.Services.AddScoped<ISisLinkRepository, SisLinkRepository>();
 builder.Services.AddScoped<SisLinkReader>();
 builder.Services.AddScoped<ISisLinkService, SisLinkService>();
 builder.Services.AddScoped<ISisPostingService, SisPostingService>();
+// SCRIPT 133: every POST of data to SIS is logged (sis.SEND_LOG) by the client around the call; the branches matched with
+// SIS (GET /api/branches), the last sends and the "not posted" summary of Settings > SIS link; the worker's sweep.
+builder.Services.AddScoped<ISisSendsRepository, SisSendsRepository>();
+builder.Services.AddScoped<ISisSendLog, SisSendLog>();
+builder.Services.AddScoped<ISisBranchesService, SisBranchesService>();
+builder.Services.AddScoped<ISisSendsService, SisSendsService>();
 builder.Services.AddHostedService<SisPostingWorker>();
 
 // --- DI: services (Booking) ---
 builder.Services.AddScoped<IRoomService, RoomService>();
 builder.Services.AddScoped<IBookingService, BookingService>();
+// SCRIPT 133: bookings to SIS as income (behind "Send bookings to SIS"), the Whish transaction number, the rooms' branches.
+// The worker polls the data every minute: no queue in memory, nothing lost at a restart.
+builder.Services.AddScoped<IBookingSisRepository, BookingSisRepository>();
+builder.Services.AddScoped<IBookingSisService, BookingSisService>();
+builder.Services.AddHostedService<BookingSisWorker>();
 
 // Online deposits. The gateway client is a TYPED HttpClient (pooled handlers, no socket exhaustion);
 // its own calls carry short per-request timeouts, the client-wide one is only a backstop. Logged

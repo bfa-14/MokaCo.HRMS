@@ -154,7 +154,17 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND OBJECT_ID('booking.usp_WebsiteFeedback_GetList') IS NOT NULL
                                                        AND COL_LENGTH('booking.WEBSITE_FEEDBACK', 'IpHash') IS NOT NULL
                                                        AND EXISTS (SELECT 1 FROM security.PERMISSION WHERE Code = 'FEEDBACK_VIEW'), 1, 0),
-       N'booking.usp_WebsiteFeedback_Add, _GetList, WEBSITE_FEEDBACK.IpHash, permission FEEDBACK_VIEW');
+       N'booking.usp_WebsiteFeedback_Add, _GetList, WEBSITE_FEEDBACK.IpHash, permission FEEDBACK_VIEW'),
+ (133, N'133_sis_sends_branches_bookings.sql',     IIF(OBJECT_ID('sis.usp_Summary_Get') IS NOT NULL
+                                                       AND OBJECT_ID('sis.SEND_LOG') IS NOT NULL
+                                                       AND COL_LENGTH('sis.SETTINGS', 'InstalledAtUtc') IS NOT NULL
+                                                       AND COL_LENGTH('payroll.SIS_POSTING_ROW', 'SisErrors') IS NOT NULL
+                                                       AND COL_LENGTH('payroll.SIS_BRANCH_MAP', 'SisBranchCode') IS NOT NULL
+                                                       AND OBJECT_ID('sis.usp_PayrollSweep_GetDue') IS NOT NULL
+                                                       AND OBJECT_ID('booking.SIS_BOOKING') IS NOT NULL
+                                                       AND OBJECT_ID('booking.trg_BOOKING_PAYMENT_WhishNo') IS NOT NULL
+                                                       AND OBJECT_ID('sis.usp_Bookings_MarkNotAvailable') IS NOT NULL, 1, 0),
+       N'sis.usp_Summary_Get, SEND_LOG, SETTINGS, SIS_POSTING_ROW.SisErrors, SisBranchCode, PayrollSweep, SIS_BOOKING, WhishNo trigger');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

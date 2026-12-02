@@ -122,6 +122,16 @@ public static class Scripts
     public const string WebsiteFeedback132 = "docs/132_website_feedback.sql";
 
     /// <summary>
+    /// A send to SIS is never silent: schema sis, the send log (one row per POST of data to SIS, dry runs included), SIS's
+    /// answer per row of a payroll posting, the branch map with SIS's codes ("Employees with no branch go to" only for staff
+    /// with no branch), the payroll sweep after a restart, the summary of Settings > SIS link - and the bookings sent to SIS
+    /// as income (booking.SIS_BOOKING / SIS_BOOKING_PAYMENT, the rooms' branches, the payment method map, the Whish
+    /// transaction number with its trigger). Without it the payroll posting works as before (no log, no per-row answers),
+    /// bookings are not sent, a Whish payment needs no number, and the new pages answer 503.
+    /// </summary>
+    public const string SisSends133 = "docs/133_sis_sends_branches_bookings.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -208,5 +218,10 @@ public static class Scripts
         // The last procedure the script creates, and only objects of its own (it edits nothing production has): a run that
         // stopped half-way, or a database whose names it refused (its OWNER CHECK line, nothing applied), reads as missing.
         new(WebsiteFeedback132, "booking.usp_WebsiteFeedback_Add"),
+        // The last procedure the script creates, and only objects of its own (new objects, and nullable columns added to the
+        // SIS link's own tables, and one new trigger on booking.BOOKING_PAYMENT; nothing redefined): a run that stopped
+        // half-way, or a database whose names it refused (its OWNER CHECK line, nothing applied), reads as missing. The
+        // bookings part comes before it in the script, so the marker stands for it too.
+        new(SisSends133, "sis.usp_Summary_Get"),
     ];
 }

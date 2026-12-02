@@ -1,8 +1,12 @@
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Data.SqlClient;
 using MokaCo.HRMS.Model.Booking;
 using MokaCo.HRMS.Repository.Booking;
+using MokaCo.HRMS.Repository.Common;
 using MokaCo.HRMS.Repository.Core;
+using MokaCo.HRMS.Services.Booking.Sis;
+using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Services.Booking;
 
@@ -23,11 +27,15 @@ public class BookingService : IBookingService
     private readonly IRoomRepository _rooms;
     private readonly ISettingRepository _settings;
 
-    public BookingService(IBookingRepository bookings, IRoomRepository rooms, ISettingRepository settings)
+    /// <summary>Script 133: the booking's SIS state and the Whish numbers; null = not wired (tests), read as "before 133".</summary>
+    private readonly IBookingSisRepository? _sis;
+
+    public BookingService(IBookingRepository bookings, IRoomRepository rooms, ISettingRepository settings, IBookingSisRepository? sis = null)
     {
         _bookings = bookings;
         _rooms = rooms;
         _settings = settings;
+        _sis = sis;
     }
 
     /* ---- public ---------------------------------------------------------------------------- */
@@ -157,7 +165,30 @@ public class BookingService : IBookingService
             return null;
 
         booking.BalanceDue = BookingBalance.Owed(booking.Status, booking.BalanceDue);     // QA3 BKG-8
-        return new BookingStaffDetail { Booking = booking, Payments = receipt.Payments };
+        var detail = new BookingStaffDetail { Booking = booking, Payments = receipt.Payments };
+        await AddSisAsync(detail, bookingId);
+        return detail;
+    }
+
+    /// <summary>
+    /// Script 133: the booking's SIS state in short and each payment's Whish number and SIS state. Nothing while the script
+    /// is missing; a failure here never hides the booking (the drawer's SIS block reads its own endpoint).
+    /// </summary>
+    private async Task AddSisAsync(BookingStaffDetail detail, int bookingId)
+    {
+        if (_sis is null) return;
+        try
+        {
+            var store = await _sis.GetAsync(bookingId);
+            if (store.Booking is not { } row) return;
+            detail.Sis = BookingSisViews.Brief(row, store.Payments, DateTime.UtcNow);
+            foreach (var p in store.Payments)
+                detail.PaymentSis[p.PaymentId] = new BookingPaymentSisInfo(p.WhishTransactionNo, p.IsRefund ? null : p.SisState, p.SisPaymentNumber);
+        }
+        catch (MissingScriptException)
+        {
+            // before script 133: no SIS state, no Whish numbers
+        }
     }
 
     public Task<BookingStatusChanged?> SetStatusAsync(int bookingId, BookingStatusRequest request, int actedByUserId)
@@ -165,8 +196,23 @@ public class BookingService : IBookingService
             bookingId, request.Status, actedByUserId, request.EffectiveNote,
             string.IsNullOrWhiteSpace(request.CancelledBy) ? "Staff" : request.CancelledBy.Trim());
 
-    public Task<PaymentAdded?> AddPaymentAsync(int bookingId, BookingPaymentRequest request, int receivedByUserId)
-        => _bookings.AddPaymentAsync(bookingId, request, receivedByUserId);
+    /// <summary>
+    /// Records a payment. Script 133: a Whish payment carries its Whish transaction number (refused without one, or with a
+    /// number already on another payment: 400 / 409 as WorkflowException), stored in the payment's own transaction.
+    /// </summary>
+    public async Task<PaymentAdded?> AddPaymentAsync(int bookingId, BookingPaymentRequest request, int receivedByUserId)
+    {
+        var method = (await _rooms.GetPaymentMethodsAsync()).FirstOrDefault(m => m.PaymentMethodId == request.PaymentMethodId);
+        request.WhishTransactionNo = await WhishNumberAsync(method?.Name, request.WhishTransactionNo, isRefund: false);
+        try
+        {
+            return await _bookings.AddPaymentAsync(bookingId, request, receivedByUserId);
+        }
+        catch (SqlException ex) when (request.WhishTransactionNo is not null && IsWhishDuplicate(ex))
+        {
+            throw await WhishTakenAsync(request.WhishTransactionNo, isRefund: false);
+        }
+    }
 
     public async Task<RefundOutcome> AddRefundAsync(int bookingId, BookingRefundRequest request, int receivedByUserId)
     {
@@ -174,8 +220,59 @@ public class BookingService : IBookingService
         if (method is null)
             return new RefundOutcome { Error = error };
 
-        var added = await _bookings.AddRefundAsync(bookingId, request.Amount, method.PaymentMethodId, request.Reference, receivedByUserId);
+        var number = await WhishNumberAsync(method.Name, request.WhishTransactionNo, isRefund: true);
+        RefundAdded? added;
+        try
+        {
+            added = await _bookings.AddRefundAsync(bookingId, request.Amount, method.PaymentMethodId, request.Reference, receivedByUserId, number);
+        }
+        catch (SqlException ex) when (number is not null && IsWhishDuplicate(ex))
+        {
+            throw await WhishTakenAsync(number, isRefund: true);
+        }
         return new RefundOutcome { Added = added, Method = method, ResolvedBy = resolvedBy };
+    }
+
+    /// <summary>
+    /// THE WHISH NUMBER (script 133): required with the method Whish, refused with any other, at most 50 characters, and
+    /// never one already recorded on another payment (payments and refunds counted apart; an online Whish payment counts
+    /// with its order id). Returns the number to store, or null. Before the script nothing is required and nothing stored.
+    /// </summary>
+    private async Task<string?> WhishNumberAsync(string? methodName, string? value, bool isRefund)
+    {
+        if (_sis is null) return null;
+        var (number, problem) = BookingSisRules.NormalizeWhishNumber(value);
+        if (problem is not null) throw new WorkflowException(400, problem);
+        var whish = BookingSisRules.IsWhish(methodName);
+        if (!whish && number is not null) throw new WorkflowException(400, BookingSisRules.WhishNumberOnlyWhish);
+        if (!whish) return null;
+
+        WhishNumberOwner? owner;
+        try
+        {
+            owner = number is null ? null : await _sis.FindWhishNumberAsync(number, isRefund);
+            if (number is null)
+                await _sis.FindWhishNumberAsync("-", isRefund);      // asks only whether script 133 is there
+        }
+        catch (MissingScriptException)
+        {
+            return null;      // before script 133: as before (no number required, none stored)
+        }
+        if (number is null) throw new WorkflowException(400, BookingSisRules.WhishNumberRequired);
+        if (owner is not null) throw new WorkflowException(409, BookingSisRules.WhishNumberTaken(owner));
+        return number;
+    }
+
+    /// <summary>The trigger's unique index refused a number another payment recorded meanwhile (the race the check cannot see).</summary>
+    private static bool IsWhishDuplicate(SqlException ex)
+        => ex.Number is 2601 or 2627 || ex.Message.Contains("UX_PAYMENT_WHISH_Number", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<WorkflowException> WhishTakenAsync(string number, bool isRefund)
+    {
+        var owner = _sis is null ? null : await _sis.FindWhishNumberAsync(number, isRefund);
+        return new WorkflowException(409, owner is not null
+            ? BookingSisRules.WhishNumberTaken(owner)
+            : "This Whish transaction number is already recorded on another payment.");
     }
 
     /// <summary>

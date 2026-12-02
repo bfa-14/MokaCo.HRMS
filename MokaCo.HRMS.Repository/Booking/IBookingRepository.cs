@@ -62,7 +62,9 @@ public interface IBookingRepository
     Task<PaymentAdded?> AddPaymentAsync(int bookingId, BookingPaymentRequest request, int receivedByUserId);
 
     /// <summary>Records money going back (booking.usp_Refund_Add): a negative BOOKING_PAYMENT line, IsRefund = 1 (SQL 74 lets it in).</summary>
-    Task<RefundAdded?> AddRefundAsync(int bookingId, decimal amount, int paymentMethodId, string? reference, int receivedByUserId);
+    /// <param name="whishTransactionNo">Script 133: stored with the refund in its own transaction (booking.PAYMENT_WHISH); null = none.</param>
+    Task<RefundAdded?> AddRefundAsync(int bookingId, decimal amount, int paymentMethodId, string? reference, int receivedByUserId,
+        string? whishTransactionNo = null);
 
     /// <summary>All three result sets behind a printed receipt. Header is null when the id is unknown.</summary>
     Task<BookingReceipt> GetReceiptAsync(int bookingId);

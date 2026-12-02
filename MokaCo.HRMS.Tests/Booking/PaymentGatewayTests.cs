@@ -786,7 +786,7 @@ public class PaymentGatewayTests
         rig.State(WhishOptions.AttemptId(Ref, 1), openedIn: GatewayModes.Live);        // but this guest paid in live
         rig.Whish.Setup(w => w.GetStatusAsync($"{Ref}-A1", "USD", It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WhishCollectLookup(WhishLookupKind.Found, "success", "96170000000"));
-        rig.Deposits.Setup(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", $"{Ref}-A1", "96170000000", PaymentMethods.WhishLineName))
+        rig.Deposits.Setup(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", $"{Ref}-A1", $"{Ref}-A1", PaymentMethods.WhishLineName))   // script 133: the Whish id, not the phone
             .ReturnsAsync(new OnlinePaymentRecorded { Outcome = OnlinePaymentRecorded.Confirmed, BookingRef = Ref, Status = "Confirmed", PaidAmount = 30m });
 
         var settled = await rig.Service.SettleAsync(Ref, SettleTrigger.GatewayReturn);

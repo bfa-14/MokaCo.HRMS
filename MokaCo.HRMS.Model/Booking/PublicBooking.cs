@@ -312,4 +312,16 @@ public class BookingStaffDetail
 {
     public BookingRefDetail Booking { get; set; } = new();
     public List<ReceiptPayment> Payments { get; set; } = [];
+
+    /// <summary>Script 133: the booking's SIS state in short (null while the script is missing).</summary>
+    public BookingSisSummary? Sis { get; set; }
+
+    /// <summary>Script 133: each payment line's Whish number and SIS state, by PaymentId.</summary>
+    public Dictionary<int, BookingPaymentSisInfo> PaymentSis { get; set; } = [];
 }
+
+/// <summary>The SIS state of a booking in short, for the staff detail (script 133).</summary>
+public sealed record BookingSisSummary(string State, string Message, string? InvoiceNumber, bool Attention);
+
+/// <summary>A payment line's Whish number (Whish only) and its SIS state (null = not sent, or a refund).</summary>
+public sealed record BookingPaymentSisInfo(string? WhishTransactionNo, string? SisState, string? SisPaymentNumber);

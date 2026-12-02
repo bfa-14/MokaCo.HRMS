@@ -12,7 +12,8 @@
      * carry production's payment keys (script 119). The test server has its own signing key, so it cannot
        open them - and a saved key it cannot open hides the test keys of its own server file;
      * carry production's SIS link (script 127): switched on, with a SIS user encrypted by production's key, so
-       every test approval would record a failed posting to SIS.
+       every test approval would record a failed posting to SIS; and (script 133) send by itself, once a test SIS link
+       is switched on, a run production approved and never posted, or a booking production took (bookings to SIS).
    It also turns the copy's Google sign-in gate off (docs/97_google_signin_gate.sql): production's
    switch would otherwise come along, and the test copy's gate is turned on by hand when it is tried.
 
@@ -116,6 +117,29 @@ IF OBJECT_ID(N'payroll.SIS_LINK', N'U') IS NOT NULL
                              UPDATE payroll.SIS_LINK SET CredentialsCipher = NULL WHERE CredentialsAtUtc < @At AND CredentialsCipher IS NOT NULL;',
          N'@At DATETIME2(0)', @At = @RestoredUtc;
 
+/* 7. The sends to SIS (script 133; a backup older than it has no such table). The copy's posting log and send log stay
+      (they are what one comes here to look at), but what production approved or recorded before the restore is never
+      sent again from here to another SIS: the payroll sweep posts by itself only runs approved after
+      sis.SETTINGS.InstalledAtUtc, which is moved to the moment of the restore (the copy's day). A run approved on
+      the test side afterwards is newer and is swept as usual. Idempotent: a later moment is kept. */
+IF OBJECT_ID(N'sis.SETTINGS', N'U') IS NOT NULL AND @RestoredUtc IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE sis.SETTINGS SET InstalledAtUtc = @At WHERE SettingsId = 1 AND InstalledAtUtc < @At;',
+         N'@At DATETIME2(0)', @At = @RestoredUtc;
+
+/* 8. Bookings to SIS (script 133's bookings part). "Send bookings to SIS" is switched OFF on the copy, and its first day
+      (only bookings created from it are ever sent, and the worker sends nothing of an older booking - its copied SIS state
+      included) is moved to the day AFTER the restore in Beirut, so no booking production took - not even one of the
+      restore's own day - is ever sent from here to another SIS. The copied SIS states stay as they are (posted, refused,
+      waiting) for reading. Switched on later on the test side, it keeps this day (bookings made on the test side from the
+      next day are sent to the test SIS). Idempotent: a later day is kept. */
+DECLARE @BookingsFrom DATE = DATEADD(DAY, 1, CAST(@RestoredUtc AT TIME ZONE 'UTC' AT TIME ZONE 'Middle East Standard Time' AS DATE));
+IF COL_LENGTH(N'sis.SETTINGS', N'BookingsFromDate') IS NOT NULL AND @BookingsFrom IS NOT NULL
+    EXEC sys.sp_executesql N'UPDATE sis.SETTINGS
+                             SET BookingsOn = 0,
+                                 BookingsFromDate = CASE WHEN BookingsFromDate IS NULL OR BookingsFromDate < @Day THEN @Day ELSE BookingsFromDate END
+                             WHERE SettingsId = 1;',
+         N'@Day DATE', @Day = @BookingsFrom;
+
 COMMIT;
 
 /* What it left, for the operator to read. */
@@ -142,3 +166,13 @@ IF OBJECT_ID(N'payroll.SIS_LINK', N'U') IS NOT NULL
        (SELECT COUNT(*) FROM payroll.SIS_LINK WHERE [Enabled] = 1 AND ModifiedAtUtc < @At)                      AS CopiedSisLinkOn,
        (SELECT COUNT(*) FROM payroll.SIS_LINK WHERE CredentialsCipher IS NOT NULL AND CredentialsAtUtc < @At)   AS CopiedSisUser;',
          N'@At DATETIME2(0)', @At = @RestoredUtc;
+
+IF COL_LENGTH(N'sis.SETTINGS', N'BookingsFromDate') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT CAST(ISNULL(BookingsOn, 0) AS BIT) AS SendBookingsToSis, BookingsFromDate AS BookingsSentFrom
+       FROM sis.SETTINGS WHERE SettingsId = 1;';
+
+IF OBJECT_ID(N'sis.SETTINGS', N'U') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT InstalledAtUtc AS SisSweepFromUtc,
+       (SELECT COUNT(*) FROM payroll.PAYROLL_RUN r WHERE r.[Status] = ''Approved'' AND r.ApprovedAt >= s.InstalledAtUtc
+          AND NOT EXISTS (SELECT 1 FROM payroll.SIS_POSTING p WHERE p.PayrollRunId = r.PayrollRunId)) AS RunsTheSweepWouldSend
+       FROM sis.SETTINGS s WHERE s.SettingsId = 1;';

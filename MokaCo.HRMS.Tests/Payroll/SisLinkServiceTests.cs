@@ -52,7 +52,7 @@ public class SisLinkServiceTests
 
         public Task<SisWorkingDay?> GetWorkingDayAsync(CancellationToken cancellationToken = default) { Calls.Add("day"); return Task.FromResult(Day); }
 
-        public Task<SisImportResult> ImportAsync(IReadOnlyList<SisImportRow> rows, bool dryRun, CancellationToken cancellationToken = default)
+        public Task<SisImportResult> ImportAsync(IReadOnlyList<SisImportRow> rows, bool dryRun, SisSendContext? context = null, CancellationToken cancellationToken = default)
         {
             Calls.Add(dryRun ? "dry" : "import");
             Imports.Add(rows);
@@ -67,13 +67,20 @@ public class SisLinkServiceTests
         public Task<IReadOnlyList<SisExpenseRow>> FindPostedAsync(string referencePrefix, CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<SisExpenseRow>>([]);
 
+        public List<SisSendContext?> Contexts { get; } = [];
+        public int? LastSendId => null;
+        public Task<IReadOnlyList<SisBranchFull>> GetBranchesAsync(bool includeInactive, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<SisBranchFull>>([]);
+        public Task<string> PostLoggedAsync(string path, object body, bool dryRun, SisSendContext? context, Func<int, string, SisSendVerdict> classify,
+            string what, CancellationToken cancellationToken = default) => throw new NotSupportedException("not used by these tests");
+
         public Task SignOutAsync(CancellationToken cancellationToken = default) { Calls.Add("signOut"); return Task.CompletedTask; }
     }
 
     private sealed class Factory(FakeSis sis) : ISisClientFactory
     {
         public List<(string Url, string? Key)> Made { get; } = [];
-        public ISisClient Create(string baseUrl, string? databaseKey = null) { Made.Add((baseUrl, databaseKey)); return sis; }
+        public ISisClient Create(string baseUrl, string? databaseKey = null, ISisSendLog? sendLog = null) { Made.Add((baseUrl, databaseKey)); return sis; }
     }
 
     private static readonly DateTime Saved = new(2026, 11, 20, 8, 15, 30, 123, DateTimeKind.Utc);

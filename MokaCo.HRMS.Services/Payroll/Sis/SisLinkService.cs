@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using MokaCo.HRMS.Model.Payroll;
+using MokaCo.HRMS.Repository.Common;
 using MokaCo.HRMS.Repository.Payroll;
 using MokaCo.HRMS.Services.Booking.Payments;
 using MokaCo.HRMS.Services.Workflow;
@@ -45,16 +46,30 @@ public sealed record SisLinkState(
     (string Email, string Password)? Credentials,
     bool CredentialsUnreadable,
     string? Problem,
-    string? ProblemCode = null)
+    string? ProblemCode = null,
+    SisBranchMatchStore? Matches = null)
 {
-    public SisPlanSettings PlanSettings => new(
-        Link.CategoryName, Link.PaymentType, Link.DateRule, Link.DefaultSisBranchId, Link.DefaultSisBranchName,
-        Branches.Where(b => b.SisBranchId is not null)
-                .ToDictionary(b => b.BranchId, b => (b.SisBranchId!.Value, b.SisBranchName)));
+    /// <summary>
+    /// The map as the planner reads it: with script 133, SIS's code and head-office flag saved with each match
+    /// (sis.usp_BranchMap_Get); before it, the map of payroll.usp_SisLink_Get (names only).
+    /// </summary>
+    public SisPlanSettings PlanSettings => new(Link.CategoryName, Link.PaymentType, Link.DateRule, NoBranch, Map);
+
+    /// <summary>"Employees with no branch go to" (the link's default SIS branch): only for staff with no branch.</summary>
+    public SisMatch? NoBranch => Matches is { NoBranch: var m }
+        ? (m.DefaultSisBranchId is { } id ? new SisMatch(id, m.DefaultSisBranchCode, m.DefaultSisBranchName ?? Link.DefaultSisBranchName, m.DefaultSisIsHeadOffice) : null)
+        : (Link.DefaultSisBranchId is { } d ? new SisMatch(d, null, Link.DefaultSisBranchName) : null);
+
+    public IReadOnlyDictionary<int, SisMatch> Map => Matches is not null
+        ? Matches.Branches.Where(b => b.SisBranchId is not null)
+                 .ToDictionary(b => b.BranchId, b => new SisMatch(b.SisBranchId!.Value, b.SisBranchCode, b.SisBranchName, b.SisIsHeadOffice))
+        : Branches.Where(b => b.SisBranchId is not null)
+                  .ToDictionary(b => b.BranchId, b => new SisMatch(b.SisBranchId!.Value, null, b.SisBranchName));
 }
 
 /// <summary>Reads the link and tells what stops it from signing in to SIS (the same reading for the settings page and a posting).</summary>
-public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector protector, SisServerFacts server, ILogger<SisLinkReader>? log = null)
+public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector protector, SisServerFacts server, ILogger<SisLinkReader>? log = null,
+    ISisSendsRepository? sends = null)
 {
     public bool Production => server.Production;
 
@@ -114,7 +129,21 @@ public sealed class SisLinkReader(ISisLinkRepository repo, GatewayKeyProtector p
             : string.IsNullOrWhiteSpace(link.CompanyRef) ? ("The SIS company is not set. Enter its id or code on the SIS link page.", SisProblemCodes.NoCompany)
             : link.SignInRefusedAtUtc is { } refused ? (SignInRefusedProblem(refused), SisProblemCodes.SignInRefused)
             : ((string?)null, (string?)null);
-        return new SisLinkState(link, store.Branches, effective, server.DefaultUrl, credentials, unreadable, problem, code);
+        return new SisLinkState(link, store.Branches, effective, server.DefaultUrl, credentials, unreadable, problem, code, await MatchesAsync());
+    }
+
+    /// <summary>The map with SIS's codes (script 133); null while the script is not applied (the older map is used).</summary>
+    private async Task<SisBranchMatchStore?> MatchesAsync()
+    {
+        if (sends is null) return null;
+        try
+        {
+            return await sends.GetBranchMapAsync();
+        }
+        catch (MissingScriptException)
+        {
+            return null;
+        }
     }
 }
 
@@ -184,12 +213,14 @@ public interface ISisLinkService
     Task<SisActionResult> SaveCredentialsAsync(SisCredentialsRequest request, int userId);
     Task<SisActionResult> DeleteCredentialsAsync(int userId);
     Task<SisActionResult> SaveBranchMapAsync(SisBranchMapRequest request, int userId);
-    Task<SisTestResult> TestAsync(CancellationToken cancellationToken = default);
+    /// <param name="userId">Who pressed "Test connection" (for the send log of its sample check).</param>
+    Task<SisTestResult> TestAsync(CancellationToken cancellationToken = default, int? userId = null);
     Task<SisBranchesResult> GetSisBranchesAsync(CancellationToken cancellationToken = default);
 }
 
 public sealed class SisLinkService(
-    ISisLinkRepository repo, SisLinkReader reader, GatewayKeyProtector protector, ISisClientFactory clients) : ISisLinkService
+    ISisLinkRepository repo, SisLinkReader reader, GatewayKeyProtector protector, ISisClientFactory clients,
+    ISisSendsRepository? sends = null, ISisSendLog? sendLog = null) : ISisLinkService
 {
     public const string SampleReference = "HRMS-TEST";
 
@@ -219,6 +250,11 @@ public sealed class SisLinkService(
 
         request.BaseUrl = url;
         request.DatabaseKey = key;
+        // Script 133: "Employees with no branch go to" (the default SIS branch) is saved with the branch matches (PUT
+        // /api/sis/branches), never here: the stored choice is kept whatever the body says.
+        var stored = (await repo.GetLinkAsync()).Link;
+        request.DefaultSisBranchId = stored.DefaultSisBranchId;
+        request.DefaultSisBranchName = stored.DefaultSisBranchName;
         await WorkflowSqlErrors.MapAsync(async () => { await repo.SaveLinkAsync(request, userId); return true; });
         return new SisActionResult(true, request.Enabled
             ? "Saved. The SIS link is on: each approved payroll run is posted to SIS."
@@ -253,7 +289,30 @@ public sealed class SisLinkService(
         if (items.GroupBy(i => i.branchId).Any(g => g.Count() > 1))
             throw new WorkflowException(400, "Each HRMS branch can be given one SIS branch only.");
 
-        await WorkflowSqlErrors.MapAsync(async () => { await repo.SaveBranchMapAsync(JsonSerializer.Serialize(items, Json), userId); return true; });
+        // Script 133: through the map with SIS's codes, keeping the code saved for a row whose SIS branch did not change
+        // (this older request has no codes); the "no branch" choice is left as it is.
+        var saved = false;
+        if (sends is not null)
+        {
+            try
+            {
+                var current = (await sends.GetBranchMapAsync()).Branches.Where(b => b.SisBranchId is not null).ToDictionary(b => b.BranchId);
+                var withCodes = items.Select(i => new
+                {
+                    i.branchId, i.sisBranchId, sisBranchName = i.sisBranchName,
+                    sisBranchCode = current.TryGetValue(i.branchId, out var c) && c.SisBranchId == i.sisBranchId ? c.SisBranchCode : null,
+                    isHeadOffice = current.TryGetValue(i.branchId, out var h) && h.SisBranchId == i.sisBranchId && h.SisIsHeadOffice,
+                }).ToList();
+                await WorkflowSqlErrors.MapAsync(async () => { await sends.SaveBranchMapAsync(JsonSerializer.Serialize(withCodes, Json), false, null, userId); return true; });
+                saved = true;
+            }
+            catch (MissingScriptException)
+            {
+                // before script 133: the older map
+            }
+        }
+        if (!saved)
+            await WorkflowSqlErrors.MapAsync(async () => { await repo.SaveBranchMapAsync(JsonSerializer.Serialize(items, Json), userId); return true; });
         return new SisActionResult(true, items.Count == 1 ? "Saved: 1 HRMS branch has a SIS branch." : $"Saved: {items.Count} HRMS branches have a SIS branch.");
     }
 
@@ -285,7 +344,7 @@ public sealed class SisLinkService(
     /// user (back-dating); SIS checks closed days only when it really saves, never in a dry run. Works with the link off,
     /// so it can be set up first.
     /// </summary>
-    public async Task<SisTestResult> TestAsync(CancellationToken cancellationToken = default)
+    public async Task<SisTestResult> TestAsync(CancellationToken cancellationToken = default, int? userId = null)
     {
         var clock = Stopwatch.StartNew();
         var steps = new List<SisTestStep>();
@@ -299,10 +358,10 @@ public sealed class SisLinkService(
             return Done();
         }
 
-        var client = clients.Create(state.EffectiveUrl, state.Link.DatabaseKey);
+        var client = clients.Create(state.EffectiveUrl, state.Link.DatabaseKey, sendLog);
         try
         {
-            branches = await TestWithAsync(client, state, steps, cancellationToken);
+            branches = await TestWithAsync(client, state, steps, userId, cancellationToken);
         }
         finally
         {
@@ -312,7 +371,7 @@ public sealed class SisLinkService(
     }
 
     /// <summary>The steps of <see cref="TestAsync"/> once the link reads well; returns SIS's branches (empty when it never got there).</summary>
-    private async Task<IReadOnlyList<SisBranch>> TestWithAsync(ISisClient client, SisLinkState state, List<SisTestStep> steps,
+    private async Task<IReadOnlyList<SisBranch>> TestWithAsync(ISisClient client, SisLinkState state, List<SisTestStep> steps, int? userId,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<SisBranch> branches = [];
@@ -377,12 +436,12 @@ public sealed class SisLinkService(
 
         /* every mapped SIS branch must be one of the user's active branches */
         var plan = state.PlanSettings;
-        var wanted = plan.BranchMap.Values.Select(v => (v.SisBranchId, v.SisBranchName))
-            .Concat(plan.DefaultSisBranchId is { } d ? [(d, plan.DefaultSisBranchName)] : [])
+        var wanted = plan.BranchMap.Values.Select(v => (v.SisBranchId, v.Name))
+            .Concat(plan.NoBranch is { } d ? [(d.SisBranchId, d.Name)] : [])
             .DistinctBy(v => v.Item1).ToList();
         var lost = wanted.Where(w => branches.All(b => b.Id != w.Item1)).Select(w => w.Item2 ?? $"#{w.Item1}").ToList();
         if (wanted.Count == 0)
-            steps.Add(new SisTestStep("branches", "warn", "No HRMS branch has a SIS branch yet, and there is no default SIS branch. Choose them below."));
+            steps.Add(new SisTestStep("branches", "warn", "No HRMS branch is matched with SIS yet. Match them on the Branches part of this page: an unmatched branch is not sent."));
         else if (lost.Count > 0)
             steps.Add(new SisTestStep("branches", "fail", $"These SIS branches are not among the SIS user's active branches: {string.Join(", ", lost)}."));
         else
@@ -419,7 +478,8 @@ public sealed class SisLinkService(
                 if (periodEnd) samples.Add(Sample(2, shown, "HRMS connection test, an earlier day (not saved)"));
                 try
                 {
-                    var answer = await client.ImportAsync(samples, dryRun: true, cancellationToken);
+                    // logged like every POST of data to SIS (a check of a payroll expense, with no run)
+                    var answer = await client.ImportAsync(samples, dryRun: true, new SisSendContext(SisSendKinds.PayrollCheck, UserId: userId), cancellationToken);
                     List<SisImportError> ErrorsOf(int row) => answer.Rows.Where(r => r.RowNumber == row).SelectMany(r => r.Errors ?? [])
                         .Where(e => !string.IsNullOrWhiteSpace(e.Message)).ToList();
                     var errors = ErrorsOf(1).Select(e => e.Message!.Trim()).Distinct().ToList();

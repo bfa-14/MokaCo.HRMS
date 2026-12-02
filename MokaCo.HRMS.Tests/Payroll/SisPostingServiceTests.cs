@@ -59,10 +59,11 @@ public class SisPostingServiceTests
         public Task<SisLookups> GetLookupsAsync(CancellationToken cancellationToken = default) { Calls.Add("lookups"); return Task.FromResult(Lookups); }
         public Task<SisWorkingDay?> GetWorkingDayAsync(CancellationToken cancellationToken = default) { Calls.Add("day"); return Task.FromResult(Day); }
 
-        public Task<SisImportResult> ImportAsync(IReadOnlyList<SisImportRow> rows, bool dryRun, CancellationToken cancellationToken = default)
+        public Task<SisImportResult> ImportAsync(IReadOnlyList<SisImportRow> rows, bool dryRun, SisSendContext? context = null, CancellationToken cancellationToken = default)
         {
             Calls.Add(dryRun ? "dry" : "import");
             Imports.Add((dryRun, rows));
+            Contexts.Add(context);
             if (!dryRun) BeforeRealImport?.Invoke();
             if (!dryRun && RealImportFails is not null) throw RealImportFails;
             return Task.FromResult(Answer?.Invoke(dryRun) ?? new SisImportResult
@@ -81,6 +82,13 @@ public class SisPostingServiceTests
                 Existing.Where(e => (e.Reference ?? string.Empty).StartsWith(referencePrefix, StringComparison.OrdinalIgnoreCase)).ToList());
         }
 
+        public List<SisSendContext?> Contexts { get; } = [];
+        public int? LastSendId => null;
+        public Task<IReadOnlyList<SisBranchFull>> GetBranchesAsync(bool includeInactive, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<SisBranchFull>>([]);
+        public Task<string> PostLoggedAsync(string path, object body, bool dryRun, SisSendContext? context, Func<int, string, SisSendVerdict> classify,
+            string what, CancellationToken cancellationToken = default) => throw new NotSupportedException("not used by these tests");
+
         public Task SignOutAsync(CancellationToken cancellationToken = default)
         {
             Calls.Add("signOut");
@@ -92,7 +100,7 @@ public class SisPostingServiceTests
     {
         public List<string> Urls { get; } = [];
         public List<string?> Keys { get; } = [];
-        public ISisClient Create(string baseUrl, string? databaseKey = null) { Urls.Add(baseUrl); Keys.Add(databaseKey); return sis; }
+        public ISisClient Create(string baseUrl, string? databaseKey = null, ISisSendLog? sendLog = null) { Urls.Add(baseUrl); Keys.Add(databaseKey); return sis; }
     }
 
     private sealed record Finished(int Id, string Status, string? Message, DateTime? Date, decimal? Total, string? Numbers, string? RowsJson, int? RetryAfter);
@@ -449,7 +457,7 @@ public class SisPostingServiceTests
         world.Costs.Add(new SisBranchCost { BranchId = 5, BranchName = "Jbeil", EmployeeCount = 1, TotalUsd = 10m });
         var unmapped = await world.Service().PostAsync(12, 7, SisTriggers.Approve);
         Assert.Equal("Failed", unmapped.Status);
-        Assert.Contains("Jbeil has no SIS branch.", unmapped.Message);
+        Assert.Contains("Match the branch Jbeil with SIS first.", unmapped.Message);        // script 133: never the default SIS branch
         Assert.DoesNotContain("dry", world.Sis.Calls);
 
         var refused = new World();
@@ -537,7 +545,7 @@ public class SisPostingServiceTests
         // any other refusal of the real import keeps SIS's words as before
         var other = new World();
         other.Sis.Answer = dry => dry
-            ? new SisImportResult { DryRun = true, Rows = [new SisImportRowResult { RowNumber = 1, Action = "add" }] }
+            ? new SisImportResult { DryRun = true, Rows = [new SisImportRowResult { RowNumber = 1, Action = "add" }, new SisImportRowResult { RowNumber = 2, Action = "add" }] }
             : new SisImportResult { DryRun = false, Rows = [new SisImportRowResult { RowNumber = 1, Action = "error", Errors = [new SisImportError { Field = "amount", Message = "The amount must be more than 0." }] }], Failed = 1 };
         Assert.StartsWith("SIS refused the expenses: Hamra: The amount must be more than 0.", (await other.Service().PostAsync(12, 7, SisTriggers.Approve)).Message);
     }
@@ -658,6 +666,25 @@ public class SisPostingServiceTests
         Assert.Null((await world.Service().GetRunAsync(12))!.MessageCode);
 
         Assert.Equal(SisMessageCodes.LinkOff, (await new World(enabled: false).Service().GetRunAsync(12))!.MessageCode);
+    }
+
+    [Fact]
+    public async Task A_run_with_nothing_to_post_is_settled_not_Not_posted_and_offers_no_Send_again()
+    {
+        // review R1-1: a run whose only line is an expense refund (cost 0 for SIS) ended Skipped "Nothing to post": nothing
+        // is missing in SIS, so the page neither says "Not posted to SIS" nor offers a "Send again" that only skips again
+        var world = new World();
+        world.Attempts.Add(new SisPostingAttempt { Attempt = 1, Status = "Skipped", Message = "Nothing to post: every branch's total is 0 or less.", StartedAtUtc = DateTime.UtcNow });
+        var view = await world.Service().GetRunAsync(12);
+        Assert.Equal((SisPostingStates.Skipped, false, false, (string?)null), (view!.State, view.NotPosted, view.CanPost, view.NotPostedLabel));
+        Assert.Equal("Nothing to post: every branch's total is 0 or less.", view.Message);
+        Assert.True(SisPostingService.IsNothingToPost(world.Attempts[0]));
+
+        // the link off at the approval is a Skipped attempt too, but one that still waits for "Send again"
+        world.Attempts[0] = new SisPostingAttempt { Attempt = 1, Status = "Skipped", Message = SisPostingService.LinkOffAtApprovalMessage, StartedAtUtc = DateTime.UtcNow };
+        var linkOff = await world.Service().GetRunAsync(12);
+        Assert.Equal((true, true), (linkOff!.NotPosted, linkOff.CanPost));
+        Assert.False(SisPostingService.IsNothingToPost(world.Attempts[0]));
     }
 
     [Fact]
