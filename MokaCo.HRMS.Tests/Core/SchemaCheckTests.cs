@@ -192,7 +192,6 @@ public class SchemaCheckTests
     {
         var marker = Assert.Single(Scripts.Required, m => m.Script == Scripts.PunchPlacement131);
         Assert.Equal("attendance.usp_PunchCheck_Decide", marker.Object);
-        Assert.Same(marker, Scripts.Required[^1]);
 
         var text = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Docs())!, Scripts.PunchPlacement131));
         var creates = Regex.Matches(text, @"CREATE\s+(?:OR\s+ALTER\s+)?(?:PROCEDURE|PROC|FUNCTION|TABLE|VIEW|TRIGGER)\s+\[?(\w+)\]?\.\[?(\w+)\]?",

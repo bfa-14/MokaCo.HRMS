@@ -148,4 +148,32 @@ public class PayrollSisControllerTests
 
         queue.Verify(q => q.Enqueue(It.IsAny<int>(), It.IsAny<int?>()), Times.Never());
     }
+
+    [Fact]
+    public async Task Check_with_SIS_takes_the_same_two_permissions_and_never_the_request_s_token()
+    {
+        var (denied, deniedPosting, _) = Make(["PAYROLL_VIEW"]);
+        var refused = Assert.IsType<ObjectResult>(await denied.Check(12));
+        Assert.Equal(403, refused.StatusCode);
+        deniedPosting.Verify(p => p.CheckAsync(It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()), Times.Never());
+
+        foreach (var permission in new[] { "SIS_LINK_ADMIN", "PAYROLL_APPROVE" })
+        {
+            var (controller, posting, _) = Make([permission], browserGone: true);
+            var tokens = new List<CancellationToken>();
+            posting.Setup(p => p.CheckAsync(12, 7, It.IsAny<CancellationToken>()))
+                .Returns((int run, int? user, CancellationToken token) =>
+                {
+                    tokens.Add(token);
+                    return Task.FromResult<SisCheckResult?>(new SisCheckResult("ok", "SIS checked 1 row and would take it (nothing was saved).",
+                        DateTime.UtcNow, "2026-11-30", 10m, 41, [], [], []));
+                });
+            Assert.IsType<OkObjectResult>(await controller.Check(12));
+            Assert.False(Assert.Single(tokens).CanBeCanceled);
+            Assert.IsType<NotFoundObjectResult>(await controller.Check(99));
+        }
+        var action = typeof(PayrollSisController).GetMethod(nameof(PayrollSisController.Check))!;
+        Assert.Empty(action.GetCustomAttributes<HasPermissionAttribute>());
+        Assert.DoesNotContain(action.GetParameters(), p => p.ParameterType == typeof(CancellationToken));
+    }
 }

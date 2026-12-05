@@ -88,6 +88,10 @@ public class BookingRefundRequest
 
     /// <summary>The transfer or card slip number, when there is one. Optional.</summary>
     public string? Reference { get; set; }
+
+    /// <summary>Script 133: the Whish transaction number, REQUIRED when the method is Whish (at most 50 characters; a number
+    /// already recorded on another refund is refused). Ignored before the script.</summary>
+    public string? WhishTransactionNo { get; set; }
 }
 
 /// <summary>POST /api/bookings/{id}/payments — one movement of money against one booking.</summary>
@@ -100,6 +104,10 @@ public class BookingPaymentRequest
 
     /// <summary>Card slip, transfer number, whatever there is to write down. Optional.</summary>
     public string? Reference { get; set; }
+
+    /// <summary>Script 133: the Whish transaction number, REQUIRED when the method is Whish (at most 50 characters; a number
+    /// already recorded on another payment is refused). Ignored before the script.</summary>
+    public string? WhishTransactionNo { get; set; }
 }
 
 /// <summary>

@@ -689,7 +689,9 @@ public sealed class OnlineDepositService : IOnlineDepositService
     /// </summary>
     private async Task<(Settlement Settlement, bool Changed)> RecordWhishPaidAsync(string bookingRef, string externalId, string? payerPhone, decimal deposit, string currency)
     {
-        var recorded = await _deposits.ConfirmOnlinePaymentAsync(bookingRef, deposit, currency, externalId, payerPhone, PaymentMethods.WhishLineName)
+        // Script 133: the transaction id is our Whish id for the attempt (MC-XXXXXXXX-A1), the number Whish knows the payment by
+        // and refunds use - not the payer's phone, which is kept on the booking by SetWhishPayerAsync below.
+        var recorded = await _deposits.ConfirmOnlinePaymentAsync(bookingRef, deposit, currency, externalId, externalId, PaymentMethods.WhishLineName)
                        ?? throw new InvalidOperationException($"Recording the Whish deposit of {bookingRef} returned nothing.");
 
         var changed = recorded.Outcome != OnlinePaymentRecorded.Replay;

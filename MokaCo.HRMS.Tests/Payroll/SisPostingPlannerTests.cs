@@ -5,7 +5,8 @@ namespace MokaCo.HRMS.Tests.Payroll;
 
 /// <summary>
 /// WHAT A RUN POSTS TO SIS (script 127), without SIS or a database: one row per SIS branch adding up every HRMS branch
-/// mapped to it (or to the default SIS branch), rows of 0 or less shown and not sent, the reference that finds the run
+/// matched with it (script 133: an unmatched branch is not sent; the no-branch choice takes only staff with no branch),
+/// rows of 0 or less shown and not sent, the reference that finds the run
 /// again, the day the expenses are dated, the import cells (branch, payment and USD always given), and SIS's refusals
 /// named by branch.
 /// </summary>
@@ -31,9 +32,10 @@ public class SisPostingPlannerTests
         TotalUsd = total,
     };
 
+    /// <param name="defaultSis">"Employees with no branch go to" (script 133: only staff with no branch).</param>
     private static SisPlanSettings Settings(int? defaultSis = null, string? defaultName = null, params (int Hrms, int Sis, string Name)[] map) => new(
-        "Salaries", "Bank", "PeriodEnd", defaultSis, defaultName,
-        map.ToDictionary(m => m.Hrms, m => (m.Sis, (string?)m.Name)));
+        "Salaries", "Bank", "PeriodEnd", defaultSis is { } d ? new SisMatch(d, null, defaultName) : null,
+        map.ToDictionary(m => m.Hrms, m => new SisMatch(m.Sis, null, m.Name)));
 
     private static SisLookups Lookups() => new()
     {
@@ -68,21 +70,30 @@ public class SisPostingPlannerTests
     }
 
     [Fact]
-    public void A_branch_without_a_SIS_branch_goes_to_the_default_or_is_a_problem_to_fix()
+    public void An_unmatched_branch_is_not_sent_and_only_staff_with_no_branch_go_to_the_no_branch_choice()
     {
         var costs = new[] { Cost(1, "Hamra", 100m), Cost(2, "Jbeil", 50m), Cost(null, null, 25m, 2) };
 
+        // script 133: the default SIS branch no longer catches an unmatched HRMS branch - only the staff with no branch
         var withDefault = SisPostingPlanner.Build(Run(), costs, Settings(9, "Head office", (1, 3, "Hamra")), Lookups(), null);
-        Assert.Empty(withDefault.Problems);
+        Assert.False(withDefault.Ready);
+        Assert.Equal(["Match the branch Jbeil with SIS first."], withDefault.Problems);
         var head = Assert.Single(withDefault.Rows, r => r.SisBranchId == 9);
-        Assert.Equal(75m, head.Amount);
-        Assert.Equal(["Jbeil", "No branch"], head.HrmsBranches);
+        Assert.Equal(25m, head.Amount);
+        Assert.Equal(["No branch"], head.HrmsBranches);
         Assert.Equal("Head office", head.SisBranchCode);                 // no code in SIS: its name is sent
+        Assert.True(head.SisIsHeadOffice);
 
-        var without = SisPostingPlanner.Build(Run(), costs, Settings(null, null, (1, 3, "Hamra")), Lookups(), null);
+        var matched = SisPostingPlanner.Build(Run(), costs, Settings(9, "Head office", (1, 3, "Hamra"), (2, 3, "Hamra")), Lookups(), null);
+        Assert.Empty(matched.Problems);
+        Assert.Equal(150m, Assert.Single(matched.Rows, r => r.SisBranchId == 3).Amount);
+
+        var without = SisPostingPlanner.Build(Run(), costs, Settings(null, null, (1, 3, "Hamra")), Lookups(), null, ["Sample One", "Sample Two"]);
         Assert.False(without.Ready);
-        Assert.Contains(without.Problems, p => p == "Jbeil has no SIS branch. Choose one on the SIS link page (or a default SIS branch).");
-        Assert.Contains(without.Problems, p => p == "2 employees have no branch. Choose a default SIS branch on the SIS link page.");
+        Assert.Contains("Match the branch Jbeil with SIS first.", without.Problems);
+        Assert.Contains("Give a branch to Sample One and Sample Two, or choose where employees with no branch go.", without.Problems);
+        var unnamed = SisPostingPlanner.Build(Run(), costs, Settings(null, null, (1, 3, "Hamra"), (2, 3, "Hamra")), Lookups(), null);
+        Assert.Equal(["Give a branch to the 2 employees with no branch, or choose where employees with no branch go."], unnamed.Problems);
 
         // a branch that costs nothing needs no SIS branch
         var nothing = SisPostingPlanner.Build(Run(), [Cost(1, "Hamra", 100m), Cost(2, "Jbeil", 0m)], Settings(null, null, (1, 3, "Hamra")), Lookups(), null);
@@ -127,7 +138,7 @@ public class SisPostingPlannerTests
         var lookups = Lookups();
         lookups.Branches.RemoveAll(b => b.Id == 4);
         lookups.Currencies.Clear();
-        var settings = new SisPlanSettings("Rent", "Bank", "PeriodEnd", null, null, new Dictionary<int, (int, string?)> { [1] = (4, "Verdun") });
+        var settings = new SisPlanSettings("Rent", "Bank", "PeriodEnd", null, new Dictionary<int, SisMatch> { [1] = new(4, null, "Verdun") });
 
         var plan = SisPostingPlanner.Build(Run(), [Cost(1, "Verdun HQ", 10m)], settings, lookups, null);
         Assert.Contains(plan.Problems, p => p.StartsWith("The SIS branch \"Verdun\" (for Verdun HQ) is not one of the SIS user's active branches."));
@@ -137,10 +148,14 @@ public class SisPostingPlannerTests
         var missing = SisPostingPlanner.Build(Run(), [Cost(1, "Verdun HQ", 10m)], settings with { CategoryName = "Wages" }, Lookups(), null);
         Assert.Contains(missing.Problems, p => p.StartsWith("SIS has no expense category \"Wages\"."));
 
-        // the preview (no SIS lists) uses the names saved in the map and checks nothing in SIS
+        // the preview (no SIS lists) uses the code and name saved with the match and checks nothing in SIS; with no code
+        // saved, the name is what would be sent (script 133: every row carries the code, its name only when it is blank)
         var preview = SisPostingPlanner.Build(Run(), [Cost(1, "Verdun HQ", 10m)], settings, null, null);
         Assert.Empty(preview.Problems);
-        Assert.Equal(("Verdun", null), (preview.Rows[0].SisBranchName, preview.Rows[0].SisBranchCode));
+        Assert.Equal(("Verdun", "Verdun"), (preview.Rows[0].SisBranchName, preview.Rows[0].SisBranchCode));
+        var withCode = SisPostingPlanner.Build(Run(), [Cost(1, "Verdun HQ", 10m)],
+            settings with { BranchMap = new Dictionary<int, SisMatch> { [1] = new(4, "VER", "Verdun") } }, null, null);
+        Assert.Equal(("Verdun", "VER"), (withCode.Rows[0].SisBranchName, withCode.Rows[0].SisBranchCode));
     }
 
     [Fact]

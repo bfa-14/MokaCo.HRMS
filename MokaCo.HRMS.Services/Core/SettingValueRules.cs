@@ -34,9 +34,36 @@ public static class SettingValueRules
     /// <summary>A second press this many minutes (0-60, 0 = off) after the previous one, leaving a punch unpaired, is set aside.</summary>
     public const string PunchRepeatMinutesKey = "PunchRepeatMinutes";
 
+    /// <summary>
+    /// Script 132: where the website's table feedback is e-mailed - one or more addresses separated by ; or , (empty = kept
+    /// in HRMS only). booking.usp_WebsiteFeedback_Add skips what does not look like an address, so a typo would lose the
+    /// owner's mail without a word.
+    /// </summary>
+    public const string FeedbackEmailToKey = "FeedbackEmailTo";
+
+    /// <summary>The outbox's ToAddress holds 150 characters.</summary>
+    public const int MaxEmailAddress = 150;
+
+    /// <summary>
+    /// core.SETTING.SettingValue and core.usp_Setting_Upsert's @SettingValue hold 200 characters, and SQL Server cuts a
+    /// longer value without a word: a list of FeedbackEmailTo addresses lost the end of its last one and mailed the
+    /// guests' feedback to another domain. Every key, refused at the door.
+    /// </summary>
+    public const int MaxValueLength = 200;
+
+    public const string TooLongSentence = "This value is too long: a setting holds at most 200 characters.";
+
     /// <summary>The refusal for this value of this key, or null when it is acceptable.</summary>
     public static string? Problem(string key, string? value)
     {
+        if (value is { Length: > MaxValueLength })
+            return TooLongSentence;
+
+        if (string.Equals(key, FeedbackEmailToKey, StringComparison.OrdinalIgnoreCase))
+            return EmailAddresses(value) is { } bad
+                ? $"\"{bad}\" is not an e-mail address. Write one or more addresses, separated by ; or , (empty means the feedback is kept in HRMS only)."
+                : null;
+
         if (string.Equals(key, CarryOverExpiresOnKey, StringComparison.OrdinalIgnoreCase))
             return IsMonthDay(value)
                 ? null
@@ -61,6 +88,24 @@ public static class SettingValueRules
         if (string.Equals(key, PunchRepeatMinutesKey, StringComparison.OrdinalIgnoreCase))
             return IsWhole(value, 0, 60) ? null : "The number of minutes must be a whole number from 0 to 60 (0 counts every press).";
 
+        return null;
+    }
+
+    /// <summary>The first entry of a ; or , separated list that is not one address (no space, one @, a dot after it, at most 150), or null.</summary>
+    private static string? EmailAddresses(string? value)
+    {
+        foreach (var entry in (value ?? string.Empty).Split([';', ','], StringSplitOptions.TrimEntries))
+        {
+            if (entry.Length == 0)
+                continue;
+            var at = entry.IndexOf('@');
+            var ok = entry.Length <= MaxEmailAddress
+                     && at > 0 && at == entry.LastIndexOf('@')
+                     && entry.IndexOf('.', at) > at + 1 && !entry.EndsWith('.')
+                     && !entry.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c is '<' or '>' or '"' or '(' or ')');
+            if (!ok)
+                return entry.Length > 60 ? entry[..60] + "..." : entry;
+        }
         return null;
     }
 

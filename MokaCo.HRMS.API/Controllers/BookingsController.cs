@@ -4,6 +4,7 @@ using Microsoft.Data.SqlClient;
 using MokaCo.HRMS.Api.Auth;
 using MokaCo.HRMS.Model.Booking;
 using MokaCo.HRMS.Services.Booking;
+using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Api.Controllers;
 
@@ -251,6 +252,11 @@ public class BookingsController : ControllerBase
             // "Refunds are recorded on cancelled bookings only." / "Refund exceeds what was paid — 20.00 remains refundable."
             return BadRequest(new { error = ex.Message });
         }
+        catch (WorkflowException ex)
+        {
+            // script 133: "Enter the Whish transaction number." (400) / a number already recorded on another refund (409)
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
+        }
     }
 
     /// <summary>
@@ -305,19 +311,28 @@ public class BookingsController : ControllerBase
             policyText = b.PolicyText,
             addons = b.Addons.Select(a => new { name = a.Name, amount = a.Amount }),
             payments = Payments(detail),
+            // script 133: the booking's SIS state in short (null while the script is missing); the drawer's SIS block reads GET {id}/sis
+            sis = detail.Sis is { } sis ? new { state = sis.State, message = sis.Message, invoiceNumber = sis.InvoiceNumber, attention = sis.Attention } : null,
         };
     }
 
     private static IEnumerable<object> Payments(BookingStaffDetail detail)
-        => detail.Payments.Select(p => new
+        => detail.Payments.Select(p =>
         {
-            paymentId = p.PaymentId,
-            amount = p.Amount,
-            isRefund = p.IsRefund,
-            method = p.MethodName,
-            reference = p.Reference,
-            paidUtc = p.PaidUtc,
-            receivedBy = p.ReceivedBy,
+            var info = detail.PaymentSis.GetValueOrDefault(p.PaymentId);
+            return new
+            {
+                paymentId = p.PaymentId,
+                amount = p.Amount,
+                isRefund = p.IsRefund,
+                method = p.MethodName,
+                reference = p.Reference,
+                paidUtc = p.PaidUtc,
+                receivedBy = p.ReceivedBy,
+                whishTransactionNo = info?.WhishTransactionNo,      // script 133: "Whish · <number>" on the line
+                sisState = info?.SisState,
+                sisPaymentNumber = info?.SisPaymentNumber,
+            };
         });
 
     /* ---- 2. Money ----------------------------------------------------------------------- */
@@ -346,6 +361,11 @@ public class BookingsController : ControllerBase
         catch (SqlException ex) when (ex.Number == 50000)
         {
             return BadRequest(new { error = ex.Message });
+        }
+        catch (WorkflowException ex)
+        {
+            // script 133: "Enter the Whish transaction number." (400) / a number already recorded on another payment (409)
+            return StatusCode(ex.StatusCode, new { error = ex.Message });
         }
     }
 

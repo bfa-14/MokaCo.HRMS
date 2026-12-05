@@ -204,7 +204,7 @@ public class BookingRepository : IBookingRepository
     public async Task<PaymentAdded?> AddPaymentAsync(int bookingId, BookingPaymentRequest request, int receivedByUserId)
     {
         using var db = _factory.Create();
-        return await db.QuerySingleOrDefaultAsync<PaymentAdded>(
+        return await WithWhishNumberAsync(db, request.WhishTransactionNo, receivedByUserId, () => db.QuerySingleOrDefaultAsync<PaymentAdded>(
             "booking.usp_Payment_Add",
             new
             {
@@ -214,13 +214,14 @@ public class BookingRepository : IBookingRepository
                 request.Reference,
                 ReceivedByUserId = receivedByUserId,
             },
-            commandType: CommandType.StoredProcedure);
+            commandType: CommandType.StoredProcedure), added => added?.PaymentId);
     }
 
-    public async Task<RefundAdded?> AddRefundAsync(int bookingId, decimal amount, int paymentMethodId, string? reference, int receivedByUserId)
+    public async Task<RefundAdded?> AddRefundAsync(int bookingId, decimal amount, int paymentMethodId, string? reference, int receivedByUserId,
+        string? whishTransactionNo = null)
     {
         using var db = _factory.Create();
-        return await db.QuerySingleOrDefaultAsync<RefundAdded>(
+        return await WithWhishNumberAsync(db, whishTransactionNo, receivedByUserId, () => db.QuerySingleOrDefaultAsync<RefundAdded>(
             "booking.usp_Refund_Add",
             new
             {
@@ -230,7 +231,56 @@ public class BookingRepository : IBookingRepository
                 Reference = reference,
                 ReceivedByUserId = receivedByUserId,
             },
-            commandType: CommandType.StoredProcedure);
+            commandType: CommandType.StoredProcedure), added => added?.PaymentId);
+    }
+
+    /// <summary>The session key script 133's trigger booking.trg_BOOKING_PAYMENT_WhishNo reads.</summary>
+    public const string WhishNumberKey = "WhishTransactionNo";
+
+    /// <summary>
+    /// THE WHISH NUMBER GOES WITH THE PAYMENT, IN ITS OWN TRANSACTION (script 133). The live usp_Payment_Add / usp_Refund_Add
+    /// are not changed, so the number is put on the session of the SAME open connection (SessionCaller) before the call,
+    /// and the trigger copies it onto the one payment row the call inserts; it is written NULL again afterwards. A
+    /// duplicate number makes the trigger's unique index refuse the payment as a whole (the service answers 409). Then,
+    /// as a fallback that should never be needed, booking.usp_WhishNumber_Set writes the number if the trigger did not
+    /// (it never replaces one). Without a number nothing is put on the session: the call is exactly as before.
+    /// </summary>
+    private static async Task<T> WithWhishNumberAsync<T>(IDbConnection db, string? whishNumber, int userId, Func<Task<T>> call, Func<T, int?> paymentIdOf)
+    {
+        if (string.IsNullOrWhiteSpace(whishNumber))
+            return await call();
+
+        await SessionCaller.SetValueAsync(db, WhishNumberKey, whishNumber);
+        T result;
+        try
+        {
+            result = await call();
+        }
+        finally
+        {
+            try
+            {
+                await SessionCaller.SetValueAsync<string?>(db, WhishNumberKey, null);
+            }
+            catch (Exception)
+            {
+                // a broken connection is discarded by the pool (and a reused one is reset): nothing carries over
+            }
+        }
+
+        if (paymentIdOf(result) is { } paymentId)
+        {
+            try
+            {
+                await db.ExecuteAsync("booking.usp_WhishNumber_Set", new { PaymentId = paymentId, TransactionNo = whishNumber, UserId = userId },
+                    commandType: CommandType.StoredProcedure);
+            }
+            catch (Exception)
+            {
+                // the trigger stored it in the payment's transaction; this second write is only a fallback
+            }
+        }
+        return result;
     }
 
     /// <summary>ReadFirstOrDefault on the header, so an unknown booking id comes back as a receipt with no header rather than throwing.</summary>

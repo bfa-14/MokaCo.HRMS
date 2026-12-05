@@ -63,7 +63,7 @@ public class SisLinkController(ISisLinkService sis) : ControllerBase
     /// <summary>Always 200: the steps say what worked and what did not.</summary>
     [HttpPost("test")]
     [HasPermission(Permission)]
-    public async Task<IActionResult> Test(CancellationToken cancellationToken) => Ok(await sis.TestAsync(cancellationToken));
+    public async Task<IActionResult> Test(CancellationToken cancellationToken) => Ok(await sis.TestAsync(cancellationToken, User.UserId()));
 
     private async Task<IActionResult> Act(Func<Task<SisActionResult>> act)
     {

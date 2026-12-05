@@ -50,4 +50,34 @@ public class SettingValueRulesTests
     [Fact]
     public void Other_keys_are_not_judged_here()
         => Assert.Null(SettingValueRules.Problem("StandardWorkingDaysPerMonth", "whatever"));
+
+    /* core.SETTING and core.usp_Setting_Upsert hold 200 characters, and SQL Server cut a longer value without a word
+       (script 132: a list of FeedbackEmailTo addresses lost the end of its last address). Every key is refused above it. */
+    [Theory]
+    [InlineData("FeedbackEmailTo")]
+    [InlineData("BookingCorsOrigins")]
+    [InlineData("StandardWorkingDaysPerMonth")]
+    public void A_value_over_200_characters_is_refused_for_any_key(string key)
+    {
+        Assert.Equal(SettingValueRules.TooLongSentence, SettingValueRules.Problem(key, new string('a', 201)));
+        Assert.Contains(SettingValueRules.MaxValueLength.ToString(System.Globalization.CultureInfo.InvariantCulture), SettingValueRules.TooLongSentence);
+    }
+
+    [Fact]
+    public void Two_hundred_characters_still_fit()
+    {
+        var list = string.Join("; ", Enumerable.Range(1, 7).Select(n => $"manager{n}@mokanco.com.lb"));
+        Assert.True(list.Length < 200);
+        Assert.Null(SettingValueRules.Problem("FeedbackEmailTo", list.PadRight(200)));
+        Assert.Null(SettingValueRules.Problem("StandardWorkingDaysPerMonth", new string('a', 200)));
+    }
+
+    [Fact]
+    public void Seven_addresses_over_200_characters_are_refused_not_cut()
+    {
+        const string list = "manager.one@mokanco.com.lb; manager.two@mokanco.com.lb; manager.three@mokanco.com.lb; manager.four@mokanco.com.lb; "
+                            + "manager.five@mokanco.com.lb; manager.six.x@mokanco.com.lb; reception.desk@mokanco.com.lb";
+        Assert.Equal(203, list.Length);
+        Assert.Equal(SettingValueRules.TooLongSentence, SettingValueRules.Problem("FeedbackEmailTo", list));
+    }
 }

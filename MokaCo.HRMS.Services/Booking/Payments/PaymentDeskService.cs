@@ -5,6 +5,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using MokaCo.HRMS.Model.Booking;
 using MokaCo.HRMS.Repository.Booking;
+using MokaCo.HRMS.Services.Workflow;
 
 namespace MokaCo.HRMS.Services.Booking.Payments;
 
@@ -208,12 +209,17 @@ public sealed class PaymentDeskService : IPaymentDeskService
                 Amount = amount,
                 Method = JsonSerializer.SerializeToElement(PaymentMethods.WhishLineName),
                 Reference = RefundReference(externalId),
+                WhishTransactionNo = externalId,      // script 133: a Whish refund carries its number - the payment's own Whish id
             }, userId);
             notRecorded = recorded.Error ?? (recorded.Added is null ? "the booking was not found" : null);
         }
         catch (SqlException ex) when (ex.Number == 50000)
         {
             notRecorded = ex.Message;
+        }
+        catch (WorkflowException ex)
+        {
+            notRecorded = ex.Message;      // script 133: the Whish number refused (already on another refund)
         }
 
         if (notRecorded is not null)

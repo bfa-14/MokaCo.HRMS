@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 #
-# Run ON THE VM:  bash ~/deploy-site.sh
+# Run ON THE VM:  bash ~/src/MokaCo.HRMS/deploy/deploy-site.sh
+# (the synced copy: sync-prod.sh and fetch-code.sh update ~/src, never a ~/deploy-site.sh in
+# the home folder, so an old home copy writes the site without the paths added since).
 #
 # Builds the public website (mokanco-lb, Astro, static) from ~/src/mokanco-lb and
 # serves it through nginx on 80/443 as mokanco.com.lb (www redirects there).
 #
 #   - The website reaches the HRMS API THROUGH ITS OWN ADDRESS: it is built with
-#     PUBLIC_BOOKING_API=https://mokanco.com.lb, and nginx passes /api/public/booking/
-#     and /hubs/booking on that site to the API on this server, which reads the
-#     database. Same chain as development (site -> API -> DB), no api.* DNS needed.
+#     PUBLIC_BOOKING_API=https://mokanco.com.lb, and nginx passes /api/public/booking/,
+#     /hubs/booking and /api/public/feedback (the QR card's "How was your visit?",
+#     script 132; one exact path, a 16k body at most) on that site to the API on this
+#     server, which reads the database. Same chain as development (site -> API -> DB),
+#     no api.* DNS needed.
 #     To use a separate API host instead:
-#       PUBLIC_BOOKING_API=https://api.mokanco.com.lb bash ~/deploy-site.sh
+#       PUBLIC_BOOKING_API=https://api.mokanco.com.lb bash ~/src/MokaCo.HRMS/deploy/deploy-site.sh
 #   - public/_headers and public/_redirects are Netlify/Cloudflare files that
 #     nginx ignores; their rules are reproduced below in nginx form.
 #   - If mokanco.com.lb and www already resolve to this server, certbot issues
@@ -180,6 +184,18 @@ $( [[ $SAME_ORIGIN == 1 ]] && cat <<PROXY
         proxy_set_header   X-Forwarded-For   \$mokaco_client_ip;
         proxy_set_header   X-Forwarded-Proto \$mokaco_proto;
     }
+    # table feedback (the QR card's "How was your visit?", script 132): this one exact path,
+    # a small body; the API counts the visitor's address (5 a minute, 20 a day) and stores
+    # only a keyed hash of it.
+    location = /api/public/feedback {
+        proxy_pass           http://127.0.0.1:$API_PORT;
+        proxy_http_version   1.1;
+        client_max_body_size 16k;
+        proxy_set_header     Host              \$host;
+        proxy_set_header     Origin            https://$HOST;
+        proxy_set_header     X-Forwarded-For   \$mokaco_client_ip;
+        proxy_set_header     X-Forwarded-Proto \$mokaco_proto;
+    }
     # live confirmation page (SignalR): WebSocket upgrade + long read timeout
     location /hubs/booking {
         proxy_pass         http://127.0.0.1:$API_PORT;
@@ -257,6 +273,9 @@ $DONE
 $( if [[ $SAME_ORIGIN == 1 ]]; then
   echo "Booking: the website calls the API through https://$HOST/api/public/booking/ (same server)."
   echo "  Make sure the API admits it:  bash ~/check-website-link.sh --fix"
+  echo "Feedback: the QR card's \"How was your visit?\" posts to https://$HOST/api/public/feedback (same server)."
+  echo "  Check it (400 invalid_input, nothing stored; a 404 means nginx lacks the path):"
+  echo "  curl --resolve $HOST:443:127.0.0.1 -sk -X POST https://$HOST/api/public/feedback -H 'Content-Type: application/json' -d '{}'"
 else
   echo "Booking: the website calls $API. Needs DNS $API_HOST -> $IP and  bash ~/enable-tls.sh,"
   echo "  then  bash ~/check-website-link.sh --fix"

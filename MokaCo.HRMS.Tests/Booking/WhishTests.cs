@@ -334,8 +334,10 @@ public class WhishTests
             => Whish.Setup(w => w.GetStatusAsync(externalId, "USD", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new WhishCollectLookup(WhishLookupKind.Found, status, phone));
 
+        /// <summary>Script 133: the transaction id recorded is the Whish id itself (MC-XXXXXXXX-A1), never the payer's phone,
+        /// which goes to the booking through SetWhishPayerAsync.</summary>
         public void Records(string externalId, string? phone, string outcome = OnlinePaymentRecorded.Confirmed, string status = "Confirmed")
-            => Deposits.Setup(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", externalId, phone, PaymentMethods.WhishLineName))
+            => Deposits.Setup(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", externalId, externalId, PaymentMethods.WhishLineName))
                 .ReturnsAsync(new OnlinePaymentRecorded { Outcome = outcome, BookingRef = Ref, Status = status, PaidAmount = 30m });
 
         public void Releases()
@@ -472,7 +474,7 @@ public class WhishTests
         var settled = await rig.Service.SettleAsync(Ref, trigger);
 
         Assert.Equal((SettlementResult.Paid, true, "Confirmed"), (settled.Result, settled.Changed, settled.Status));
-        rig.Deposits.Verify(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", "MC-1A2B3C4D-A2", "96170000000", "Whish"), Times.Once());
+        rig.Deposits.Verify(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", "MC-1A2B3C4D-A2", "MC-1A2B3C4D-A2", "Whish"), Times.Once());
         rig.Deposits.Verify(d => d.SetWhishPayerAsync(Ref, "MC-1A2B3C4D-A2", "96170000000"), Times.Once());
     }
 
@@ -565,7 +567,7 @@ public class WhishTests
         var settled = await rig.Service.SettleAsync(Ref, SettleTrigger.Reconciliation);
 
         Assert.Equal(SettlementResult.Paid, settled.Result);
-        rig.Deposits.Verify(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", "MC-1A2B3C4D-A1", "96171111111", "Whish"), Times.Once());
+        rig.Deposits.Verify(d => d.ConfirmOnlinePaymentAsync(Ref, 30m, "USD", "MC-1A2B3C4D-A1", "MC-1A2B3C4D-A1", "Whish"), Times.Once());
     }
 
     [Fact]
