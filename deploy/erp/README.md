@@ -80,18 +80,17 @@ df -h /var/opt/mssql                                             # free space
 Check on the laptop (or wherever the pulls go): `ls -lt ~/mokanco-backups | head`. If the newest file there is not from
 the last day or two, the backups are **not** off the server. Pull now: `rsync -avP mokanco-vm:/var/backups/mokaco/ ~/mokanco-backups/`.
 
-**The employee documents** (Documents page) are files in `/var/lib/mokaco/documents`, **not** in the database
-backup, and no script copies them anywhere.
+**The employee documents** (Documents page) are files in `/var/lib/mokaco/documents`, not in the database
+backup. From the backup program's v3 (installed by `deploy/update-prod.sh`), the same nightly job copies them to
+`/var/backups/mokaco/documents_<date>.tar.gz` whenever a document was added, changed or removed, and the same `rsync`
+pulls them.
 
 ```bash
-sudo du -sh /var/lib/mokaco/documents
-sudo find /var/lib/mokaco/documents -type f | wc -l
-# a copy the user account can pull (the nightly clean-up removes only .bak files: delete old copies yourself)
-sudo tar -czf /var/backups/mokaco/documents_$(date +%Y%m%d).tar.gz -C /var/lib/mokaco documents
-sudo chown root:user /var/backups/mokaco/documents_*.tar.gz && sudo chmod 640 /var/backups/mokaco/documents_*.tar.gz
+sudo grep -m1 '^# mokaco-db-backup v' /usr/local/sbin/mokaco-db-backup   # must say v3
+sudo journalctl -u mokaco-db-backup -n 12 --no-pager -o cat | grep documents
+ls -lht /var/backups/mokaco/documents_* | head -3
+sudo du -sh /var/lib/mokaco/documents                                    # the folder itself
 ```
-
-Then pull with the same `rsync` as above.
 
 **The server key.** `/etc/mokaco/api.env` holds the key that opens the payment gateway keys and the SIS sign-in saved
 in the database. A backup restored on another server cannot open them without it. Keep one copy in a private, safe

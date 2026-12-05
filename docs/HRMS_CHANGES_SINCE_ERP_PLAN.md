@@ -22,7 +22,7 @@ the area it works on.
 | API (`MokaCo.HRMS`) | `e04c522`: numbered scripts through 131 | `48e3786`: adds 132 (table feedback from the website) and 133 (SIS link: every send kept and never silent, branches matched, bookings to SIS) |
 | Web (`mokaco-web-mantine`) | `acf1f01a` | `ae8d79c7`: the Table feedback page and the SIS link screens of 133 |
 
-Both `dev` additions are described in `docs/HRMS_FOR_ERP_PLAN.md` and wait for the owner's "to production". Whether
+Both `dev` additions are described in `docs/HRMS_FOR_ERP_PLAN.md`; they went to `main` on 5 December (below). Whether
 production's database has script 131 is not confirmed (`docs/HRMS_FOR_ERP_PLAN.md` §12.1 question 3;
 `deploy/check-scripts.sql` answers it).
 
@@ -30,7 +30,8 @@ production's database has script 131 is not confirmed (`docs/HRMS_FOR_ERP_PLAN.m
 
 | Date | Area | What changed | Script or file | Released |
 |---|---|---|---|---|
-| — | — | None yet: no rule, table, procedure, setting or screen has changed since 4 December 2026. | — | — |
+| 2026-12-05 | TECH_OPS | The nightly backup (program v3) also copies the employee documents folder (files on disk, not in the database backup) to `/var/backups/mokaco/documents_<date>.tar.gz` when it changed; copies older than 14 days are removed, never the newest. `update-prod.sh` installs v3 in place of v2. Nothing sends backups off the VM (correction of the handoff, which said it did). No rule, table, procedure, setting or screen changed. | `deploy/install-db-backup.sh`, `deploy/update-prod.sh` | `main` |
+| 2026-12-05 | SIS_LINK, BOOKING_CORE | Released to production code: scripts 132 (table feedback) and 133 (SIS link: every send kept, branches matched, bookings to SIS, off until switched on), as described in `docs/HRMS_FOR_ERP_PLAN.md`. Nothing new: the release of what was on `dev` on 4 December. | `docs/132_*.sql`, `docs/133_*.sql` and their API / web code | `main` |
 
 ## Also added, nothing to port
 
@@ -38,5 +39,5 @@ Files that change nothing in the running HRMS (no rule, table, procedure, settin
 
 | Date | What | Files | Released |
 |---|---|---|---|
-| 2026-12-05 | The description the plan was built from, now kept in the repository so its corrections are tracked | `docs/HRMS_FOR_ERP_PLAN.md`, `docs/HRMS_SCHEMA.sql` | `dev` |
-| 2026-12-05 | Read-only exports for phase 0 (Appendix E figures, the live structure with procedure bodies, the live set-up), a restore check, and the owner's commands, including the backup and documents checks | `deploy/erp/` | `dev` |
+| 2026-12-05 | The description the plan was built from, now kept in the repository so its corrections are tracked | `docs/HRMS_FOR_ERP_PLAN.md`, `docs/HRMS_SCHEMA.sql` | `main` |
+| 2026-12-05 | Read-only exports for phase 0 (Appendix E figures, the live structure with procedure bodies, the live set-up), a restore check, and the owner's commands, including the backup and documents checks | `deploy/erp/` | `main` |

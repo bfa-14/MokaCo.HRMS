@@ -16,7 +16,7 @@
 #   4. deploy-api.sh (build, install, restart); /health must then say "schema":"ok".
 #   5. HSTS on the HTTPS site, and the Google gate's nginx part again if it is on (both change nothing
 #      when already current). A failure here is reported; the update itself is done by then.
-#   6. the nightly backup (install-db-backup.sh), when it is missing or the version Express refuses.
+#   6. the nightly backup (install-db-backup.sh), when it is missing or older than v3 (v3 also copies the documents).
 #   7. what tonight's leavers' sweep (01:00) will do, run in a transaction that is rolled back.
 # Everything it prints also goes to ~/prod-update-<time>.log; the scripts' OWNER CHECK lines are
 # repeated at the end.
@@ -196,12 +196,13 @@ main() {
 
   # ---- 6. the nightly backup -------------------------------------------------------------------------
   # install-db-backup.sh's first program asked for COMPRESSION, which Express refuses: on production it
-  # could never have made a backup. Missing or that old version: (re)install it; it makes one at once.
-  if sudo grep -qs '^# mokaco-db-backup v2' /usr/local/sbin/mokaco-db-backup; then
+  # could never have made a backup; v2 did not copy the employee documents. Missing or older than v3:
+  # (re)install it; it makes one at once.
+  if sudo grep -qs '^# mokaco-db-backup v3' /usr/local/sbin/mokaco-db-backup; then
     log "the nightly backup: installed; its last run:"
     sudo journalctl -u mokaco-db-backup -n 4 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
   else
-    log "the nightly backup: missing or the version Express refuses; installing it (install-db-backup.sh)"
+    log "the nightly backup: missing or older than v3 (database and documents); installing it (install-db-backup.sh)"
     if ! bash "$SRC/deploy/install-db-backup.sh"; then
       sudo journalctl -u mokaco-db-backup -n 15 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
       warn "the nightly backup could not be set up (above); the update itself is done. Send Claude the log."
