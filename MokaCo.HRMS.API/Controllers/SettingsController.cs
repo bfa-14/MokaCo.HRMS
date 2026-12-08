@@ -69,6 +69,8 @@ public class SettingsController : ControllerBase
     public async Task<IActionResult> GetUiSettings()
     {
         var showPageHelp = await _settings.GetAsync("ShowPageHelp");
+        var showLeavers = await _settings.GetAsync("ListsShowLeavers");
+        var showExempt = await _settings.GetAsync("ListsShowExempt");
 
         return Ok(new UiSettings
         {
@@ -76,6 +78,9 @@ public class SettingsController : ControllerBase
             // showing help nobody needed is a collapsed panel, and the cost of hiding it from
             // somebody who has never seen these screens is that they get somebody's pay wrong.
             ShowPageHelp = !string.Equals(showPageHelp?.SettingValue, "false", StringComparison.OrdinalIgnoreCase),
+            // Script 134: absent (before the script) or anything but "true" leaves them out.
+            ListsShowLeavers = string.Equals(showLeavers?.SettingValue?.Trim(), "true", StringComparison.OrdinalIgnoreCase),
+            ListsShowExempt = string.Equals(showExempt?.SettingValue?.Trim(), "true", StringComparison.OrdinalIgnoreCase),
         });
     }
 

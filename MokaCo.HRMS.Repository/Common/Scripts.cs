@@ -132,6 +132,12 @@ public static class Scripts
     public const string SisSends133 = "docs/133_sis_sends_branches_bookings.sql";
 
     /// <summary>
+    /// People who left, people removed and the owner left out of the lists: the two settings (ListsShowLeavers,
+    /// ListsShowExempt), who is gone (the shift leaders card) and "Add for all employees" without exempt people.
+    /// </summary>
+    public const string ListsLeaveOut134 = "docs/134_lists_leave_out_leavers.sql";
+
+    /// <summary>
     /// QA3 DEPLOY GUARD: every numbered script this build of the API calls, in apply order, each with the
     /// object it is checked by. SchemaCheck looks for them at startup; while one is missing the log names
     /// it and /health says "schema":"behind" (deploy-test.sh refuses that, deploy-api.sh warns). A new
@@ -223,5 +229,9 @@ public static class Scripts
         // half-way, or a database whose names it refused (its OWNER CHECK line, nothing applied), reads as missing. The
         // bookings part comes before it in the script, so the marker stands for it too.
         new(SisSends133, "sis.usp_Summary_Get"),
+        // The last procedure the script creates, and only objects of its own (two settings rows and three new procedures;
+        // nothing redefined): a run that stopped half-way, or a database whose names it refused (its OWNER CHECK line,
+        // nothing applied), reads as missing. Without 134 the API reads nobody as gone and the bulk call is as before.
+        new(ListsLeaveOut134, "payroll.usp_Adjustment_DropExemptBulk"),
     ];
 }

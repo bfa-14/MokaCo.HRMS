@@ -211,10 +211,23 @@ public class EmployeeRepository : IEmployeeRepository
     public async Task<IEnumerable<SwapCounterpartRow>> GetSwapCounterpartsAsync(int employeeId, int? callerUserId)
     {
         using var db = _factory.Create();
-        return await db.QueryAsync<SwapCounterpartRow>(
+        return await ReadSwapCounterpartsAsync(db, null, employeeId, callerUserId);
+    }
+
+    /// <summary>
+    /// hr.usp_Employee_GetSwapCounterparts without the people set to "No salary, attendance or roster" (script 134): they
+    /// have no shift to swap, so are never offered as the other person (the procedure is script 106's marker: trap 19).
+    /// The requester's own row always stays. On the caller's connection, so a test can read inside its own transaction.
+    /// </summary>
+    public static async Task<List<SwapCounterpartRow>> ReadSwapCounterpartsAsync(IDbConnection db, IDbTransaction? tx, int employeeId, int? callerUserId)
+    {
+        var rows = await db.QueryAsync<SwapCounterpartRow>(
             "hr.usp_Employee_GetSwapCounterparts",
             new { EmployeeId = employeeId, CallerUserId = callerUserId },
+            tx,
             commandType: CommandType.StoredProcedure);
+        var exempt = await ExemptEmployees.ReadAsync(db, tx);
+        return rows.Where(r => r.IsRequester || !exempt.Contains(r.EmployeeId)).ToList();
     }
 
     public Task<EmployeeExemptResult> SetExemptAsync(int employeeId, bool isExempt, string? note, int? callerUserId)

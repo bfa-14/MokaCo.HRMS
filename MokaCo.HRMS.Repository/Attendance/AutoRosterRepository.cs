@@ -244,6 +244,14 @@ public class AutoRosterRepository : IAutoRosterRepository
             return (IReadOnlyList<RosterLeaderDto>)rows.AsList();
         });
 
+    public async Task<IReadOnlySet<int>> GetGoneOrExemptIdsAsync()
+    {
+        using var db = _factory.Create();
+        var ids = new HashSet<int>(await GoneEmployees.ReadAsync(db));
+        ids.UnionWith(await ExemptEmployees.ReadAsync(db));
+        return ids;
+    }
+
     public Task<IReadOnlyList<RosterLeaderCandidateDto>> GetLeaderCandidatesAsync(int branchId, int? callerUserId)
         => MissingScriptException.GuardAsync(Scripts.RosterLeaders123, "attendance.usp_AutoRoster_GetLeaderCandidates", async () =>
         {
