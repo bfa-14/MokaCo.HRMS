@@ -70,6 +70,7 @@ public class RosterLeadersTests
         var repo = new Mock<IAutoRosterRepository>(MockBehavior.Strict);
         repo.Setup(r => r.GetLeadersAsync(3, Caller)).ReturnsAsync(Rows);
         repo.Setup(r => r.GetLeaderCandidatesAsync(3, Caller)).ReturnsAsync(Candidates);
+        repo.Setup(r => r.GetGoneOrExemptIdsAsync()).ReturnsAsync(new HashSet<int>());
 
         var leaders = await new AutoRosterService(repo.Object).GetLeadersAsync(3, Caller);
 
@@ -79,6 +80,23 @@ public class RosterLeadersTests
         Assert.Equal("L1", leaders.Leaders.Single(l => l.EmployeeId == 9).LeadSlot);
         Assert.Equal([4, 9, 12], leaders.Candidates.Select(c => c.EmployeeId));    // who the picker may add, as the procedure lists them
         Assert.Equal("Dina", leaders.Candidates.Single(c => c.EmployeeId == 12).FullName);
+    }
+
+    [Fact]
+    public async Task A_leader_who_was_removed_has_gone_or_is_exempt_is_not_listed_so_the_next_save_drops_them()
+    {
+        // Script 134: Bilal (7) was removed - sent back, he refused the whole save ("Somebody on the shift leaders list was
+        // not found") - and Carla (9) left; Amal stays.
+        var repo = new Mock<IAutoRosterRepository>(MockBehavior.Strict);
+        repo.Setup(r => r.GetLeadersAsync(3, Caller)).ReturnsAsync(Rows);
+        repo.Setup(r => r.GetLeaderCandidatesAsync(3, Caller)).ReturnsAsync(Candidates);
+        repo.Setup(r => r.GetGoneOrExemptIdsAsync()).ReturnsAsync(new HashSet<int> { 7, 9, 31 });
+
+        var leaders = await new AutoRosterService(repo.Object).GetLeadersAsync(3, Caller);
+
+        Assert.Equal([4], leaders.EmployeeIds);
+        Assert.Equal([4], leaders.Leaders.Select(l => l.EmployeeId));
+        Assert.Equal([4, 9, 12], leaders.Candidates.Select(c => c.EmployeeId));   // the candidates are the procedure's own
     }
 
     [Fact]
@@ -349,6 +367,22 @@ public class RosterLeadersTests
 
         Assert.Equal(expected, candidates.Select(c => c.EmployeeId).Order());
         Assert.All(candidates, c => Assert.False(string.IsNullOrWhiteSpace(c.FullName)));
+    }
+
+    [DbFact]
+    public async Task The_people_left_off_the_card_are_those_removed_gone_before_today_or_exempt()
+    {
+        await using var db = new SqlConnection(DbFactAttribute.ConnectionString);
+        var expected = (await db.QueryAsync<int>(
+            """
+            SELECT EmployeeId FROM hr.EMPLOYEE
+            WHERE IsDeleted = 1 OR IsExempt = 1
+               OR TerminationDate < CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Middle East Standard Time' AS DATE)
+            """)).Order().ToList();
+
+        var unlisted = await Repo().GetGoneOrExemptIdsAsync();
+
+        Assert.Equal(expected, unlisted.Order());
     }
 
     [DbFact]

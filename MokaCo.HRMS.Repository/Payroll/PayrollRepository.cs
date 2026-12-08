@@ -599,7 +599,34 @@ WHERE l.PayslipId = @PayslipId AND l.SourceId IS NOT NULL AND x.RequestInstanceI
         PayrollAdjustmentBulkRequest request, int createdByUserId)
     {
         using var db = _factory.Create();
-        return await db.QuerySingleOrDefaultAsync<PayrollAdjustmentBulkResult>(
+        db.Open();
+        using var tx = db.BeginTransaction();
+        var result = await CreateAdjustmentsBulkAsync(db, tx, request, createdByUserId);
+        tx.Commit();
+        return result;
+    }
+
+    /// <summary>The procedure that takes the rows of exempt people out of "Add for all employees" (script 134).</summary>
+    public const string DropExemptBulkProcedure = "payroll.usp_Adjustment_DropExemptBulk";
+
+    /// <summary>
+    /// "Add for all employees" and, in the SAME transaction, script 134's clean-up. payroll.usp_Adjustment_CreateBulk is
+    /// production's own (no numbered script defines it: trap 13) and gives somebody set to "No salary, attendance or
+    /// roster" a row too, which no run would ever pay. With script 134 the highest adjustment id is read first, and
+    /// payroll.usp_Adjustment_DropExemptBulk then deletes the rows this call made for such people; the count the page shows
+    /// is lowered by them. Without script 134 the procedure's own answer stands, as before. Public so a test can run it
+    /// inside its own transaction and roll it back.
+    /// </summary>
+    public static async Task<PayrollAdjustmentBulkResult?> CreateAdjustmentsBulkAsync(
+        IDbConnection db, IDbTransaction tx, PayrollAdjustmentBulkRequest request, int createdByUserId)
+    {
+        var hasCleanUp = await db.ExecuteScalarAsync<int?>(
+            "SELECT OBJECT_ID(@name)", new { name = DropExemptBulkProcedure }, tx) is not null;
+        var lastId = hasCleanUp
+            ? await db.QuerySingleAsync<int>("payroll.usp_Adjustment_GetLastId", transaction: tx, commandType: CommandType.StoredProcedure)
+            : 0;
+
+        var result = await db.QuerySingleOrDefaultAsync<PayrollAdjustmentBulkResult>(
             "payroll.usp_Adjustment_CreateBulk",
             new
             {
@@ -611,7 +638,26 @@ WHERE l.PayslipId = @PayslipId AND l.SourceId IS NOT NULL AND x.RequestInstanceI
                 CreatedByUserId = createdByUserId,
                 request.BranchId,
             },
+            tx,
             commandType: CommandType.StoredProcedure);
+        if (!hasCleanUp)
+            return result;
+
+        var dropped = await db.QuerySingleAsync<int>(
+            DropExemptBulkProcedure,
+            new
+            {
+                AfterId = lastId,
+                request.ComponentTypeId,
+                request.TargetPeriod,
+                request.Reason,
+                CreatedByUserId = createdByUserId,
+            },
+            tx,
+            commandType: CommandType.StoredProcedure);
+        if (dropped > 0 && result is not null)
+            result.EmployeesGiven = Math.Max(0, result.EmployeesGiven - dropped);
+        return result;
     }
 
     public async Task<PayrollAdjustmentDeleteResult?> DeleteAdjustmentAsync(int payrollAdjustmentId, int actedByUserId)

@@ -54,6 +54,12 @@ public interface IAutoRosterRepository
     Task<IReadOnlyList<RosterLeaderDto>> GetLeadersAsync(int branchId, int? callerUserId);
 
     /// <summary>
+    /// Script 134: the people the "Shift leaders" card no longer lists - removed, gone before today, or set to "No salary,
+    /// attendance or roster" (hr.usp_Employee_GetGoneIds, hr.usp_Employee_GetExemptIds). Empty for what is not applied.
+    /// </summary>
+    Task<IReadOnlySet<int>> GetGoneOrExemptIdsAsync();
+
+    /// <summary>
     /// attendance.usp_AutoRoster_GetLeaderCandidates (script 123): who may be added to the branch's own list - its people
     /// today, still employed - by name.
     /// </summary>

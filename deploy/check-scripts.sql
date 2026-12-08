@@ -164,7 +164,13 @@ INSERT INTO @S (No, Script, Applied, CheckedBy) VALUES
                                                        AND OBJECT_ID('booking.SIS_BOOKING') IS NOT NULL
                                                        AND OBJECT_ID('booking.trg_BOOKING_PAYMENT_WhishNo') IS NOT NULL
                                                        AND OBJECT_ID('sis.usp_Bookings_MarkNotAvailable') IS NOT NULL, 1, 0),
-       N'sis.usp_Summary_Get, SEND_LOG, SETTINGS, SIS_POSTING_ROW.SisErrors, SisBranchCode, PayrollSweep, SIS_BOOKING, WhishNo trigger');
+       N'sis.usp_Summary_Get, SEND_LOG, SETTINGS, SIS_POSTING_ROW.SisErrors, SisBranchCode, PayrollSweep, SIS_BOOKING, WhishNo trigger'),
+ (134, N'134_lists_leave_out_leavers.sql',         IIF(OBJECT_ID('payroll.usp_Adjustment_DropExemptBulk') IS NOT NULL
+                                                       AND OBJECT_ID('payroll.usp_Adjustment_GetLastId') IS NOT NULL
+                                                       AND OBJECT_ID('hr.usp_Employee_GetGoneIds') IS NOT NULL
+                                                       AND EXISTS (SELECT 1 FROM core.SETTING WHERE SettingKey = 'ListsShowLeavers')
+                                                       AND EXISTS (SELECT 1 FROM core.SETTING WHERE SettingKey = 'ListsShowExempt'), 1, 0),
+       N'payroll.usp_Adjustment_DropExemptBulk, _GetLastId, hr.usp_Employee_GetGoneIds, settings ListsShowLeavers, ListsShowExempt');
 
 INSERT INTO @S (No, Script, Applied, Admin, CheckedBy) VALUES
  (91, N'91_admin_reseed_identities.sql',          IIF(OBJECT_ID('dbo.usp_Admin_ReseedIdentities') IS NOT NULL, 1, 0), 1, N'admin tool'),

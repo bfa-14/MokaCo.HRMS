@@ -100,6 +100,11 @@ public class AutoRosterService : IAutoRosterService
 
         var rows = await LeadersCallAsync(() => _repo.GetLeadersAsync(branchId, callerUserId));
         var candidates = await LeadersCallAsync(() => _repo.GetLeaderCandidatesAsync(branchId, callerUserId));
+        // Script 134: a leader who was removed, has gone or is set to "No salary, attendance or roster" is not listed, so
+        // the card's next save takes them off the list. A removed one sent back used to refuse the whole save ("Somebody
+        // on the shift leaders list was not found"). The planner's own read of the leaders is not changed.
+        var unlisted = await _repo.GetGoneOrExemptIdsAsync() ?? new HashSet<int>();
+        rows = rows.Where(r => !unlisted.Contains(r.EmployeeId)).ToList();
         return new RosterLeadersDto
         {
             BranchId = branchId,

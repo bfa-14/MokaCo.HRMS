@@ -10,6 +10,7 @@ using MokaCo.HRMS.Api.Controllers;
 using MokaCo.HRMS.Api.Hubs;
 using MokaCo.HRMS.Model.Attendance;
 using MokaCo.HRMS.Model.HR;
+using MokaCo.HRMS.Model.Payroll;
 using MokaCo.HRMS.Repository.Attendance;
 using MokaCo.HRMS.Repository.Common;
 using MokaCo.HRMS.Repository.HR;
@@ -404,6 +405,99 @@ public class EmployeeExemptTests
         Assert.Equal(1, await s.Db.ExecuteScalarAsync<int>(
             "SELECT COUNT(*) FROM payroll.PAYROLL_ADJUSTMENT WHERE EmployeeId = @o AND TargetPeriod = '2098-07' AND AppliedToPayslipId IS NULL",
             new { o = s.Owner }, s.Tx));
+    }
+
+    /// <summary>
+    /// Script 134: production's "Add for all employees" (payroll.usp_Adjustment_CreateBulk) replaced, inside the test's
+    /// transaction (rolled back), by one that gives the seed's owner and worker a row each and answers 2.
+    /// </summary>
+    private static async Task StubCreateBulkAsync(Seed s)
+    {
+        if (await s.Db.ExecuteScalarAsync<int?>("SELECT OBJECT_ID('payroll.usp_Adjustment_CreateBulk')", transaction: s.Tx) is not null)
+            await s.Db.ExecuteAsync("EXEC sp_rename N'payroll.usp_Adjustment_CreateBulk', N'usp_Adjustment_CreateBulk_ZZ';", transaction: s.Tx);
+        await s.Db.ExecuteAsync(
+            $"""
+            CREATE PROCEDURE payroll.usp_Adjustment_CreateBulk @ComponentTypeId INT, @Amount DECIMAL(18,2), @CurrencyCode CHAR(3),
+                @TargetPeriod CHAR(7), @Reason NVARCHAR(300), @CreatedByUserId INT, @BranchId INT = NULL
+            AS BEGIN
+                SET NOCOUNT ON;
+                INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId)
+                SELECT e.EmployeeId, @ComponentTypeId, @Amount, @CurrencyCode, @TargetPeriod, @Reason, @CreatedByUserId
+                FROM hr.EMPLOYEE e WHERE e.EmployeeId IN ({s.Owner}, {s.Worker});
+                SELECT @@ROWCOUNT AS EmployeesGiven;
+            END
+            """, transaction: s.Tx);
+    }
+
+    [DbFact]
+    public async Task Add_for_all_employees_takes_the_exempt_owners_new_row_out_and_counts_only_the_others()
+    {
+        await using var s = await Seed.OpenAsync();
+        await s.SetAsync(s.Owner, true);
+        var (hr, basic) = await s.Db.QuerySingleAsync<(int, int)>(
+            """
+            SELECT (SELECT TOP 1 UserId FROM security.[USER] u
+                    WHERE payroll.fn_UserHasRole(u.UserId, N'HR') = 1 OR payroll.fn_UserHasRole(u.UserId, N'Admin') = 1 ORDER BY UserId),
+                   (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC');
+            """, transaction: s.Tx);
+        // a row of his made before the call, with the same values, is not the call's: it stays
+        await s.Db.ExecuteAsync(
+            """
+            INSERT INTO payroll.PAYROLL_ADJUSTMENT (EmployeeId, ComponentTypeId, Amount, CurrencyCode, TargetPeriod, Reason, CreatedByUserId)
+            VALUES (@o, @basic, 25, 'USD', '2098-06', N'ZZ everybody', @hr);
+            """, new { o = s.Owner, basic, hr }, s.Tx);
+        await StubCreateBulkAsync(s);
+        var request = new PayrollAdjustmentBulkRequest
+        {
+            ComponentTypeId = basic, Amount = 25, CurrencyCode = "USD", TargetPeriod = "2098-06", Reason = "ZZ everybody",
+        };
+
+        var result = await PayrollRepository.CreateAdjustmentsBulkAsync(s.Db, s.Tx, request, hr);
+
+        Assert.NotNull(result);
+        Assert.Equal(1, result.EmployeesGiven);
+        var rows = (await s.Db.QueryAsync<int>(
+            "SELECT EmployeeId FROM payroll.PAYROLL_ADJUSTMENT WHERE TargetPeriod = '2098-06' AND Reason = N'ZZ everybody' ORDER BY PayrollAdjustmentId",
+            transaction: s.Tx)).ToList();
+        Assert.Equal([s.Owner, s.Worker], rows);
+    }
+
+    [DbFact]
+    public async Task Add_for_all_employees_keeps_everybody_while_nobody_is_exempt()
+    {
+        await using var s = await Seed.OpenAsync();
+        var (hr, basic) = await s.Db.QuerySingleAsync<(int, int)>(
+            """
+            SELECT (SELECT TOP 1 UserId FROM security.[USER] ORDER BY UserId),
+                   (SELECT ComponentTypeId FROM hr.COMPONENT_TYPE WHERE SystemCode = 'BASIC');
+            """, transaction: s.Tx);
+        await StubCreateBulkAsync(s);
+        var request = new PayrollAdjustmentBulkRequest
+        {
+            ComponentTypeId = basic, Amount = 10, CurrencyCode = "USD", TargetPeriod = "2098-06", Reason = "ZZ everybody",
+        };
+
+        var result = await PayrollRepository.CreateAdjustmentsBulkAsync(s.Db, s.Tx, request, hr);
+
+        Assert.Equal(2, result?.EmployeesGiven);
+        Assert.Equal(2, await s.Db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM payroll.PAYROLL_ADJUSTMENT WHERE TargetPeriod = '2098-06' AND Reason = N'ZZ everybody'", transaction: s.Tx));
+    }
+
+    [DbFact]
+    public async Task The_owner_is_never_offered_as_a_swap_partner_but_keeps_his_own_row()
+    {
+        await using var s = await Seed.OpenAsync();
+        var before = await EmployeeRepository.ReadSwapCounterpartsAsync(s.Db, s.Tx, s.Worker, null);
+        Assert.Contains(before, r => r.EmployeeId == s.Owner);
+
+        await s.SetAsync(s.Owner, true);
+
+        var after = await EmployeeRepository.ReadSwapCounterpartsAsync(s.Db, s.Tx, s.Worker, null);
+        Assert.Contains(after, r => r.EmployeeId == s.Worker && r.IsRequester);
+        Assert.DoesNotContain(after, r => r.EmployeeId == s.Owner);
+        var own = await EmployeeRepository.ReadSwapCounterpartsAsync(s.Db, s.Tx, s.Owner, null);
+        Assert.Contains(own, r => r.EmployeeId == s.Owner && r.IsRequester);
     }
 
     /// <summary>

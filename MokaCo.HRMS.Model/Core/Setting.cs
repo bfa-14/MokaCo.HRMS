@@ -77,4 +77,16 @@ public class UiSettings
     /// that they get somebody's pay wrong.
     /// </summary>
     public bool ShowPageHelp { get; set; } = true;
+
+    /// <summary>
+    /// Script 134 (ListsShowLeavers): the roster, Daily attendance and the employee dropdowns list people who have left
+    /// again. Absent or anything but "true" means FALSE: a person is listed only for the dates they are employed.
+    /// </summary>
+    public bool ListsShowLeavers { get; set; }
+
+    /// <summary>
+    /// Script 134 (ListsShowExempt): the same lists show people set to "No salary, attendance or roster" (script 124) again.
+    /// Absent or anything but "true" means FALSE. They still get no roster, attendance day or payslip.
+    /// </summary>
+    public bool ListsShowExempt { get; set; }
 }
