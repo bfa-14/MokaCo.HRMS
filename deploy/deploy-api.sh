@@ -9,7 +9,10 @@
 #
 # It does NOT touch: sshd, the firewall, the account password, netplan, or
 # Bitdefender. The only nginx change is adding the "mokaco" site and disabling
-# the stock "default" placeholder page.
+# the stock "default" placeholder page. The fingerprint terminals' /iclock part
+# (sites-available/mokaco-default, set by terminals-forward.sh) is never written
+# here: its position is shown, and nginx is not reloaded when that file is not in
+# the position terminals-forward.sh last set (its state file).
 #
 set -euo pipefail
 SRC="$HOME/src/MokaCo.HRMS"
@@ -21,6 +24,11 @@ WEBROOT=/var/www/mokaco-web
 PORT=5078
 SVC=mokaco-api
 RUNAS=mokaco
+NGINX_DIR=${NGINX_DIR:-/etc/nginx}        # another directory only for tests (tests/deploy/terminals-forward-test.sh)
+TERMINALS_STATE=$NGINX_DIR/mokaco-terminals.state   # written by terminals-forward.sh
+TF=$(dirname "${BASH_SOURCE[0]}")/terminals-forward.sh
+[[ -f "$TF" ]] || TF="$SRC/deploy/terminals-forward.sh"
+[[ -f "$TF" ]] || TF=""
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
@@ -50,17 +58,28 @@ echo "    dotnet: $($DOTNET --version)   node: $(node -v 2>/dev/null || echo non
 command -v nginx >/dev/null || die "nginx is not installed"
 # the sites this project adds itself (enable-https-ip.sh / enable-tls.sh, the website, the test
 # subdomain, the sis stack handed to Caddy by share-ports-with-caddy.sh) are not "other sites"
-others=$(ls /etc/nginx/sites-enabled/ 2>/dev/null | grep -vE '^(default|mokaco|mokaco-default|mokaco-api|mokaco-test|mokanco-site|mokaco-sis)$' || true)
+others=$(ls "$NGINX_DIR/sites-enabled/" 2>/dev/null | grep -vE '^(default|mokaco|mokaco-default|mokaco-api|mokaco-test|mokanco-site|mokaco-sis)$' || true)
 # Only a FIRST install writes the port-80 default_server site that could fight with them (section 6 keeps
 # an existing /etc/nginx/sites-available/mokaco untouched), so on a redeploy they are listed, not a stop.
 if [[ -n "$others" ]]; then
-  if [[ -f /etc/nginx/sites-available/mokaco ]]; then
+  if [[ -f "$NGINX_DIR/sites-available/mokaco" ]]; then
     echo "    other nginx sites on this box (left alone; the mokaco site is kept as it is): $(echo $others)"
   else
     die "nginx already serves other sites on this shared box: $others
      Adding a default_server for the API would fight with them. Show this to Reda before continuing."
   fi
 fi
+# A FIRST install writes a new mokaco site, which serves /iclock with the API on port 80's default. If
+# terminals-forward.sh has moved the terminals (its state file), that would send them back to the HRMS
+# without a word (or clash with mokaco-default): stop before anything changes.
+terminals_pos=$(sed -n 's/^position=//p' "$TERMINALS_STATE" 2>/dev/null | tail -1 || true)
+if [[ ! -f "$NGINX_DIR/sites-available/mokaco" && -n "$terminals_pos" && "$terminals_pos" != hrms ]]; then
+  die "$NGINX_DIR/sites-available/mokaco is missing, and the terminals were set to \"$terminals_pos\" by terminals-forward.sh
+     ($TERMINALS_STATE). A new HRMS site would send /iclock back to the HRMS with the API. Put the site back
+     from its backup first, or run terminals-forward.sh back. Nothing was changed."
+fi
+[[ "$NGINX_DIR" == /etc/nginx ]] || echo "    nginx folder: $NGINX_DIR (a test folder)"
+
 # On a redeploy the port is held by this service itself. Its process is "dotnet", so ss never shows
 # the service's name: compare the listener's PID with the service's main PID instead.
 listening=$(sudo ss -tlnp | grep ":$PORT " || true)
@@ -190,7 +209,7 @@ sudo systemctl restart "$SVC"
 # =============================================================================
 log "configuring nginx"
 # the Upgrade→Connection map must live in http{} scope, so it goes in conf.d
-sudo tee /etc/nginx/conf.d/mokaco-upgrade-map.conf >/dev/null <<'EOF'
+sudo tee "$NGINX_DIR/conf.d/mokaco-upgrade-map.conf" >/dev/null <<'EOF'
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
@@ -254,15 +273,15 @@ map "$mokaco_via_cloudflare:$http_x_forwarded_proto" $mokaco_proto {
     "1:http"  http;
 }
 EOF
-} | sudo tee /etc/nginx/conf.d/mokaco-client-ip.conf >/dev/null
+} | sudo tee "$NGINX_DIR/conf.d/mokaco-client-ip.conf" >/dev/null
 
 # THE SITE IS WRITTEN ON THE FIRST INSTALL ONLY. After it, enable-https-ip.sh / enable-tls.sh add
 # HTTPS to it and enable-env-switch.sh the test switch; rewriting it here on every redeploy would wipe
 # both (and the port-80 default_server below would clash with mokaco-default's).
-if [[ -f /etc/nginx/sites-available/mokaco ]]; then
-  log "keeping the existing nginx site /etc/nginx/sites-available/mokaco"
+if [[ -f "$NGINX_DIR/sites-available/mokaco" ]]; then
+  log "keeping the existing nginx site $NGINX_DIR/sites-available/mokaco"
 else
-sudo tee /etc/nginx/sites-available/mokaco >/dev/null <<EOF
+sudo tee "$NGINX_DIR/sites-available/mokaco" >/dev/null <<EOF
 server {
     listen 80 default_server;
     server_name _;
@@ -315,10 +334,30 @@ sudo chown -R www-data:www-data "$WEBROOT"
 
 fi
 
-sudo ln -sf /etc/nginx/sites-available/mokaco /etc/nginx/sites-enabled/mokaco
-sudo rm -f /etc/nginx/sites-enabled/default        # the stock "Welcome to nginx" page; file stays in sites-available
+sudo ln -sf "$NGINX_DIR/sites-available/mokaco" "$NGINX_DIR/sites-enabled/mokaco"
+sudo rm -f "$NGINX_DIR/sites-enabled/default"        # the stock "Welcome to nginx" page; file stays in sites-available
+# The terminals' /iclock part is not this script's: it is only read. A reload loads every file as it is on
+# disk, so when that file is not in the position terminals-forward.sh last set, nginx is not reloaded here
+# (the API is deployed all the same; nginx keeps what it loaded).
+reload_nginx=1
+if [[ -n "$TF" ]]; then
+  if terminals=$(NGINX_DIR="$NGINX_DIR" bash "$TF" status --brief 2>&1); then
+    echo "    terminals (/iclock): $terminals"
+  elif [[ -f "$TERMINALS_STATE" ]]; then
+    reload_nginx=0
+    warn "terminals (/iclock): $terminals"
+    warn "nginx is NOT reloaded by this run: the terminals' site file is not in the position terminals-forward.sh set.
+     Run: bash $TF status"
+  else
+    echo "    terminals (/iclock): $terminals"
+  fi
+elif [[ -f "$TERMINALS_STATE" ]]; then
+  reload_nginx=0
+  warn "terminals-forward.sh is not beside this script nor in $SRC/deploy, so the terminals' position cannot be
+     checked: nginx is NOT reloaded by this run."
+fi
 sudo nginx -t
-sudo systemctl reload nginx
+if [[ $reload_nginx == 1 ]]; then sudo systemctl reload nginx; fi
 
 # =============================================================================
 # 7. Verify
