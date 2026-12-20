@@ -20,13 +20,23 @@
 #   - The three paths are written where the state file says they go (SITE_STATE, below; W14 of SIS's
 #     docs/plans/ERP_BOOKINGS_V39_1_PLAN.md), so a later full run never points them back to the HRMS by itself.
 #     A full run whose site file and state file disagree (something else wrote the file) stops, nothing changed.
-#   - The pay page (/pay/) may load the bank's gateway host PAY_BANK_HOST. Without it a full run keeps the host the
-#     site file has; the first run takes the bank's TEST host. Live cards need the live host (go-live).
+#     After the first run HRMS_API_PORT and SIS_DOMAIN, when given, must name what the site already uses (where its
+#     paths go, or go back to); another value stops the run before it builds (another copy was meant: SITE_NAME).
+#   - SITE_HOST must be the website the site file already serves: a run for another copy of the website without its
+#     SITE_NAME (the test copy's first-run line below without its first word) stops before it builds, nothing changed.
+#     After its first run a copy's names (SITE_HOST, SITE_WWW) come from its site file when they are not given.
+#   - The pay page (/pay/) may load the bank's gateway host PAY_BANK_HOST: one the HRMS's gateway settings accept
+#     (GatewayAdminService.IsCardGatewayHost: https://<name>.gateway.mastercard.com or
+#     https://<name>-gateway.mastercard.com). Without it a full run keeps the host the site file has (one the HRMS
+#     would refuse stops the run: it is never replaced by itself); the first run takes the bank's TEST host. Live
+#     cards need the live host (go-live).
 #   - public/_headers and public/_redirects are Netlify/Cloudflare files that nginx ignores; their rules are
 #     reproduced below in nginx form.
 #   - If the website's names already resolve to this server, certbot issues their certificate. If not, the site is
 #     installed (self-signed) and waits for DNS.
-#   Safe to re-run (each run = rebuild + atomic swap).
+#   Safe to re-run (each run = rebuild + atomic swap). Every full run tests and reloads nginx, also when the site
+#   file comes out exactly as it was, so a run that stopped (or whose reload failed) after writing the file is
+#   applied by the next one. The state file is written only once the side it names answers the catalogue.
 #
 # THE SWITCH (the bookings cutover: SIS's deploy/README.md "The bookings cutover", step 6 of the sitting and step 5 of
 # the way back; Reda runs it with the owner's OK). No build, no certificate step. It changes only the target of the
@@ -34,8 +44,11 @@
 # for an https target proxy_ssl_server_name / proxy_ssl_name. Origin, X-Forwarded-For, the WebSocket upgrade and the
 # 3600 s read timeout of /hubs/booking and the 16k body limit of the feedback path stay as they are. In order:
 #   1. It reads the three locations. A file with some paths on one side and some on the other (HALF SWITCHED) or
-#      with a path missing is refused with a sentence, never guessed. Already where it was asked to go: nothing is
-#      changed, and it says so.
+#      with a path missing is refused with a sentence, never guessed. Already where it was asked to go: when that
+#      side answers the website's catalogue, nothing is changed and it says so. When it does not, nginx has not loaded
+#      the file (a run stopped, or its reload failed, after writing it): the same steps as below without writing the
+#      file (the name typed, nginx -t, a reload, the checks of 4); if the checks fail, the .before-switch copy is put
+#      back when its paths go where nginx sent them before the reload.
 #   2. SIS: the paths go where nginx already sends SIS's own name (the enabled site whose server_name is
 #      SIS_DOMAIN, its "location /", the https one first; SIS_UPSTREAM names another address), with
 #      Host SIS_DOMAIN (and that TLS name over https): SIS's Caddy answers only for its own name.
@@ -43,29 +56,37 @@
 #   3. It shows where the paths go now and after, and asks you to type the website's name.
 #   4. It copies the file to <file>.before-switch, writes the new one and runs nginx -t. Refused: the copy is put
 #      back and nginx is NOT reloaded. Accepted: reload, then the website must answer /learn and its catalogue must
-#      be answered by the side asked for (SIS's answers carry X-Served-By: sis); if not, the copy is put back and
-#      nginx reloaded again. It prints the lines it changed.
-#   5. It writes the state file and prints SIS's own read-only check, which also prints that file:
+#      be answered by the side asked for (SIS's answers carry X-Served-By: sis). If the reload fails or a check does,
+#      the copy is put back, tested and reloaded; a stop while the new file is in place (Ctrl-C, a dropped session,
+#      kill) puts it back too. Either way it says in words what nginx serves then, and exits 1 (a stop: 129-143). It
+#      prints the lines it changed.
+#   5. Only then (the side asked for answers) it writes the state file, and prints SIS's own read-only check, which
+#      also prints that file:
 #      sudo env BOOKING_SITE_STATE=/etc/mokaco/mokanco-site.booking-target \
 #        bash /opt/sis/SIS_Backend/deploy/booking-site.sh check --expect sis      (--expect hrms after the way back)
 # --status prints the same reading (each location, the state file, the copy, the pay page's bank host, who answers
-# the catalogue) and changes nothing: exit code 0 when the three paths agree with each other and with the state file,
-# 3 when they do not.
+# the catalogue) and changes nothing: exit code 0 when the three paths agree with each other and with the state file
+# and the catalogue is answered by the side they go to; 3 when not, and when the site file or the state file cannot be
+# read as this script writes them (said in a sentence); 1 only for a refused command line or setting.
 #
 # Every change to the site file: the previous file is kept, nginx -t, the previous file is put back when nginx
-# refuses, reload only after a good test, then the site must still answer. Touches only its own nginx site file
+# refuses, reload only after a good test, then the site must still answer (else the previous file is put back, and
+# a failure says what was put back and what nginx serves; a full run also says its build is published already). One
+# run at a time per site (/run/lock/deploy-site-<SITE_NAME>.lock: opened for reading only, made writable by all, so
+# a root run and a user's run never stop each other but by the lock itself). Touches only its own nginx site file
 # (and its link), its copies beside it, its state file and the website's folder; never another site, never sshd,
 # the firewall, netplan, Docker or SIS's files.
 #
 # SETTINGS (environment). The defaults are the live website's.
-#   SITE_HOST       the website's name                          mokanco.com.lb
-#   SITE_WWW        its www name, or none                       www.<SITE_HOST>
+#   SITE_HOST       the website's name                          mokanco.com.lb (a copy: as its site file has it)
+#   SITE_WWW        its www name, or none                       www.<SITE_HOST> (with a site file: as it has it)
 #   SITE_NAME       its nginx site file, in NGINX_DIR/sites-available, linked from sites-enabled    mokanco-site
 #   NGINX_DIR       the nginx folder                            /etc/nginx
 #   SITE_ROOT       the folder the build is published to        /var/www/<SITE_NAME>
 #   SITE_STATE      the state file                              /etc/mokaco/<SITE_NAME>.booking-target
 #   SITE_SRC        the website's source                        ~/src/mokanco-lb
-#   PAY_BANK_HOST   the bank's gateway host the pay page may load (https://<name>.gateway.mastercard.com)
+#   PAY_BANK_HOST   the bank's gateway host the pay page may load (https://<name>.gateway.mastercard.com, or
+#                   https://<name>-gateway.mastercard.com: the hosts the HRMS accepts)
 #   HRMS_API_PORT   the HRMS API's local port                   5078 (the HRMS's test API: 5079); the state file keeps it
 #   SIS_DOMAIN      SIS's own name                              sis.mokanco.com.lb; the state file keeps it
 #   SIS_UPSTREAM    SIS's address, when not the one nginx uses for SIS_DOMAIN (scheme://address:port, no path)
@@ -75,9 +96,11 @@
 #
 # THE TEST COPY OF THE WEBSITE (SIS's docs/plans/ERP_BOOKINGS_PLAN.md 7.6): the same build on its own name, with its
 # own site file, folder, certificate and state file. SITE_HOST and HRMS_API_PORT are needed on its first run, and
-# SIS_DOMAIN on its first switch; after that the site file and the state file remember them:
+# SIS_DOMAIN on its first switch; after that the site file and the state file remember them. SITE_NAME comes first:
+# without it the line is a run of the live website's file, which serves another name, and is refused.
 #   SITE_NAME=mokanco-site-test SITE_HOST=test.mokanco.com.lb SITE_WWW=none HRMS_API_PORT=5079 \
 #     bash ~/src/MokaCo.HRMS/deploy/deploy-site.sh
+#   SITE_NAME=mokanco-site-test bash ~/src/MokaCo.HRMS/deploy/deploy-site.sh                (its later full runs)
 #   SITE_NAME=mokanco-site-test SIS_DOMAIN=test.sis.mokanco.com.lb bash ~/src/MokaCo.HRMS/deploy/deploy-site.sh --switch sis
 #   SITE_NAME=mokanco-site-test bash ~/src/MokaCo.HRMS/deploy/deploy-site.sh --switch hrms
 #
@@ -85,7 +108,7 @@ set -euo pipefail
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit "${DIE_RC:-1}"; }   # --status: 3 (DIE_RC)
 
 USAGE="usage: bash $0 [--status | --switch sis | --switch hrms]"
 MODE=full SIDE=
@@ -135,15 +158,26 @@ done
 [[ -z "${SIS_DOMAIN:-}" || "${SIS_DOMAIN}" =~ $NAME_RE ]] || die "SIS_DOMAIN must be SIS's own name in lower case, such as $DEFAULT_SIS_DOMAIN: \"$SIS_DOMAIN\". Nothing was changed."
 UPSTREAM_RE='^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?$'
 [[ -z "${SIS_UPSTREAM:-}" || "${SIS_UPSTREAM%/}" =~ $UPSTREAM_RE ]] || die "SIS_UPSTREAM must be a scheme, an address and a port, without a path, such as https://127.0.0.1:8443: \"$SIS_UPSTREAM\". Nothing was changed."
-PAY_RE='^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gateway\.mastercard\.com$'
-[[ -z "${PAY_BANK_HOST:-}" || "$PAY_BANK_HOST" =~ $PAY_RE ]] || die "PAY_BANK_HOST must be the bank's gateway host alone, https://<name>.gateway.mastercard.com (no path, no slash): \"$PAY_BANK_HOST\". Nothing was changed."
+# the bank's gateway host: the hosts the HRMS's own gateway settings accept (GatewayAdminService.IsCardGatewayHost:
+# gateway.mastercard.com, <name>.gateway.mastercard.com or <name>-gateway.mastercard.com such as ap-gateway, https, the
+# default port, nothing after the host), written as the HRMS saves it (lower case, no slash at the end, no :443)
+PAY_RE='^https://(([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*([a-z0-9]([a-z0-9-]*[a-z0-9])?\.|[a-z0-9][a-z0-9-]*-))?gateway\.mastercard\.com$'
+pay_host() { local h=${1,,}; while [[ "$h" == */ ]]; do h=${h%/}; done; printf '%s' "${h%:443}"; }
+if [[ -n "${PAY_BANK_HOST:-}" ]]; then
+  [[ "$(pay_host "$PAY_BANK_HOST")" =~ $PAY_RE ]] || die "PAY_BANK_HOST must be the bank's gateway host alone, as the HRMS's gateway settings accept it: https://<name>.gateway.mastercard.com or https://<name>-gateway.mastercard.com (no path, no other port): \"$PAY_BANK_HOST\". Nothing was changed."
+  PAY_BANK_HOST=$(pay_host "$PAY_BANK_HOST")
+fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 # the site file may be root's only; reading never needs more than cat
 rd() { if [[ -r "$1" ]]; then cat -- "$1"; else sudo cat -- "$1"; fi; }
+# The lock file is opened for reading only (flock needs no more), so a file another user's run made (a root run's
+# 0644, say) never stops a run by itself; it is made only when absent, writable by all (in the sticky /run/lock, root's
+# create-open of a user's file is refused, fs.protected_regular).
 take_lock() {
-  exec 9>"$LOCK" || die "The lock file $LOCK could not be opened. Nothing was changed."
+  [[ -e "$LOCK" ]] || ( set -C; umask 000; : > "$LOCK" ) 2>/dev/null || true
+  exec 9<"$LOCK" || die "The lock file $LOCK could not be opened. Nothing was changed."
   flock -n 9 || die "Another deploy-site.sh run for the site $SITE_NAME is running. Nothing was changed."
 }
 resolves_here() { [[ "$(getent hosts "$1" | awk '{print $1}' | head -1)" == "$IP" ]]; }
@@ -353,6 +387,19 @@ def main(cmd, args):
             if os.path.realpath(fname) != skip and fname not in seen:
                 seen.append(fname)
                 print(fname)
+    elif cmd == 'sitehost':
+        # the website a site file serves: the first name of its server with a root, then its one other name (www), "-"
+        # when there is none, "?" when there are several
+        servers = [b for b in every(scan(stdin_lines())) if b['words'] == ['server']]
+        main = [b for b in servers if stmts(b, 'root')]
+        names = [w.lower() for s in stmts(main[0], 'server_name') for w in s['words'][1:]] if main else []
+        if names:
+            others = []
+            for b in servers:
+                for w in [w.lower() for s in stmts(b, 'server_name') for w in s['words'][1:]]:
+                    if w != names[0] and w not in others:
+                        others.append(w)
+            print('%s\t%s' % (names[0], others[0] if len(others) == 1 else ('-' if not others else '?')))
     elif cmd == 'payhost':
         for b in every(scan(stdin_lines())):
             if b['words'] == ['location', '=', '/pay/']:
@@ -444,16 +491,22 @@ host_from_file() {
 
 # --- the state file: where the three paths go (W14). booking-site.sh shows its first five lines. --------------------
 read_state() {
-  S_TARGET="" S_PASS="" S_HOST="" S_TLS="" S_SINCE="" S_HRMS_PASS="" S_SIS_HOST=""
+  S_TARGET="" S_PASS="" S_HOST="" S_TLS="" S_SINCE="" S_HRMS_PASS="" S_SIS_HOST="" S_SITE=""
   [[ -e "$STATE" ]] || return 0
   local text; text=$(rd "$STATE") || die "The state file $STATE cannot be read. Nothing was changed."
   val() { sed -n "s/^$1=//p" <<< "$text" | head -n 1; }
   S_TARGET=$(val target) S_PASS=$(val proxy_pass) S_HOST=$(val host) S_SINCE=$(val written)
   S_HRMS_PASS=$(val hrms_proxy_pass) S_SIS_HOST=$(val sis_host)
+  S_SITE=$(val site | sed -nE 's#^https://([a-z0-9.-]+)( .*)?$#\1#p')
   [[ "$S_TARGET" =~ ^(hrms|sis)$ && "$S_PASS" =~ $UPSTREAM_RE && ( "$S_HOST" == "$OWN_HOST" || "$S_HOST" =~ $NAME_RE ) ]] \
     && [[ -z "$S_HRMS_PASS" || "$S_HRMS_PASS" =~ ^http://127\.0\.0\.1:[0-9]{1,5}$ ]] && [[ -z "$S_SIS_HOST" || "$S_SIS_HOST" =~ $NAME_RE ]] \
     || die "The state file $STATE is not as this script writes it (target=, proxy_pass=, host=): look at it, and put it
 right or remove it (then the site file decides). Nothing was changed."
+  # target= must say where proxy_pass= and host= go (a hand-edited target= would pass for the other side)
+  [[ "$(side_of "$S_PASS" "$S_HOST")" == "$S_TARGET" ]] \
+    || die "The state file $STATE says target=$S_TARGET, but its proxy_pass= and host= go to $(describe "$S_PASS" "$S_HOST"): it
+contradicts itself, so it is not as this script writes it. Look at it, and put it right or remove it (then the site file
+decides). Nothing was changed."
   S_TLS=$(tls_for "$S_PASS" "$S_HOST")
 }
 write_state() {   # side pass host how
@@ -510,47 +563,127 @@ wait_answer() {   # side: up to 10 s for that side to answer the catalogue (a re
   done
   return 1
 }
+side_name() { case "$1" in sis) echo SIS ;; hrms) echo "the HRMS" ;; *) echo "$1" ;; esac; }
+other_side() { if [[ "$1" == sis ]]; then echo hrms; else echo sis; fi; }
+# file_side <file>: "<side> <proxy_pass> <Host>" when the file's three paths all go to one place, else nothing
+file_side() {
+  ( read_paths "$1" && [[ "$R_SIDE" == one ]] && echo "$(side_of "$R_T_PASS" "$R_T_HOST") $R_T_PASS $R_T_HOST" ) 2>/dev/null || true
+}
 
 # --- writing the site file: keep the previous one, nginx -t, put it back when refused, reload, the site must answer ---
+# Until the new file has passed every check, IN_FLIGHT names the copy to put back: a stop then (Ctrl-C, a dropped
+# session, kill) puts it back too, so a stopped run never leaves on disk a file nginx has not taken (the next reload of
+# anything, certbot's renewal say, would apply it unchecked). A run killed outright is caught by the next one: a switch
+# to where the file already goes, and every full run, ask who answers and reload.
+IN_FLIGHT="" IN_FLIGHT_HAD=0 PB_SAID="" NOW_WORDS="" AFTER_WORDS="" ANSWER="" WHY="" WHY_KIND="" RELOADED=0
 nginx_ok() { sudo nginx -t >/dev/null 2>&1; }
-put_back() {   # copy: the previous file back, tested and reloaded
-  sudo cp -p "$1" "$NGX.new"
-  sudo mv -f "$NGX.new" "$NGX"
-  if sudo nginx -t; then
-    sudo systemctl reload nginx
-    wait_learn || warn "after the previous file was put back, https://$HOST/learn does not answer 301 yet: look at nginx now"
-  else
-    warn "THE PREVIOUS FILE ($1) IS BACK BUT NGINX REFUSES IT NOW (above). nginx was not reloaded and keeps serving"
-    warn "the configuration it has. Do not restart nginx; show this to Reda."
+# reload_check side [or-none]: systemctl reload nginx, then /learn must answer 301 and, with a side, the catalogue be
+# answered by that side ("or-none": a catalogue nobody answers only warns). WHY says what failed (empty: all went well),
+# WHY_KIND which check (reload, learn, side); RELOADED=1 once the reload command went through.
+reload_check() {
+  WHY="" WHY_KIND="" RELOADED=0
+  if ! sudo systemctl reload nginx; then WHY="systemctl reload nginx failed (above)" WHY_KIND=reload; return 0; fi
+  RELOADED=1
+  # reload is asynchronous; wait for something only THIS site does: the /learn redirect
+  if ! wait_learn; then WHY="after the reload https://$HOST/learn does not answer 301" WHY_KIND=learn; return 0; fi
+  [[ -n "${1:-}" ]] || return 0
+  wait_answer "$1" && return 0
+  if [[ "${2:-}" == or-none && "${ANSWER%% *}" == none ]]; then
+    warn "the website's catalogue is $(answer_words "$ANSWER"): $(side_name "$1") does not answer it now"
+    return 0
   fi
+  WHY="after the reload the website's catalogue was $(answer_words "$ANSWER"), not by $(side_name "$1")" WHY_KIND=side
 }
-put_site() {   # new-file copy-suffix: writes NGX from new-file; returns after a good reload and /learn
-  local new=$1 copy=$NGX$2 had=0
+# put_back copy what-nginx-serves: the previous file back, tested and reloaded. 0 when all of it went well; PB_SAID says
+# what happened, in words (the truth, also when nginx refuses the file put back).
+put_back() {
+  if ! { sudo cp -p "$1" "$NGX.new" && sudo mv -f "$NGX.new" "$NGX"; }; then
+    PB_SAID="THE PREVIOUS FILE COULD NOT BE PUT BACK (above): $NGX is still the new file and nginx serves $2. The copy is
+$1. Do not restart nginx; show this to Reda."
+    return 1
+  fi
+  if ! sudo nginx -t; then
+    PB_SAID="THE PREVIOUS FILE ($1) IS BACK BUT NGINX REFUSES IT NOW (above): nginx was not reloaded again and keeps
+serving $2. Do not restart nginx; show this to Reda."
+    return 1
+  fi
+  if ! sudo systemctl reload nginx; then
+    PB_SAID="The previous file is back ($1 is the same) and nginx accepts it, but systemctl reload nginx failed again
+(above): nginx keeps serving $2. Look at nginx now (sudo systemctl status nginx); do not restart it without Reda."
+    return 1
+  fi
+  if ! wait_learn; then
+    PB_SAID="The previous file is back ($1 is the same) and nginx was reloaded, but https://$HOST/learn does not answer 301
+yet: look at nginx now."
+    return 1
+  fi
+  PB_SAID="The previous file is back ($1 is the same), nginx accepted it and was reloaded."
+}
+remove_new() {   # what-nginx-serves: a first install's new file and link removed again, tested and reloaded (as put_back)
+  if ! sudo rm -f "$NGX_LINK" "$NGX"; then PB_SAID="THE NEW FILE COULD NOT BE REMOVED (above): look at $NGX now."; return 1; fi
+  if sudo nginx -t && sudo systemctl reload nginx; then PB_SAID="The new site file was removed again and nginx reloaded without it."; return 0; fi
+  PB_SAID="The new site file was removed again, but nginx -t or its reload failed (above): nginx serves $1. Look at nginx now."
+  return 1
+}
+# what a run leaves besides the site file, said after a failed step
+left_words() {
+  if [[ "$MODE" == switch ]]; then echo "The state file $STATE was not changed."
+  elif [[ -n "${PUBLISHED:-}" ]]; then echo "The new build IS published in $ROOT (nginx serves its pages from there without a reload)."
+  else echo "Nothing else was changed."; fi
+}
+# put_site new-file copy-suffix [side [or-none]]: writes NGX from new-file, keeping the previous one as NGX<suffix>;
+# nginx -t, reload, /learn and (with a side) the catalogue. Returns only when all of it went well; anything that fails
+# once the new file is in place puts the previous file back and stops with a sentence that says what nginx serves now.
+put_site() {
+  local new=$1 copy=$NGX$2 had=0 restored=0 serves first
   if sudo test -f "$NGX"; then had=1; sudo cp -p "$NGX" "$copy"; fi
+  IN_FLIGHT=$copy IN_FLIGHT_HAD=$had
   sudo cp "$new" "$NGX.new"
   sudo chmod 644 "$NGX.new"
   sudo mv -f "$NGX.new" "$NGX"
   sudo ln -sf "$NGX" "$NGX_LINK"
   if ! sudo nginx -t; then
     if [[ $had == 1 ]]; then
-      sudo cp -p "$copy" "$NGX.new"; sudo mv -f "$NGX.new" "$NGX"
+      sudo cp -p "$copy" "$NGX.new"; sudo mv -f "$NGX.new" "$NGX"; IN_FLIGHT=""
       die "nginx refused the new site file (above). The previous file is back ($copy is the same) and nginx was not
-reloaded: nothing was changed."
+reloaded. $(left_words)"
     fi
-    sudo rm -f "$NGX_LINK" "$NGX"
-    die "nginx refused the new site file (above). It was removed again and nginx was not reloaded: nothing was changed."
+    sudo rm -f "$NGX_LINK" "$NGX"; IN_FLIGHT=""
+    die "nginx refused the new site file (above). It was removed again and nginx was not reloaded. $(left_words)"
   fi
-  sudo systemctl reload nginx
-  # reload is asynchronous; wait for something only THIS site does: the /learn redirect
-  if ! wait_learn; then
-    if [[ $had == 1 ]]; then
-      warn "after the reload https://$HOST/learn does not answer 301: putting the previous file back"
-      put_back "$copy"
-      die "The website did not answer with the new site file, so the previous one is back. Nothing was changed."
-    fi
+  reload_check "${3:-}" "${4:-}"
+  if [[ $had == 0 && "$WHY_KIND" == learn ]]; then
     warn "https://$HOST/learn does not answer 301 yet (a first install: the checks below say more)"
+    WHY=""
   fi
+  if [[ -z "$WHY" ]]; then IN_FLIGHT=""; return 0; fi
+  warn "$WHY: putting the previous file back"
+  if [[ $RELOADED == 1 ]]; then serves="the new file (the reload above went through)"
+  else serves="the configuration it had before this run (the reload above failed)"; fi
+  if [[ $had == 1 ]]; then put_back "$copy" "$serves" && restored=1; else remove_new "$serves" && restored=1; fi
+  IN_FLIGHT=""
+  first=$WHY
+  [[ "$MODE" != switch || "$WHY_KIND" != side ]] || first="$AFTER_WORDS did not answer the website's catalogue"
+  if [[ "$MODE" == switch && $restored == 1 ]]; then
+    wait_answer "$(side_of "$R_T_PASS" "$R_T_HOST")" || true   # the reload takes a moment
+    die "$first, so the previous file is back: the three paths go to $NOW_WORDS as before (the catalogue:
+$(answer_words "$ANSWER")). $(left_words)"
+  fi
+  die "$first. $PB_SAID $(left_words)"
 }
+on_signal() {   # name exit-code: a stop while a new site file is in place and not yet checked puts the previous file back
+  trap '' HUP INT TERM
+  set +e
+  if [[ -n "$IN_FLIGHT" ]]; then
+    warn "stopped ($1) while the new site file was in place and not yet checked: putting the previous file back"
+    if [[ "$IN_FLIGHT_HAD" == 1 ]]; then put_back "$IN_FLIGHT" "what it loaded last"; else remove_new "what it loaded last"; fi
+    warn "$PB_SAID"
+  fi
+  exit "$2"
+}
+trap 'on_signal HUP 129' HUP
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
 changed_lines() {   # old new: the lines that differ, as diff shows them
   diff -U0 "$1" "$2" | sed -n '/^[-+][^-+]/p' | sed 's/^/      /' || true
 }
@@ -597,7 +730,7 @@ Give the address: SIS_UPSTREAM=<scheme://address:port>. Nothing was changed."
 
 # ======================================================================================================== --status ===
 status_mode() {
-  HOST="" WWW=""
+  HOST="" WWW="" DIE_RC=3   # a site file or state file it cannot read as this script writes them: said, exit code 3
   [[ -e "$NGX" ]] || { echo "There is no site file $NGX (SITE_NAME=$SITE_NAME): the website was never deployed here. Nothing was changed."; exit 3; }
   read_paths "$NGX"
   [[ "$R_SIDE" == unreadable || "$R_SIDE" == none ]] || host_from_file
@@ -626,8 +759,25 @@ status_mode() {
     echo "    the copy kept by the last switch: $NGX.before-switch ($(date -r "$NGX.before-switch" '+%Y-%m-%d %H:%M'))"
   fi
   local pay; pay=$(rd "$NGX" | ngxpy payhost 2>/dev/null || true)
-  echo "    the pay page (/pay/) may load the bank's host ${pay:-(none found)}"
-  if [[ -n "$HOST" ]]; then echo "    the website's catalogue: $(answer_words "$(who_answers)")"; fi
+  echo "    the pay page (/pay/) may load the bank's host ${pay:-(none found)}$([[ -z "$pay" || "$(pay_host "$pay")" =~ $PAY_RE ]] || echo " (NOT a bank gateway host the HRMS accepts: a full run stops until PAY_BANK_HOST names one)")"
+  if [[ -n "$HOST" ]]; then
+    local answer side=""
+    answer=$(who_answers)
+    echo "    the website's catalogue: $(answer_words "$answer")"
+    [[ "$R_SIDE" != one && "$R_SIDE" != missing ]] || side=$(side_of "$R_T_PASS" "$R_T_HOST")
+    if [[ ( "$side" == hrms || "$side" == sis ) && "${answer%% *}" != "$side" ]]; then
+      local loud; loud=$(side_name "$side" | tr '[:lower:]' '[:upper:]')
+      if [[ "${answer%% *}" == none ]]; then
+        echo "      NOT BY $loud, where the file sends it: $(side_name "$side") does not answer now, or nginx has not loaded the"
+        echo "      file (a run that stopped before its reload). To load it: $SELF --switch $side (nginx -t, a reload, the checks)"
+      else
+        echo "      NOT BY $loud, where the file sends it: nginx has not loaded the file (a run that stopped, or whose"
+        echo "      reload failed, after writing it). To load it: $SELF --switch $side (nginx -t, a reload, the checks);"
+        echo "      to go back instead: --switch $(other_side "$side")"
+      fi
+      rc=3
+    fi
+  fi
   echo "Nothing was changed."
   exit "$rc"
 }
@@ -653,12 +803,15 @@ others go. Then switch. Nothing was changed." ;;
   # before anything else reads nginx (SIS's address comes from nginx -T): nginx must accept what it has now
   nginx_ok || { sudo nginx -t || true; die "nginx already refuses its configuration (above), before any change by this script: fix that first. Nothing was changed."; }
   if [[ "$SIDE" == hrms ]]; then hrms_target; else sis_target; fi
-  local now after
-  now=$(describe "$R_T_PASS" "$R_T_HOST") after=$(describe "$T_PASS" "$T_HOST")
+  NOW_WORDS=$(describe "$R_T_PASS" "$R_T_HOST") AFTER_WORDS=$(describe "$T_PASS" "$T_HOST")
 
   if [[ "$R_T_PASS|$R_T_HOST|$R_T_TLS" == "$T_PASS|$T_HOST|$T_TLS" ]]; then
-    log "the three booking paths of https://$HOST already go to $now: nothing to change"
+    # the file already says so; nginx must also serve it (a run stopped or failed between writing it and the reload)
+    ANSWER=$(who_answers)
+    if [[ "${ANSWER%% *}" != "$SIDE" ]]; then reload_written_file; fi
+    log "the three booking paths of https://$HOST already go to $NOW_WORDS: nothing to change"
     print_paths
+    echo "    the catalogue is $(answer_words "$ANSWER")."
     if [[ "$S_PASS|$S_HOST|$S_TARGET" != "$T_PASS|$T_HOST|$SIDE" ]]; then
       write_state "$SIDE" "$T_PASS" "$T_HOST" "--switch $SIDE (the paths were already there)"
       echo "    the state file $STATE did not say so: it says target=$SIDE now (the only change)."
@@ -667,7 +820,33 @@ others go. Then switch. Nothing was changed." ;;
     exit 0
   fi
 
-  local site_test=0 sis_test=0
+  confirm_switch "now:   its three booking paths go to $NOW_WORDS"
+  local before=$WORK/before new=$WORK/new out
+  rd "$NGX" > "$before"
+  out=$(ngxpy retarget "$T_PASS" "$T_HOST" "$T_TLS" < "$before" 2>&1 > "$new") \
+    || die "The booking locations of $NGX are not as this script writes them: $out. Nothing was changed."
+
+  log "switching: the previous file is kept as $NGX.before-switch; nginx -t"
+  # reload, /learn and the catalogue answered by the side asked for; anything else puts the copy back and stops
+  put_site "$new" .before-switch "$SIDE"
+  # the side the paths leave is remembered too (the way back of a test website needs its HRMS address)
+  case "$(side_of "$R_T_PASS" "$R_T_HOST")" in
+    hrms) S_HRMS_PASS=$R_T_PASS ;;
+    sis) S_SIS_HOST=$R_T_HOST ;;
+  esac
+  write_state "$SIDE" "$T_PASS" "$T_HOST" "--switch $SIDE"
+
+  log "switched: the three booking paths of https://$HOST now go to $AFTER_WORDS"
+  read_paths "$NGX"
+  print_paths
+  echo "    The lines that changed (the copy $NGX.before-switch, then the new file):"
+  changed_lines "$before" "$NGX"
+  echo "    nginx -t was good and nginx reloaded; https://$HOST/learn answers 301; the catalogue was $(answer_words "$ANSWER")."
+  switch_done
+}
+# confirm_switch now-line: what changes, then the website's name typed (or SITE_CONFIRM); /learn must answer before it
+confirm_switch() {
+  local site_test=0 sis_test=0 typed=""
   [[ "$HOST" == test.* || "$HOST" == test-* || "$HOST" == *-test.* ]] && site_test=1
   [[ "$T_HOST" == test.* ]] && sis_test=1
   if [[ "$SIDE" == sis && $site_test != "$sis_test" ]]; then
@@ -676,10 +855,9 @@ others go. Then switch. Nothing was changed." ;;
   fi
   echo
   echo "The website https://$HOST (nginx site file $NGX):"
-  echo "  now:   its three booking paths go to $now"
-  echo "  after: they go to $after$([[ "$T_TLS" == - ]] || echo ", TLS name $T_TLS")"
+  echo "  $1"
+  echo "  after: they go to $AFTER_WORDS$([[ "$T_TLS" == - ]] || echo ", TLS name $T_TLS")"
   [[ "$SIDE" != sis ]] || echo "         (SIS's address: $T_FROM)"
-  local typed=""
   if [[ -t 0 ]]; then
     read -r -p "Type the website's name ($HOST) to go on: " typed || true
   elif [[ -n "${SITE_CONFIRM:-}" ]]; then
@@ -688,35 +866,59 @@ others go. Then switch. Nothing was changed." ;;
     die "--switch asks for the website's name in a terminal (without one: SITE_CONFIRM=$HOST). Nothing was changed."
   fi
   [[ "$typed" == "$HOST" ]] || die "Cancelled: \"$typed\" is not $HOST. Nothing was changed."
-
   learn_answers || die "https://$HOST/learn does not answer 301 now, before any change: look at nginx first. Nothing was changed."
-  local before=$WORK/before new=$WORK/new out
-  rd "$NGX" > "$before"
-  out=$(ngxpy retarget "$T_PASS" "$T_HOST" "$T_TLS" < "$before" 2>&1 > "$new") \
-    || die "The booking locations of $NGX are not as this script writes them: $out. Nothing was changed."
-
-  log "switching: the previous file is kept as $NGX.before-switch; nginx -t"
-  put_site "$new" .before-switch
-  if ! wait_answer "$SIDE" || ! learn_answers; then
-    warn "after the reload the website's catalogue was $(answer_words "$ANSWER"), not by $([[ $SIDE == sis ]] && echo SIS || echo 'the HRMS'): putting the previous file back"
-    put_back "$NGX.before-switch"
-    wait_answer "$(side_of "$R_T_PASS" "$R_T_HOST")" || true
-    die "$after did not answer the website's catalogue, so the previous file is back: the three paths go to $now as
-before (the catalogue: $(answer_words "$(who_answers)")). Nothing was changed."
-  fi
-  # the side the paths leave is remembered too (the way back of a test website needs its HRMS address)
-  case "$(side_of "$R_T_PASS" "$R_T_HOST")" in
-    hrms) S_HRMS_PASS=$R_T_PASS ;;
-    sis) S_SIS_HOST=$R_T_HOST ;;
-  esac
-  write_state "$SIDE" "$T_PASS" "$T_HOST" "--switch $SIDE"
-
-  log "switched: the three booking paths of https://$HOST now go to $after"
-  read_paths "$NGX"
+}
+# The site file already sends the paths where --switch was asked to send them, but the catalogue is not answered by that
+# side (ANSWER): nginx has not loaded the file (a run stopped, or its reload failed, after writing it). The same steps as
+# a switch, without writing the file: the name typed, nginx -t, a reload, /learn and the catalogue answered by the side
+# asked for, then the state file. If a check fails, the copy the last switch kept is put back when its paths go where
+# nginx sent them before (and the state file says so too, or there is none). It ends the run either way.
+reload_written_file() {
+  local was=${ANSWER%% *} before=$ANSWER copy="" c_side="" c_pass="" c_host="" serves
   print_paths
-  echo "    The lines that changed (the copy $NGX.before-switch, then the new file):"
-  changed_lines "$before" "$NGX"
-  echo "    nginx -t was good and nginx reloaded; https://$HOST/learn answers 301; the catalogue was $(answer_words "$ANSWER")."
+  warn "the site file already sends the three booking paths to $AFTER_WORDS, but the catalogue is $(answer_words "$ANSWER"):"
+  warn "nginx has not loaded the file (an earlier run stopped, or its reload failed, after writing it)."
+  confirm_switch "now:   nginx still serves what it had before the file was written (the catalogue is $(answer_words "$ANSWER"))"
+  if [[ -f "$NGX.before-switch" ]]; then
+    read -r c_side c_pass c_host <<< "$(file_side "$NGX.before-switch")" || true
+    if [[ ( "$was" == hrms || "$was" == sis ) && "$c_side" == "$was" && ( -z "$S_TARGET" || "$S_TARGET" == "$was" ) ]]; then
+      copy=$NGX.before-switch
+    fi
+  fi
+  if ! sudo nginx -t; then
+    die "nginx refuses its configuration now (above): it was not reloaded, and the site file is as it was. $(left_words)"
+  fi
+  log "nginx -t was good: reloading nginx, so that it serves the site file"
+  IN_FLIGHT=$copy IN_FLIGHT_HAD=1
+  reload_check "$SIDE"
+  if [[ -n "$WHY" ]]; then
+    IN_FLIGHT=""
+    if [[ -z "$copy" ]]; then
+      die "$WHY. nginx serves $([[ $RELOADED == 1 ]] && echo "the site file as it is (its paths to $AFTER_WORDS)" || echo "what it had before (the reload failed)"),
+and no copy of what it served before is there to put back. Look at $(side_name "$SIDE") now, or go back:
+$SELF --switch $(other_side "$SIDE"). $(left_words)"
+    fi
+    warn "$WHY: putting back $copy (its paths go to $(side_name "$was"), as nginx served them before this reload)"
+    if [[ $RELOADED == 1 ]]; then serves="the site file as it was (its paths to $AFTER_WORDS)"
+    else serves="what it had before (the reload above failed)"; fi
+    if put_back "$copy" "$serves"; then
+      wait_answer "$was" || true   # the reload takes a moment
+      die "$WHY, so the copy the last switch kept is back: the three paths go to $(describe "$c_pass" "$c_host") as before
+(the catalogue: $(answer_words "$ANSWER")). $(left_words)"
+    fi
+    die "$WHY. $PB_SAID $(left_words)"
+  fi
+  IN_FLIGHT=""
+  [[ "$was" != hrms ]] || S_HRMS_PASS=${c_pass:-$S_HRMS_PASS}
+  [[ "$was" != sis ]] || S_SIS_HOST=${c_host:-$S_SIS_HOST}
+  write_state "$SIDE" "$T_PASS" "$T_HOST" "--switch $SIDE (the file was there; nginx reloaded)"
+  log "reloaded: nginx serves the site file, and the three booking paths of https://$HOST go to $AFTER_WORDS"
+  print_paths
+  echo "    before the reload the catalogue was $(answer_words "$before"); now it is $(answer_words "$ANSWER")."
+  echo "    nginx -t was good and nginx reloaded; https://$HOST/learn answers 301. The site file was not changed."
+  switch_done
+}
+switch_done() {   # the closing lines of a switch: the state file, SIS's own check, the way back
   echo "    The state file $STATE says target=$SIDE: a full run of this script keeps it."
   echo
   # SIS's own read-only check: the copy of SIS whose name the paths go to (or came from); its testing copy for a test. name
@@ -734,15 +936,38 @@ before (the catalogue: $(answer_words "$(who_answers)")). Nothing was changed."
 [[ "$MODE" == switch ]] && switch_mode
 
 # ======================================================================================================= a full run ===
+# The website a site file already serves (and its www name): SITE_HOST must be that one, so that a run meant for
+# another copy of the website (its first-run line without SITE_NAME) never rewrites this one. Not given, the names come
+# from the site file (the live website's: the default name).
+FILE_HOST="" FILE_WWW="" NAMES_FROM=""
+if [[ -e "$NGX" ]]; then
+  IFS=$'\t' read -r FILE_HOST FILE_WWW < <(rd "$NGX" | ngxpy sitehost 2>/dev/null || true) || true
+  [[ -n "$FILE_HOST" ]] || die "Which website the site file $NGX serves cannot be read from it (no server with a root and a
+server_name): not as this script writes it. Look at the file. Nothing was changed."
+  if [[ "$SITE_NAME" != "$LIVE_SITE" && -z "${SITE_HOST:-}" ]]; then SITE_HOST=$FILE_HOST NAMES_FROM=1; fi
+fi
 if [[ "$SITE_NAME" != "$LIVE_SITE" && ( -z "${SITE_HOST:-}" || "$SITE_HOST" == "$DEFAULT_HOST" ) ]]; then
   die "$SITE_NAME is not the live website's site file: give its own name, SITE_HOST=<the website's name> (the test copy:
 test.mokanco.com.lb). Nothing was changed."
 fi
 HOST=${SITE_HOST:-$DEFAULT_HOST}
 [[ "$HOST" =~ $NAME_RE ]] || die "SITE_HOST must be the website's name in lower case: \"$HOST\". Nothing was changed."
-WWW=${SITE_WWW:-www.$HOST}
+if [[ -n "$FILE_HOST" && "$FILE_HOST" != "$HOST" ]]; then
+  die "This run is for the website $HOST$([[ -n "${SITE_HOST:-}" ]] && echo " (SITE_HOST)" || echo " (the default: no SITE_HOST)"), but the site file $NGX
+(SITE_NAME=$SITE_NAME) is the website $FILE_HOST: this run would give that website's file, folder and state file to
+$HOST. Another copy of the website has its own site file: give its name first, SITE_NAME=<its site file> (the test copy:
+SITE_NAME=mokanco-site-test SITE_HOST=$HOST ...). Nothing was changed."
+fi
+if [[ -z "${SITE_WWW:-}" && -n "$FILE_WWW" && "$FILE_WWW" != "?" ]]; then
+  WWW=$FILE_WWW
+  [[ "$WWW" != - ]] || WWW=""
+  [[ "$WWW" == "www.$HOST" ]] || NAMES_FROM=1
+else
+  WWW=${SITE_WWW:-www.$HOST}
+fi
 [[ "$WWW" != none ]] || WWW=""
 [[ -z "$WWW" || "$WWW" =~ $NAME_RE ]] || die "SITE_WWW must be a name or none: \"$WWW\". Nothing was changed."
+[[ -z "$NAMES_FROM" ]] || echo "    the website's names, from its site file: $HOST$([[ -n "$WWW" ]] && echo " and $WWW" || echo " (no www name)")"
 API=${PUBLIC_BOOKING_API:-https://$HOST}
 API_HOST=${API#https://}
 SAME_ORIGIN=0; [[ "$API_HOST" == "$HOST" ]] && SAME_ORIGIN=1
@@ -761,6 +986,10 @@ take_lock
 
 # --- 0. before building: where the three paths go, the pay page's bank host, no other site with this name -------------
 read_state
+if [[ -n "$S_SITE" && "$S_SITE" != "$HOST" ]]; then
+  die "This run is for the website $HOST, but the state file $STATE is the website $S_SITE's (its site= line): give
+the other copy its own site file first, SITE_NAME=<its site file>. Nothing was changed."
+fi
 T_PASS="" T_HOST="" T_SIDE="" T_WHY=""
 if [[ -e "$NGX" ]]; then
   read_paths "$NGX"
@@ -782,16 +1011,41 @@ elif [[ -e "$NGX" && ( "$R_SIDE" == one || "$R_SIDE" == missing ) ]]; then
   [[ "$T_SIDE" != other ]] || die "The booking paths of $NGX go to $(describe "$R_T_PASS" "$R_T_HOST"), which is neither the HRMS nor SIS, and
 there is no state file: decide with $SELF --switch hrms (or --switch sis), then run this again. Nothing was changed."
   T_PASS=$R_T_PASS T_HOST=$R_T_HOST T_WHY="the site file (there was no state file yet)"
-  if [[ "$T_SIDE" == hrms && -n "${HRMS_API_PORT:-}" && "$T_PASS" != "http://127.0.0.1:$HRMS_API_PORT" ]]; then
-    warn "HRMS_API_PORT=$HRMS_API_PORT is not used: the site file's paths go to $T_PASS, and only --switch hrms changes that"
-  fi
 else
   hrms_target
   T_SIDE=hrms T_WHY="a first install"
 fi
-if [[ -n "$S_TARGET" && -n "${HRMS_API_PORT:-}${SIS_DOMAIN:-}${SIS_UPSTREAM:-}" ]]; then
-  warn "HRMS_API_PORT / SIS_DOMAIN / SIS_UPSTREAM are not used by a full run: the state file decides; --switch changes it"
+# A full run never moves the paths (W14), so after the first run HRMS_API_PORT and SIS_DOMAIN must name what this site
+# already uses (where its paths go, or where its way back goes): another value means another copy of the website was
+# meant (SITE_NAME), or a switch.
+if [[ "$T_WHY" != "a first install" ]]; then
+  if [[ -n "${HRMS_API_PORT:-}" ]]; then
+    if [[ "$T_SIDE" == hrms ]]; then known=$T_PASS uses="the booking paths of $NGX go to $T_PASS (from $T_WHY)"
+    else known=${S_HRMS_PASS:-} uses="the HRMS address the paths of $NGX go back to is ${S_HRMS_PASS:-} (the state file)"; fi
+    if [[ -z "$known" ]]; then
+      warn "HRMS_API_PORT=$HRMS_API_PORT is not used by a full run: the paths go to SIS, and --switch hrms uses it"
+    elif [[ "$known" != "http://127.0.0.1:$HRMS_API_PORT" ]]; then
+      die "HRMS_API_PORT=$HRMS_API_PORT, but $uses:
+a full run never moves them, so this run would leave the website $HOST on $known. If another copy of the website
+was meant, give its site file first: SITE_NAME=<its site file> (the test copy: mokanco-site-test). To move them on
+purpose: HRMS_API_PORT=$HRMS_API_PORT $SELF --switch hrms. Nothing was changed."
+    fi
+  fi
+  if [[ -n "${SIS_DOMAIN:-}" ]]; then
+    if [[ "$T_SIDE" == sis ]]; then known=$T_HOST uses="the booking paths of $NGX go to SIS as $T_HOST (from $T_WHY)"
+    else known=${S_SIS_HOST:-} uses="the SIS that --switch sis sends the paths of $NGX to is ${S_SIS_HOST:-} (the state file)"; fi
+    if [[ -z "$known" ]]; then
+      warn "SIS_DOMAIN=$SIS_DOMAIN is not used by a full run: the paths go to the HRMS, and the first --switch sis uses it"
+    elif [[ "$known" != "$SIS_DOMAIN" ]]; then
+      die "SIS_DOMAIN=$SIS_DOMAIN, but $uses:
+a full run never moves them. If another copy of the website was meant, give its site file first: SITE_NAME=<its site
+file>. To move them on purpose: SIS_DOMAIN=$SIS_DOMAIN $SELF --switch sis. Nothing was changed."
+    fi
+  fi
+elif [[ -n "${SIS_DOMAIN:-}" ]]; then
+  warn "SIS_DOMAIN=$SIS_DOMAIN is not used by a full run: the paths go to the HRMS, and the first --switch sis uses it"
 fi
+[[ -z "${SIS_UPSTREAM:-}" ]] || warn "SIS_UPSTREAM is not used by a full run: the paths go where the state file says; --switch changes it"
 if [[ "$SAME_ORIGIN" == 0 && "$T_SIDE" == sis ]]; then
   die "PUBLIC_BOOKING_API=$API is another host, so this site would forward no booking path, but the state file says they
 go to SIS: switch them back first ($SELF --switch hrms). Nothing was changed."
@@ -802,7 +1056,18 @@ if [[ -n "${PAY_BANK_HOST:-}" ]]; then
 else
   PAY="" PAY_WHY=""
   if [[ -e "$NGX" ]]; then PAY=$(rd "$NGX" | ngxpy payhost 2>/dev/null || true); PAY_WHY="kept from the site file"; fi
-  if [[ -z "$PAY" || ! "$PAY" =~ $PAY_RE ]]; then PAY=$DEFAULT_PAY_HOST PAY_WHY="the bank's TEST host, the first value"; fi
+  # the host the site file has is kept, never replaced by another by itself (the live host by the test one: live cards
+  # would be blocked by the pay page's rules)
+  if [[ -n "$PAY" ]]; then
+    [[ "$(pay_host "$PAY")" =~ $PAY_RE ]] || die "The pay page of $NGX may load $PAY, which is not the bank's gateway host as the HRMS's
+gateway settings accept it (https://<name>.gateway.mastercard.com or https://<name>-gateway.mastercard.com). This script
+does not put another one in its place by itself: give the host to write, PAY_BANK_HOST=https://<the bank's host> $SELF.
+Nothing was changed."
+    PAY=$(pay_host "$PAY")
+  else
+    [[ ! -e "$NGX" ]] || warn "the pay page of $NGX names no bank host: the bank's TEST host is written (live cards: PAY_BANK_HOST)"
+    PAY=$DEFAULT_PAY_HOST PAY_WHY="the bank's TEST host, the first value"
+  fi
 fi
 NGINX_DUMP=$(sudo nginx -T 2>/dev/null) || { sudo nginx -t || true; die "nginx already refuses its configuration (above), before any change by this script: fix that first. Nothing was changed."; }
 OTHERS=$(ngxpy names "$NGX" "$HOST" "$WWW" <<< "$NGINX_DUMP" || true)
@@ -831,6 +1096,7 @@ sudo chown -R www-data:www-data "$ROOT.new"
 [[ -d "$ROOT" ]] && sudo mv "$ROOT" "$ROOT.old"
 sudo mv "$ROOT.new" "$ROOT"
 sudo rm -rf "$ROOT.old"
+PUBLISHED=1   # from here a failure says that the new build is already served
 
 # --- 3. certificate: the real one if certbot already issued it, else self-signed -----------
 # The script owns the whole nginx file and only POINTS at a certificate, so a re-deploy never
@@ -981,17 +1247,21 @@ PROXY
 EOF
 }
 
+# A full run writes the site file it renders, then nginx -t, a reload and the checks (put_site). When the file is already
+# exactly that, it is tested and reloaded all the same, as every full run did before the switch existed: a run that
+# stopped (or whose reload failed) after writing the file is applied by the next one.
 write_nginx() {
-  local text=$WORK/rendered new=$WORK/new out
+  local text=$WORK/rendered new=$WORK/new out side=""
+  [[ $SAME_ORIGIN == 0 ]] || side=$T_SIDE
   render_site > "$text"
   if [[ $SAME_ORIGIN == 1 ]]; then
-    out=$(ngxpy retarget "$T_PASS" "$T_HOST" "$T_TLS" < "$text" 2>&1 > "$new") || die "the booking locations could not be written: $out"
+    out=$(ngxpy retarget "$T_PASS" "$T_HOST" "$T_TLS" < "$text" 2>&1 > "$new") \
+      || die "the booking locations could not be written: $out. The site file was not changed. $(left_words)"
   else
     cp "$text" "$new"
   fi
   if sudo test -f "$NGX" && sudo cmp -s "$new" "$NGX"; then
-    echo "    the site file is already exactly this: nginx is not reloaded"
-    sudo ln -sf "$NGX" "$NGX_LINK"
+    reload_same_file "$side"
     return 0
   fi
   if sudo test -f "$NGX"; then
@@ -999,15 +1269,39 @@ write_nginx() {
     local old=$WORK/old; rd "$NGX" > "$old"
     changed_lines "$old" "$new"
   fi
-  put_site "$new" .before-deploy
+  # a catalogue nobody answers (the API stopped) only warns: the website itself is what a full run puts up
+  put_site "$new" .before-deploy "$side" or-none
+}
+reload_same_file() {   # side: the site file is already what this run writes
+  local before="" linked=0
+  echo "    the site file is already exactly this: nginx -t and a reload all the same (what an earlier run wrote is in effect then)"
+  if [[ "$(readlink -f "$NGX_LINK" 2>/dev/null || true)" != "$(readlink -f "$NGX")" ]]; then sudo ln -sf "$NGX" "$NGX_LINK"; linked=1; fi
+  [[ -z "$1" ]] || before=$(who_answers)
+  if ! sudo nginx -t; then
+    [[ $linked == 0 ]] || sudo rm -f "$NGX_LINK"
+    die "nginx refuses its configuration now (above), so it was not reloaded; the site file is as it was. $(left_words)"
+  fi
+  reload_check "$1" or-none
+  [[ -z "$WHY" ]] || die "$WHY. The site file was already this one, so there is no previous file to put back: look at nginx now
+(sudo systemctl status nginx). $(left_words)"
+  if [[ -n "$1" && "${before%% *}" != "$1" && "${ANSWER%% *}" == "$1" ]]; then
+    echo "    before this reload the catalogue was $(answer_words "$before"): nginx had not loaded the site file (an earlier run"
+    echo "    stopped, or its reload failed, after writing it). Now it is $(answer_words "$ANSWER")."
+  fi
 }
 
 pick_cert
 log "nginx site https://$HOST  (certificate: $CERT_KIND)"
 write_nginx
+# the state file only once the side it names answers the catalogue (a later full run writes it, else)
 if [[ $SAME_ORIGIN == 1 && "$S_TARGET" != "$T_SIDE" ]]; then
-  write_state "$T_SIDE" "$T_PASS" "$T_HOST" "(a full run; from $T_WHY)"
-  echo "    state file $STATE written: target=$T_SIDE"
+  [[ -n "$ANSWER" ]] || ANSWER=$(who_answers)
+  if [[ "${ANSWER%% *}" == "$T_SIDE" ]]; then
+    write_state "$T_SIDE" "$T_PASS" "$T_HOST" "(a full run; from $T_WHY)"
+    echo "    state file $STATE written: target=$T_SIDE"
+  else
+    warn "the state file $STATE is not written yet: $(side_name "$T_SIDE") does not answer the catalogue now (the next full run writes it)"
+  fi
 fi
 
 # --- 5. real certificate, if DNS already points here and we do not have one yet -------------

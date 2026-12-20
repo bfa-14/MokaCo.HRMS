@@ -12,9 +12,13 @@
 # Needs bash, nginx (nginx-light is enough), node, curl, flock, openssl and python3. Run it as root (nginx's test
 # instance and the website's folder ownership); it listens on the loopback only.
 # What it proves: each position and back, a second switch that changes nothing, a refused file put back (a real
-# nginx refusal, nginx already refusing, a target that does not answer), a half-switched file and a missing path
-# refused, a full run after a switch keeping SIS, the state file, the pay page's bank host, the test copy of the
-# website on its own file, and that nothing else in the nginx folder ever changes.
+# nginx refusal, nginx already refusing, a target that does not answer, a reload that fails, a session that drops at
+# the reload, nginx refusing the file put back), a run killed between writing the file and the reload caught by the next
+# one (--status, --switch, a full run), a half-switched file and a missing path refused, a full run after a switch
+# keeping SIS, the state file (one that contradicts itself refused), the pay page's bank host (every host the HRMS
+# accepts, a refused one never replaced by itself), the lock file shared by root and another user, the test copy of the
+# website on its own file (its first-run line without SITE_NAME refused), and that nothing else in the nginx folder
+# ever changes.
 # shellcheck disable=SC2016   # nginx variables and the checks are written literally on purpose
 set -uo pipefail
 
@@ -123,19 +127,30 @@ case "\$1" in
 esac
 exec "\$@"
 EOF
-# nginx: the real one, on this test's folder; ctl/nginx-refuses makes -t and -T fail as if another site were broken
+# nginx: the real one, on this test's folder; ctl/nginx-refuses makes -t and -T fail as if another site were broken,
+# ctl/nginx-refuses-from <n> from the n-th -t or -T on (counted in ctl/nginx-calls)
 cat > "$T/bin/nginx" <<EOF
 #!/usr/bin/env bash
 printf 'nginx %s\n' "\$*" >> "$T/calls.log"
 if [ -f "$T/ctl/nginx-refuses" ]; then
   case " \$* " in *" -t "*|*" -T "*) echo 'nginx: [emerg] an invented error in another site (test)' >&2; exit 1 ;; esac
 fi
+if [ -f "$T/ctl/nginx-refuses-from" ]; then
+  case " \$* " in *" -t "*|*" -T "*)
+    n=\$(( \$(cat "$T/ctl/nginx-calls" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$T/ctl/nginx-calls"
+    [ "\$n" -lt "\$(cat "$T/ctl/nginx-refuses-from")" ] || { echo 'nginx: [emerg] an invented error in another site (test)' >&2; exit 1; } ;;
+  esac
+fi
 exec "$NGINX_BIN" -p "$N/" -c "$N/nginx.conf" -e "$N/error.log" "\$@"
 EOF
+# systemctl: only "reload nginx"; ctl/reload-fails refuses it (nginx.service not active), ctl/hup-at-reload drops the
+# session just as the reload is asked for (SIGHUP to the script, once; the reload does not happen)
 cat > "$T/bin/systemctl" <<EOF
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "\$*" >> "$T/calls.log"
 [ "\$*" = "reload nginx" ] || { echo "NOT A RELOAD: systemctl \$*" >> "$T/calls.log"; exit 1; }
+if [ -f "$T/ctl/reload-fails" ]; then echo "nginx.service is not active, cannot reload. (test)" >&2; exit 1; fi
+if [ -f "$T/ctl/hup-at-reload" ]; then rm -f "$T/ctl/hup-at-reload"; kill -HUP "\$PPID"; exit 1; fi
 exec "$NGINX_BIN" -p "$N/" -c "$N/nginx.conf" -e "$N/error.log" -s reload
 EOF
 printf '#!/usr/bin/env bash\necho "RAN certbot $*" >> "%s/calls.log"\nexit 1\n' "$T" > "$T/bin/certbot"
@@ -297,6 +312,8 @@ only_target_lines_differ() {   # the copy and the file differ only in proxy_pass
   return 0
 }
 state_says() { grep -qxF -- "$1" "${2:-$STATE}"; }
+answered_by() { [ "$(seen "${2:-rooms.example.test}" /api/public/booking/catalog | cut -d" " -f1)" = "who=$1" ]; }
+reload_by_hand() { local before; before=$(workers); "$NGINX_BIN" -p "$N/" -c "$N/nginx.conf" -e "$N/error.log" -s reload 2>/dev/null; settle "$before"; }
 
 # ------------------------------------------------------------------------------------------------ the command line
 echo "The command line"
@@ -388,14 +405,21 @@ check "--status after the switch: SIS, the state agrees, the copy is named, SIS 
 # ------------------------------------------------------------------------------------------------ a full run keeps SIS
 echo "A full run after the switch"
 ds
-check "a full run reads the state file and keeps SIS: the file comes out exactly as the switch wrote it" all 'code 0' \
+check "a full run reads the state file and keeps SIS: the file comes out exactly as the switch wrote it (tested, reloaded)" all 'code 0' \
   'says "booking paths: SIS (https://127.0.0.1:$SIS_P as sis.example.test) (from the state file $STATE)"' \
-  'says "the site file is already exactly this: nginx is not reloaded"' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]' \
+  'says "the site file is already exactly this: nginx -t and a reload all the same"' '[ "$(reloads)" = 1 ]' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]' \
   '[ "$(sum "$STATE")" = "$(sum "$T/switched.state")" ]' 'calls | grep -q "^npm run build$"' 'says "Booking: the website'"'"'s three paths go to SIS"' quiet
 check "... and the paths still reach SIS" all '[ "$(seen rooms.example.test /api/public/booking/catalog)" = "who=sis host=sis.example.test origin=https://rooms.example.test xff=127.0.0.1 sni=sis.example.test" ]'
 HRMS_API_PORT=5078 ds
-check "a full run ignores HRMS_API_PORT once the state file decides (and says so)" all 'code 0' 'says "are not used by a full run: the state file decides"' \
-  '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]'
+check "a full run refuses an HRMS_API_PORT other than the HRMS address the state file keeps, before building" all 'code 1' \
+  'says "HRMS_API_PORT=5078, but the HRMS address the paths of $LIVE go back to is http://127.0.0.1:$HRMS_P (the state file):"' \
+  'says "SITE_NAME=<its site file>"' '! calls | grep -q "^npm"' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]' '[ "$(sum "$STATE")" = "$(sum "$T/switched.state")" ]'
+SIS_DOMAIN=test.sis.example.test ds
+check "... and a SIS_DOMAIN other than the SIS the paths go to" all 'code 1' \
+  'says "SIS_DOMAIN=test.sis.example.test, but the booking paths of $LIVE go to SIS as sis.example.test"' '! calls | grep -q "^npm"'
+HRMS_API_PORT=$HRMS_P SIS_DOMAIN=sis.example.test SIS_UPSTREAM=https://127.0.0.1:$SIS_P ds
+check "the values the site already uses are accepted (SIS_UPSTREAM is not used by a full run, and it says so)" all 'code 0' \
+  'says "SIS_UPSTREAM is not used by a full run"' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]'
 
 echo "The pay page's bank host"
 PAY_BANK_HOST=https://live-bank.gateway.mastercard.com ds
@@ -408,6 +432,25 @@ check "a later full run without it keeps the host the site file has" all 'code 0
   'grep -q "frame-src https://live-bank.gateway.mastercard.com;" "$LIVE"'
 ds --status
 check "--status names the pay page's bank host" says "the pay page (/pay/) may load the bank's host https://live-bank.gateway.mastercard.com"
+PAY_BANK_HOST=https://AP-Gateway.mastercard.com/ ds
+check "PAY_BANK_HOST takes the hosts the HRMS's gateway settings take (ap-gateway), written as the HRMS saves them" all 'code 0' \
+  'says "pay page: https://ap-gateway.mastercard.com (PAY_BANK_HOST)"' 'grep -q "frame-src https://ap-gateway.mastercard.com;" "$LIVE"'
+ds
+check "... and a later full run keeps that host (never the test host in its place)" all 'code 0' \
+  'says "pay page: https://ap-gateway.mastercard.com (kept from the site file)"' 'grep -q "frame-src https://ap-gateway.mastercard.com;" "$LIVE"' '! grep -q test-bobsal "$LIVE"'
+PAY_BANK_HOST=https://evilgateway.mastercard.com ds
+check "a host the HRMS refuses is refused (evilgateway.mastercard.com)" all 'code 1' 'says "PAY_BANK_HOST must be the bank'"'"'s gateway host alone"' '! calls | grep -q "^npm"'
+PAY_BANK_HOST=https://gateway.mastercard.com.example.test ds
+check "... and gateway.mastercard.com.<another name>" all 'code 1' 'says "PAY_BANK_HOST must be the bank'"'"'s gateway host alone"'
+cp -p "$LIVE" "$T/pay.site"
+sed -i 's#https://ap-gateway.mastercard.com#https://pay.example.test#g' "$LIVE"
+ds
+check "a site file whose pay page loads a host the HRMS refuses: a full run stops, and never puts another host there by itself" all 'code 1' \
+  'says "The pay page of $LIVE may load https://pay.example.test, which is not the bank'"'"'s gateway host"' '! calls | grep -q "^npm"' \
+  'grep -q "frame-src https://pay.example.test;" "$LIVE"'
+ds --status
+check "--status says that host is not one the HRMS accepts" says "may load the bank's host https://pay.example.test (NOT a bank gateway host the HRMS accepts"
+cp -p "$T/pay.site" "$LIVE"
 PAY_BANK_HOST=https://test-bobsal.gateway.mastercard.com ds
 check "... and it goes back to the test host the same way" all 'code 0' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]'
 
@@ -495,6 +538,81 @@ SITE_CONFIRM=rooms.example.test SIS_DOMAIN=sis.example.test ds --switch sis
 exec 8>&-
 check "a second run at the same time is refused (the lock)" all 'code 1' 'says "Another deploy-site.sh run for the site mokanco-site is running. Nothing was changed."' \
   '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]'
+mkdir -p "$T/lockdir"; chmod 1777 "$T/lockdir"   # as /run/lock
+SITE_LOCK="$T/lockdir/fresh.lock" SITE_CONFIRM=rooms.example.com ds --switch sis
+check "a lock file is made only when absent, open to every user (0666)" all 'code 1' 'says "Cancelled"' '[ "$(stat -c %a "$T/lockdir/fresh.lock")" = 666 ]'
+: > "$T/lockdir/root.lock"; chmod 644 "$T/lockdir/root.lock"   # as an earlier root run left it
+if command -v setpriv >/dev/null; then
+  # another user (nobody): its run gets past the lock and stops at the next step, nginx -t (it cannot read the test's keys)
+  OUT="$(cd "$T/lockdir" && setpriv --reuid=65534 --regid=65534 --clear-groups env PATH="$T/bin:$PATH" HOME="$T/lockdir" TMPDIR="$T/lockdir" \
+    NGINX_DIR="$N" SITE_STATE="$STATE" SITE_LOCK="$T/lockdir/root.lock" SITE_HOST=rooms.example.test SITE_CONFIRM=rooms.example.test \
+    bash "$SCRIPT" --switch sis 2>&1 < /dev/null)"; RC=$?
+  check "another user's run is not stopped by a root run's 0644 lock file (it is opened for reading only)" all 'code 1' \
+    'says_not "could not be opened"' 'says_not "Another deploy-site.sh run"' 'says "nginx already refuses its configuration"' '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]'
+else
+  skipped=$((skipped + 1)); echo "  skip  another user's run and the lock file (setpriv is not installed)"
+fi
+
+echo "A reload that fails or is stopped: the previous file is put back, said in words"
+touch "$T/ctl/reload-fails"; SITE_CONFIRM=rooms.example.test ds --switch sis; rm -f "$T/ctl/reload-fails"
+check "systemctl reload refused: said in words, the previous file put back, the state file unchanged, the HRMS still answers" all 'code 1' \
+  'says "nginx.service is not active"' 'says "systemctl reload nginx failed (above): putting the previous file back"' \
+  'says "and nginx accepts it, but systemctl reload nginx failed again"' 'says "The state file $STATE was not changed."' \
+  '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' '[ "$(sum "$STATE")" = "$(sum "$T/hrms.state")" ]' 'answered_by hrms'
+touch "$T/ctl/hup-at-reload"; SITE_CONFIRM=rooms.example.test ds --switch sis; rm -f "$T/ctl/hup-at-reload"
+check "the session drops at the reload: the previous file is put back on the way out, nothing left half done" all 'code 129' \
+  'says "stopped (HUP) while the new site file was in place and not yet checked: putting the previous file back"' \
+  'says "The previous file is back ($LIVE.before-switch is the same), nginx accepted it and was reloaded."' \
+  '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' '[ "$(sum "$STATE")" = "$(sum "$T/hrms.state")" ]' 'answered_by hrms'
+echo 3 > "$T/ctl/nginx-refuses-from"; rm -f "$T/ctl/nginx-calls"
+SIS_UPSTREAM=http://127.0.0.1:$DEAD_P SITE_CONFIRM=rooms.example.test ds --switch sis
+rm -f "$T/ctl/nginx-refuses-from" "$T/ctl/nginx-calls"
+check "nginx refuses the file put back: it says what nginx serves now, never \"as before\"" all 'code 1' \
+  'says "IS BACK BUT NGINX REFUSES IT NOW (above): nginx was not reloaded again and keeps"' 'says "serving the new file (the reload above went through)"' \
+  'says_not "as before"' 'says "The state file $STATE was not changed."' '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' '[ "$(sum "$STATE")" = "$(sum "$T/hrms.state")" ]'
+reload_by_hand
+check "... (the file on disk is the previous one: a reload by hand brings the HRMS back)" answered_by hrms
+touch "$T/ctl/reload-fails"; PAY_BANK_HOST=https://live-bank.gateway.mastercard.com ds; rm -f "$T/ctl/reload-fails"
+check "a full run whose reload fails: the previous site file is back, and it says the new build IS published (not \"nothing changed\")" all 'code 1' \
+  'says "systemctl reload nginx failed (above)"' 'says "The new build IS published in $T/www/mokanco-site"' 'says_not "Nothing was changed"' \
+  'calls | grep -q "^npm run build$"' '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' '! grep -q live-bank "$LIVE"'
+
+echo "A run killed between writing the file and the reload: the next run notices and reloads"
+# what it leaves: the switched file on disk, its copy, nginx not reloaded (the HRMS answers), the state file not written
+cp -p "$T/hrms.site" "$LIVE.before-switch"; cp -p "$T/switched.site" "$LIVE"
+ds --status
+check "--status: the file says SIS, the HRMS answers, the state file says the HRMS: exit code 3, the reason said" all 'code 3' \
+  'says "IT DISAGREES WITH THE SITE FILE"' 'says "the website'"'"'s catalogue: answered by the HRMS"' 'says "NOT BY SIS, where the file sends it: nginx has not loaded the file"'
+ds
+check "a full run stops (the state file and the site file disagree), before building" all 'code 1' 'says "something else wrote the file"' '! calls | grep -q "^npm"' '[ "$(reloads)" = 0 ]'
+SITE_CONFIRM=rooms.example.test ds --switch sis
+check "--switch sis to the file already there: the name asked, nginx -t, a reload, SIS answers, then the state file" all 'code 0' \
+  'says "nginx has not loaded the file"' 'says "now:   nginx still serves what it had before the file was written"' 'calls | grep -q "^nginx -t$"' '[ "$(reloads)" = 1 ]' \
+  'says "before the reload the catalogue was answered by the HRMS"' 'says "now it is answered by SIS (X-Served-By: sis"' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]' \
+  'state_says target=sis' 'state_says "hrms_proxy_pass=http://127.0.0.1:$HRMS_P"' 'answered_by sis' quiet
+# the same with the state file written too: file and state file say SIS, nginx serves the HRMS file
+cp -p "$T/hrms.site" "$LIVE"; reload_by_hand; cp -p "$T/switched.site" "$LIVE"
+ds --status
+check "--status: file and state file agree on SIS, but the HRMS answers the catalogue: exit code 3" all 'code 3' 'says "it agrees with the site file"' \
+  'says "NOT BY SIS, where the file sends it: nginx has not loaded the file"'
+ds
+check "a full run whose site file is already exactly as it writes it tests and reloads nginx all the same: SIS answers" all 'code 0' \
+  'says "the site file is already exactly this: nginx -t and a reload all the same"' 'says "before this reload the catalogue was answered by the HRMS"' \
+  '[ "$(reloads)" = 1 ]' '[ "$(sum "$LIVE")" = "$(sum "$T/switched.site")" ]' 'answered_by sis'
+ds --status
+check "--status agrees again, exit code 0" all 'code 0' 'says "answered by SIS"'
+SITE_CONFIRM=rooms.example.test ds --switch hrms
+check "back to the HRMS" all 'code 0' '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' 'answered_by hrms'
+cp -p "$STATE" "$T/hrms.state"
+# a file already at a SIS that does not answer, not loaded: after the reload SIS does not answer, so the copy goes back
+sed "s#proxy_pass\( *\)http://127.0.0.1:$HRMS_P;#proxy_pass\1http://127.0.0.1:$DEAD_P;#; s#proxy_set_header\( *\)Host\( *\)\$host;#proxy_set_header\1Host\2sis.example.test;#" \
+  "$T/hrms.site" > "$T/dead-sis.site"
+cp -p "$T/hrms.site" "$LIVE.before-switch"; cp "$T/dead-sis.site" "$LIVE"
+SIS_UPSTREAM=http://127.0.0.1:$DEAD_P SITE_CONFIRM=rooms.example.test ds --switch sis
+check "... and when that side does not answer after the reload, the copy (where nginx sent them before) is put back" all 'code 1' \
+  'says "putting back $LIVE.before-switch (its paths go to the HRMS, as nginx served them before this reload)"' \
+  'says "so the copy the last switch kept is back: the three paths go to the HRMS (http://127.0.0.1:$HRMS_P) as before"' '[ "$(reloads)" = 2 ]' \
+  '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' '[ "$(sum "$STATE")" = "$(sum "$T/hrms.state")" ]' 'answered_by hrms'
 
 # ------------------------------------------------------------------------------------------------ half, missing, disagreeing
 echo "Half switched, a path missing, a site file the state file does not know"
@@ -551,10 +669,30 @@ check "--status says they disagree, exit code 3" all 'code 3' 'says "IT DISAGREE
 SITE_CONFIRM=rooms.example.test ds --switch hrms
 check "--switch decides: back to the HRMS, the file as a full run writes it" all 'code 0' '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' \
   '[ "$(seen rooms.example.test /api/public/booking/catalog | cut -d" " -f1)" = who=hrms ]'
+cp -p "$STATE" "$T/good.state"
+sed -i "s#^proxy_pass=.*#proxy_pass=https://127.0.0.1:$SIS_P#; s#^host=.*#host=sis.example.test#" "$STATE"   # target=hrms kept
+ds --status
+check "a state file whose target= contradicts its proxy_pass= and host=: --status says so, exit code 3" all 'code 3' \
+  'says "says target=hrms, but its proxy_pass= and host= go to SIS (https://127.0.0.1:$SIS_P as sis.example.test)"'
+ds
+check "... and a full run refuses it before building" all 'code 1' 'says "says target=hrms, but its proxy_pass= and host= go to SIS"' '! calls | grep -q "^npm"'
+cp -p "$T/good.state" "$STATE"
+cp -p "$LIVE" "$T/origin.site"
+sed -i '0,/Origin            https:\/\/rooms.example.test;/s//Origin            https:\/\/other.example.test;/' "$LIVE"
+ds --status
+check "--status on locations that do not send one Origin: said, exit code 3 (1 is for a refused command line)" all 'code 3' 'says "do not send one Origin https://<the website>"'
+cp -p "$T/origin.site" "$LIVE"
 
 # ------------------------------------------------------------------------------------------------ the test copy of the website
 echo "The test copy of the website (its own file; SIS's testing site in plain http behind nginx)"
 cp -p "$STATE" "$T/hrms.state"
+# shellcheck disable=SC2034   # read by a check (eval'd)
+WWW_SUM=$(sum "$T/www/mokanco-site/index.html")
+SITE_HOST=test-rooms.example.test SITE_WWW=none HRMS_API_PORT=$HRMST_P ds
+check "the test copy's first-run line without SITE_NAME: refused before building, the live website untouched" all 'code 1' \
+  'says "This run is for the website test-rooms.example.test (SITE_HOST), but the site file $LIVE"' 'says "SITE_NAME=mokanco-site-test SITE_HOST=test-rooms.example.test"' \
+  '! calls | grep -q "^npm"' '[ "$(sum "$LIVE")" = "$(sum "$T/hrms.site")" ]' '[ "$(sum "$STATE")" = "$(sum "$T/hrms.state")" ]' \
+  '[ "$(sum "$T/www/mokanco-site/index.html")" = "$WWW_SUM" ]' '[ ! -e "$TLIVE" ]'
 tds
 check "its first run needs the HRMS API it goes to (never the live one by default)" all 'code 1' 'says "HRMS_API_PORT=5079 for the HRMS'"'"'s test API"' '[ ! -e "$TLIVE" ]'
 SITE_HOST=rooms.example.test HRMS_API_PORT=$HRMST_P tds
@@ -568,6 +706,13 @@ check "the test copy: its own site file, folder, certificate and state file; no 
 check "its paths reach the HRMS's test API with its own Host and Origin" all \
   '[ "$(seen test-rooms.example.test /api/public/booking/catalog)" = "who=hrmstest host=test-rooms.example.test origin=https://test-rooms.example.test xff=127.0.0.1 sni=" ]'
 cp -p "$TLIVE" "$T/test-first.site"
+SITE_HOST="" tds
+check "a later full run of the test copy takes its names from its site file (no SITE_HOST, no SITE_WWW): the file unchanged" all 'code 0' \
+  'says "the website'"'"'s names, from its site file: test-rooms.example.test (no www name)"' '[ "$(sum "$TLIVE")" = "$(sum "$T/test-first.site")" ]' \
+  'state_says "proxy_pass=http://127.0.0.1:$HRMST_P" "$TSTATE"' 'answered_by hrmstest test-rooms.example.test'
+HRMS_API_PORT=$HRMS_P tds
+check "... and it refuses the live HRMS API's port for the test copy, before building" all 'code 1' \
+  'says "HRMS_API_PORT=$HRMS_P, but the booking paths of $TLIVE go to http://127.0.0.1:$HRMST_P"' '! calls | grep -q "^npm"' '[ "$(sum "$TLIVE")" = "$(sum "$T/test-first.site")" ]'
 SITE_CONFIRM=test-rooms.example.test tds --switch sis
 check "the test copy's first switch needs SIS's name (never the live SIS by default)" all 'code 1' 'says "say which SIS it goes to, SIS_DOMAIN=<SIS'"'"'s name>"'
 SIS_DOMAIN=sis.example.test tds --switch sis
