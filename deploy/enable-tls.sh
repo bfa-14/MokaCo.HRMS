@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
 # Run ON THE VM once DNS resolves hrms.mokanco.com.lb to 82.146.175.34:
-#       CERTBOT_EMAIL=you@company.com bash ~/enable-tls.sh
+#       CERTBOT_EMAIL=you@company.com bash ~/src/MokaCo.HRMS/deploy/enable-tls.sh
+# (the synced copy: an older copy of this script elsewhere, such as ~/enable-tls.sh, knows nothing of the
+# terminals' position and would send them back to the HRMS without a word)
 #
 # What it does:
 #   - checks DNS itself and stops with a clear message if it is not ready
@@ -14,10 +16,15 @@
 #     automatic renewal
 #   - replaces the interim self-signed certificate if enable-https-ip.sh was used
 #   - the bare IP redirects to https://hrms.mokanco.com.lb, except /iclock
-#     (fingerprint terminals: plain HTTP, no redirects — see Program.cs)
+#     (fingerprint terminals: plain HTTP, no redirects — see Program.cs). Where
+#     /iclock goes is terminals-forward.sh's: this script writes the part that
+#     script last set (its state file, mokaco-terminals.state; none: the HRMS),
+#     and stops before any change when the file no longer agrees with it or a
+#     run of it did not finish. It holds that script's lock on the nginx folder
+#     from its first change to its last reload (one at a time).
 #   - HSTS (Strict-Transport-Security: max-age one year) on the HTTPS block of
 #     each site it manages — certbot does not add it (QA3). Only that step:
-#       HSTS_ONLY=1 bash ~/enable-tls.sh
+#       HSTS_ONLY=1 bash ~/src/MokaCo.HRMS/deploy/enable-tls.sh
 #
 # Safe to re-run.
 #
@@ -26,15 +33,26 @@ HRMS=${HRMS_HOST:-hrms.mokanco.com.lb}
 API=${API_HOST:-api.mokanco.com.lb}
 IP=82.146.175.34
 PORT=5078
-NGINX_DIR=${NGINX_DIR:-/etc/nginx}        # another directory only for tests of add_hsts
+NGINX_DIR=${NGINX_DIR:-/etc/nginx}        # another directory only for tests (add_hsts, terminals-forward-test.sh)
 SITE=$NGINX_DIR/sites-available/mokaco
 API_SITE=$NGINX_DIR/sites-available/mokaco-api
+DEFAULT_SITE=$NGINX_DIR/sites-available/mokaco-default   # the bare address: the terminals' /iclock and the redirect
+TERMINALS_STATE=$NGINX_DIR/mokaco-terminals.state       # written by terminals-forward.sh
+TF=$(dirname "${BASH_SOURCE[0]}")/terminals-forward.sh
+LONE_COPY=0; [[ -f "$TF" ]] || LONE_COPY=1                # a copy of this script outside the repository (~)
+[[ -f "$TF" ]] || TF="$HOME/src/MokaCo.HRMS/deploy/terminals-forward.sh"
+[[ -f "$TF" ]] || TF=""
 EMAIL=${CERTBOT_EMAIL:-}     # optional: renewal-failure notices go here
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 resolves_here() { [[ "$(getent hosts "$1" | awk '{print $1}' | head -1)" == "$IP" ]]; }
+if [[ $LONE_COPY == 1 ]]; then
+  warn "this enable-tls.sh runs from $(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd), outside the repository: the one to run is
+     ~/src/MokaCo.HRMS/deploy/enable-tls.sh. An old copy like this one may know nothing of the terminals' position
+     (terminals-forward.sh): it would send them back to the HRMS without a word. Remove the copy once this run is over."
+fi
 
 # --- HSTS ----------------------------------------------------------------------------------------
 # add_hsts FILE: one line
@@ -176,8 +194,41 @@ hsts_step() {
     die "nginx -t failed with HSTS added; the sites are back as they were"
   fi
   rm -rf "$bak"
-  sudo systemctl reload nginx
+  terminals_reload_ok || return 0
+  sudo systemctl reload nginx 9<&-
 }
+
+# A reload loads every file as it is on disk. When the terminals' file is no longer in the position
+# terminals-forward.sh last checked (its state file), or a run of it did not finish, say so and do not reload:
+# that change is not this script's to load. Anything else (no state file above all) reloads as it always did.
+terminals_reload_ok() {
+  local line rc=0
+  if [[ ! -f "$TERMINALS_STATE" ]]; then
+    [[ -z "$TF" ]] || echo "    terminals (/iclock): $(NGINX_DIR="$NGINX_DIR" bash "$TF" reload-ok 2>&1 9<&- || true)"
+    return 0
+  fi
+  if [[ -z "$TF" ]]; then
+    warn "terminals-forward.sh is not beside this script nor in ~/src/MokaCo.HRMS/deploy, so the terminals' position
+     cannot be checked: nginx is NOT reloaded by this run (the files are written; nginx -t accepts them)."
+    return 1
+  fi
+  line=$(NGINX_DIR="$NGINX_DIR" bash "$TF" reload-ok 2>&1 9<&-) || rc=$?
+  case $rc in
+    0) echo "    terminals (/iclock): $line"; return 0 ;;
+    3) warn "terminals (/iclock): $line"
+       warn "nginx is NOT reloaded by this run (the files are written; nginx -t accepts them). Run: bash $TF status"
+       return 1 ;;
+    *) warn "terminals (/iclock): the check could not be made ($line); the reload goes on as it always did"
+       return 0 ;;
+  esac
+}
+
+# terminals-forward.sh's lock on the nginx folder (the same one): a change of the terminals, and this script's
+# part, writes and reloads, one at a time. Held to the end of this run.
+exec 9<"$NGINX_DIR"
+if ! flock -w "${TERMINALS_LOCK_WAIT:-120}" 9; then
+  die "another run of terminals-forward.sh, enable-tls.sh or deploy-api.sh has held the lock on $NGINX_DIR for ${TERMINALS_LOCK_WAIT:-120} seconds. Nothing was changed: run this again once it is over."
+fi
 
 if [[ "${HSTS_ONLY:-0}" == 1 ]]; then
   [[ -f "$SITE" ]] || die "$SITE missing — deploy-api.sh has not been run"
@@ -188,7 +239,7 @@ if [[ "${HSTS_ONLY:-0}" == 1 ]]; then
 fi
 
 # --- preconditions ----------------------------------------------------------------
-log "precondition 1/2: DNS"
+log "precondition 1/3: DNS"
 resolves_here "$HRMS" || die "$HRMS resolves to '$(getent hosts "$HRMS" | awk '{print $1}' | head -1)', expected $IP.
      DNS is not ready — the A record must be added at IDM (ns0.idm.net.lb)."
 echo "    $HRMS -> $IP"
@@ -199,10 +250,34 @@ else
   echo "    $API -> not set up (fine: only the public website needs it; skipped)"
 fi
 
-log "precondition 2/2: API answering locally"
+log "precondition 2/3: API answering locally"
 curl -sf -m 5 "http://127.0.0.1:$PORT/health" >/dev/null || die "the API is not answering on 127.0.0.1:$PORT — fix that first"
 [[ -f "$SITE" ]] || die "$SITE missing — deploy-api.sh has not been run"
 command -v certbot >/dev/null || die "certbot not installed — sudo apt-get install -y python3-certbot-nginx"
+
+# The terminals' /iclock part in mokaco-default: the HRMS's own (as always) unless terminals-forward.sh moved them;
+# then the part of that position, read back from the file, which must agree with its state file.
+log "precondition 3/3: where the terminals' pushes (/iclock) go"
+ICLOCK_PART="    location /iclock {
+        proxy_pass         http://127.0.0.1:$PORT;
+        proxy_http_version 1.1;
+        proxy_set_header   Host              \$host;
+        proxy_set_header   X-Forwarded-For   \$mokaco_client_ip;
+        proxy_set_header   X-Forwarded-Proto \$mokaco_proto;
+    }"
+if [[ -n "$TF" ]]; then
+  ICLOCK_PART=$(NGINX_DIR="$NGINX_DIR" bash "$TF" part 9<&-) || die "the terminals' part could not be kept (above). Nothing was changed."
+  if [[ -f "$TERMINALS_STATE" ]]; then
+    echo "    kept as terminals-forward.sh set it: $(sed -n 's/^position=//p' "$TERMINALS_STATE") ($TERMINALS_STATE)"
+  else
+    echo "    the HRMS (terminals-forward.sh has not moved them)"
+  fi
+elif [[ -f "$TERMINALS_STATE" && "$(sed -n 's/^position=//p' "$TERMINALS_STATE")" != hrms ]]; then
+  die "terminals-forward.sh moved the terminals ($TERMINALS_STATE), but it is not beside this script nor in
+     ~/src/MokaCo.HRMS/deploy: their part cannot be kept. Run this script from ~/src/MokaCo.HRMS/deploy. Nothing was changed."
+else
+  echo "    the HRMS (terminals-forward.sh is not here; the state file names no other position)"
+fi
 
 # --- nginx: the HRMS site gets its name ---------------------------------------------------
 log "nginx: server_name $HRMS on the HRMS site"
@@ -215,29 +290,23 @@ grep -q "server_name $HRMS;" "$SITE" || die "could not set server_name in $SITE"
 
 # anything that is not a known name (above all the bare IP) -> https://$HRMS, except /iclock
 log "nginx: bare IP -> https://$HRMS (except /iclock for the terminals)"
-sudo tee /etc/nginx/sites-available/mokaco-default >/dev/null <<EOF
+sudo tee "$DEFAULT_SITE" >/dev/null <<EOF
 server {
     listen 80 default_server;
     server_name _;
 
-    location /iclock {
-        proxy_pass         http://127.0.0.1:$PORT;
-        proxy_http_version 1.1;
-        proxy_set_header   Host              \$host;
-        proxy_set_header   X-Forwarded-For   \$mokaco_client_ip;
-        proxy_set_header   X-Forwarded-Proto \$mokaco_proto;
-    }
+$ICLOCK_PART
 
     location / {
         return 301 https://$HRMS\$request_uri;
     }
 }
 EOF
-sudo ln -sf /etc/nginx/sites-available/mokaco-default /etc/nginx/sites-enabled/mokaco-default
+sudo ln -sf "$DEFAULT_SITE" "$NGINX_DIR/sites-enabled/mokaco-default"
 
 if [[ $WITH_API == 1 ]]; then
   log "nginx: API-only site $API (for the public website)"
-  sudo tee /etc/nginx/sites-available/mokaco-api >/dev/null <<EOF
+  sudo tee "$API_SITE" >/dev/null <<EOF
 # api.mokanco.com.lb — the API alone, for the public website (mokanco-lb).
 # Same Kestrel process as the HRMS site.
 server {
@@ -260,11 +329,11 @@ server {
     }
 }
 EOF
-  sudo ln -sf /etc/nginx/sites-available/mokaco-api /etc/nginx/sites-enabled/mokaco-api
+  sudo ln -sf "$API_SITE" "$NGINX_DIR/sites-enabled/mokaco-api"
 fi
 
 sudo nginx -t
-sudo systemctl reload nginx
+sudo systemctl reload nginx 9<&-
 sleep 2
 
 # --- certificates -------------------------------------------------------------------------
@@ -272,10 +341,10 @@ DOMAINS=(-d "$HRMS"); [[ $WITH_API == 1 ]] && DOMAINS+=(-d "$API")
 log "certbot: certificate for $HRMS$([[ $WITH_API == 1 ]] && echo " and $API")"
 args=(--nginx --non-interactive --agree-tos --redirect --expand "${DOMAINS[@]}")
 if [[ -n "$EMAIL" ]]; then args+=(--email "$EMAIL"); else args+=(--register-unsafely-without-email); fi
-sudo certbot "${args[@]}" || die "certbot failed. If the challenge timed out or was refused, inbound
+sudo certbot "${args[@]}" 9<&- || die "certbot failed. If the challenge timed out or was refused, inbound
      port 80 is not reaching this box from the internet (Globalcom's firewall)."
 
-sudo nginx -t && sudo systemctl reload nginx
+sudo nginx -t && sudo systemctl reload nginx 9<&-
 sleep 2
 
 # --- HSTS: after certbot, which is what makes the blocks HTTPS ----------------------------------
@@ -290,6 +359,7 @@ echo "    https://$HRMS/ HSTS  -> $(curl -sI -m 10 "https://$HRMS/" | grep -i '^
 echo "    http://$HRMS/        -> HTTP $(curl -s -o /dev/null -w '%{http_code}' -m 10 "http://$HRMS/")  (301 = redirect to https, correct)"
 echo "    http://$IP/     -> $(curl -s -o /dev/null -w '%{http_code} -> %{redirect_url}' -m 10 -H "Host: $IP" http://127.0.0.1/)"
 echo "    http://$IP/iclock    -> HTTP $(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Host: $IP" http://127.0.0.1/iclock/cdata)  (anything but 301 = terminals unaffected)"
+[[ -z "$TF" ]] || echo "    terminals (/iclock)  -> $(NGINX_DIR="$NGINX_DIR" bash "$TF" status --brief 2>&1 9<&- || true)"
 echo "    renewal timer        -> $(systemctl is-active certbot.timer 2>/dev/null || echo 'check: systemctl list-timers | grep certbot')"
 
 cat <<EOF
