@@ -277,7 +277,7 @@ $( if [[ $SAME_ORIGIN == 1 ]]; then
   echo "  Check it (400 invalid_input, nothing stored; a 404 means nginx lacks the path):"
   echo "  curl --resolve $HOST:443:127.0.0.1 -sk -X POST https://$HOST/api/public/feedback -H 'Content-Type: application/json' -d '{}'"
 else
-  echo "Booking: the website calls $API. Needs DNS $API_HOST -> $IP and  bash ~/enable-tls.sh,"
+  echo "Booking: the website calls $API. Needs DNS $API_HOST -> $IP and  bash ~/src/MokaCo.HRMS/deploy/enable-tls.sh,"
   echo "  then  bash ~/check-website-link.sh --fix"
 fi )
 EOF

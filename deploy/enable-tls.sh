@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
 # Run ON THE VM once DNS resolves hrms.mokanco.com.lb to 82.146.175.34:
-#       CERTBOT_EMAIL=you@company.com bash ~/enable-tls.sh
+#       CERTBOT_EMAIL=you@company.com bash ~/src/MokaCo.HRMS/deploy/enable-tls.sh
+# (the synced copy: an older copy of this script elsewhere, such as ~/enable-tls.sh, knows nothing of the
+# terminals' position and would send them back to the HRMS without a word)
 #
 # What it does:
 #   - checks DNS itself and stops with a clear message if it is not ready
@@ -17,10 +19,12 @@
 #     (fingerprint terminals: plain HTTP, no redirects — see Program.cs). Where
 #     /iclock goes is terminals-forward.sh's: this script writes the part that
 #     script last set (its state file, mokaco-terminals.state; none: the HRMS),
-#     and stops before any change when the file no longer agrees with it
+#     and stops before any change when the file no longer agrees with it or a
+#     run of it did not finish. It holds that script's lock on the nginx folder
+#     from its first change to its last reload (one at a time).
 #   - HSTS (Strict-Transport-Security: max-age one year) on the HTTPS block of
 #     each site it manages — certbot does not add it (QA3). Only that step:
-#       HSTS_ONLY=1 bash ~/enable-tls.sh
+#       HSTS_ONLY=1 bash ~/src/MokaCo.HRMS/deploy/enable-tls.sh
 #
 # Safe to re-run.
 #
@@ -34,7 +38,8 @@ SITE=$NGINX_DIR/sites-available/mokaco
 API_SITE=$NGINX_DIR/sites-available/mokaco-api
 DEFAULT_SITE=$NGINX_DIR/sites-available/mokaco-default   # the bare address: the terminals' /iclock and the redirect
 TERMINALS_STATE=$NGINX_DIR/mokaco-terminals.state       # written by terminals-forward.sh
-TF=$(dirname "${BASH_SOURCE[0]}")/terminals-forward.sh  # this script is also run from a copy in ~
+TF=$(dirname "${BASH_SOURCE[0]}")/terminals-forward.sh
+LONE_COPY=0; [[ -f "$TF" ]] || LONE_COPY=1                # a copy of this script outside the repository (~)
 [[ -f "$TF" ]] || TF="$HOME/src/MokaCo.HRMS/deploy/terminals-forward.sh"
 [[ -f "$TF" ]] || TF=""
 EMAIL=${CERTBOT_EMAIL:-}     # optional: renewal-failure notices go here
@@ -43,6 +48,11 @@ log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 resolves_here() { [[ "$(getent hosts "$1" | awk '{print $1}' | head -1)" == "$IP" ]]; }
+if [[ $LONE_COPY == 1 ]]; then
+  warn "this enable-tls.sh runs from $(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd), outside the repository: the one to run is
+     ~/src/MokaCo.HRMS/deploy/enable-tls.sh. An old copy like this one may know nothing of the terminals' position
+     (terminals-forward.sh): it would send them back to the HRMS without a word. Remove the copy once this run is over."
+fi
 
 # --- HSTS ----------------------------------------------------------------------------------------
 # add_hsts FILE: one line
@@ -185,27 +195,40 @@ hsts_step() {
   fi
   rm -rf "$bak"
   terminals_reload_ok || return 0
-  sudo systemctl reload nginx
+  sudo systemctl reload nginx 9<&-
 }
 
 # A reload loads every file as it is on disk. When the terminals' file is no longer in the position
-# terminals-forward.sh set (its state file), say so and do not reload: that change is not this script's to load.
+# terminals-forward.sh last checked (its state file), or a run of it did not finish, say so and do not reload:
+# that change is not this script's to load. Anything else (no state file above all) reloads as it always did.
 terminals_reload_ok() {
-  [[ -f "$TERMINALS_STATE" ]] || return 0
-  local line
+  local line rc=0
+  if [[ ! -f "$TERMINALS_STATE" ]]; then
+    [[ -z "$TF" ]] || echo "    terminals (/iclock): $(NGINX_DIR="$NGINX_DIR" bash "$TF" reload-ok 2>&1 9<&- || true)"
+    return 0
+  fi
   if [[ -z "$TF" ]]; then
     warn "terminals-forward.sh is not beside this script nor in ~/src/MokaCo.HRMS/deploy, so the terminals' position
      cannot be checked: nginx is NOT reloaded by this run (the files are written; nginx -t accepts them)."
     return 1
   fi
-  if line=$(NGINX_DIR="$NGINX_DIR" bash "$TF" status --brief 2>&1); then
-    echo "    terminals (/iclock): $line"
-    return 0
-  fi
-  warn "terminals (/iclock): $line"
-  warn "nginx is NOT reloaded by this run (the files are written; nginx -t accepts them). Run: bash $TF status"
-  return 1
+  line=$(NGINX_DIR="$NGINX_DIR" bash "$TF" reload-ok 2>&1 9<&-) || rc=$?
+  case $rc in
+    0) echo "    terminals (/iclock): $line"; return 0 ;;
+    3) warn "terminals (/iclock): $line"
+       warn "nginx is NOT reloaded by this run (the files are written; nginx -t accepts them). Run: bash $TF status"
+       return 1 ;;
+    *) warn "terminals (/iclock): the check could not be made ($line); the reload goes on as it always did"
+       return 0 ;;
+  esac
 }
+
+# terminals-forward.sh's lock on the nginx folder (the same one): a change of the terminals, and this script's
+# part, writes and reloads, one at a time. Held to the end of this run.
+exec 9<"$NGINX_DIR"
+if ! flock -w "${TERMINALS_LOCK_WAIT:-120}" 9; then
+  die "another run of terminals-forward.sh, enable-tls.sh or deploy-api.sh has held the lock on $NGINX_DIR for ${TERMINALS_LOCK_WAIT:-120} seconds. Nothing was changed: run this again once it is over."
+fi
 
 if [[ "${HSTS_ONLY:-0}" == 1 ]]; then
   [[ -f "$SITE" ]] || die "$SITE missing — deploy-api.sh has not been run"
@@ -243,7 +266,7 @@ ICLOCK_PART="    location /iclock {
         proxy_set_header   X-Forwarded-Proto \$mokaco_proto;
     }"
 if [[ -n "$TF" ]]; then
-  ICLOCK_PART=$(NGINX_DIR="$NGINX_DIR" bash "$TF" part) || die "the terminals' part could not be kept (above). Nothing was changed."
+  ICLOCK_PART=$(NGINX_DIR="$NGINX_DIR" bash "$TF" part 9<&-) || die "the terminals' part could not be kept (above). Nothing was changed."
   if [[ -f "$TERMINALS_STATE" ]]; then
     echo "    kept as terminals-forward.sh set it: $(sed -n 's/^position=//p' "$TERMINALS_STATE") ($TERMINALS_STATE)"
   else
@@ -310,7 +333,7 @@ EOF
 fi
 
 sudo nginx -t
-sudo systemctl reload nginx
+sudo systemctl reload nginx 9<&-
 sleep 2
 
 # --- certificates -------------------------------------------------------------------------
@@ -318,10 +341,10 @@ DOMAINS=(-d "$HRMS"); [[ $WITH_API == 1 ]] && DOMAINS+=(-d "$API")
 log "certbot: certificate for $HRMS$([[ $WITH_API == 1 ]] && echo " and $API")"
 args=(--nginx --non-interactive --agree-tos --redirect --expand "${DOMAINS[@]}")
 if [[ -n "$EMAIL" ]]; then args+=(--email "$EMAIL"); else args+=(--register-unsafely-without-email); fi
-sudo certbot "${args[@]}" || die "certbot failed. If the challenge timed out or was refused, inbound
+sudo certbot "${args[@]}" 9<&- || die "certbot failed. If the challenge timed out or was refused, inbound
      port 80 is not reaching this box from the internet (Globalcom's firewall)."
 
-sudo nginx -t && sudo systemctl reload nginx
+sudo nginx -t && sudo systemctl reload nginx 9<&-
 sleep 2
 
 # --- HSTS: after certbot, which is what makes the blocks HTTPS ----------------------------------
@@ -336,7 +359,7 @@ echo "    https://$HRMS/ HSTS  -> $(curl -sI -m 10 "https://$HRMS/" | grep -i '^
 echo "    http://$HRMS/        -> HTTP $(curl -s -o /dev/null -w '%{http_code}' -m 10 "http://$HRMS/")  (301 = redirect to https, correct)"
 echo "    http://$IP/     -> $(curl -s -o /dev/null -w '%{http_code} -> %{redirect_url}' -m 10 -H "Host: $IP" http://127.0.0.1/)"
 echo "    http://$IP/iclock    -> HTTP $(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Host: $IP" http://127.0.0.1/iclock/cdata)  (anything but 301 = terminals unaffected)"
-[[ -z "$TF" ]] || echo "    terminals (/iclock)  -> $(NGINX_DIR="$NGINX_DIR" bash "$TF" status --brief 2>&1 || true)"
+[[ -z "$TF" ]] || echo "    terminals (/iclock)  -> $(NGINX_DIR="$NGINX_DIR" bash "$TF" status --brief 2>&1 9<&- || true)"
 echo "    renewal timer        -> $(systemctl is-active certbot.timer 2>/dev/null || echo 'check: systemctl list-timers | grep certbot')"
 
 cat <<EOF

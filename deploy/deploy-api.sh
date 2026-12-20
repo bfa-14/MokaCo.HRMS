@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run ON THE VM:  bash ~/deploy-api.sh
+# Run ON THE VM:  bash ~/src/MokaCo.HRMS/deploy/deploy-api.sh
 #
 # Builds the MokaCo.HRMS API from ~/src/MokaCo.HRMS, installs it under
 # /opt/mokaco/api as a systemd service on 127.0.0.1:5078, and puts nginx in
@@ -12,7 +12,8 @@
 # the stock "default" placeholder page. The fingerprint terminals' /iclock part
 # (sites-available/mokaco-default, set by terminals-forward.sh) is never written
 # here: its position is shown, and nginx is not reloaded when that file is not in
-# the position terminals-forward.sh last set (its state file).
+# the position terminals-forward.sh last checked (its state file) or a run of it
+# did not finish (the reload holds that script's lock on the nginx folder).
 #
 set -euo pipefail
 SRC="$HOME/src/MokaCo.HRMS"
@@ -73,6 +74,12 @@ fi
 # terminals-forward.sh has moved the terminals (its state file), that would send them back to the HRMS
 # without a word (or clash with mokaco-default): stop before anything changes.
 terminals_pos=$(sed -n 's/^position=//p' "$TERMINALS_STATE" 2>/dev/null | tail -1 || true)
+terminals_pending=$(sed -n 's/^pending=//p' "$TERMINALS_STATE" 2>/dev/null | tail -1 || true)
+if [[ ! -f "$NGINX_DIR/sites-available/mokaco" && -n "$terminals_pending" ]]; then
+  die "$NGINX_DIR/sites-available/mokaco is missing, and a run of terminals-forward.sh $terminals_pending did not finish
+     ($TERMINALS_STATE). A new HRMS site could send /iclock elsewhere without a word: settle that first
+     (terminals-forward.sh status). Nothing was changed."
+fi
 if [[ ! -f "$NGINX_DIR/sites-available/mokaco" && -n "$terminals_pos" && "$terminals_pos" != hrms ]]; then
   die "$NGINX_DIR/sites-available/mokaco is missing, and the terminals were set to \"$terminals_pos\" by terminals-forward.sh
      ($TERMINALS_STATE). A new HRMS site would send /iclock back to the HRMS with the API. Put the site back
@@ -337,27 +344,39 @@ fi
 sudo ln -sf "$NGINX_DIR/sites-available/mokaco" "$NGINX_DIR/sites-enabled/mokaco"
 sudo rm -f "$NGINX_DIR/sites-enabled/default"        # the stock "Welcome to nginx" page; file stays in sites-available
 # The terminals' /iclock part is not this script's: it is only read. A reload loads every file as it is on
-# disk, so when that file is not in the position terminals-forward.sh last set, nginx is not reloaded here
-# (the API is deployed all the same; nginx keeps what it loaded).
+# disk, so when that file is not in the position terminals-forward.sh last checked, or a run of it did not
+# finish, nginx is not reloaded here (the API is deployed all the same; nginx keeps what it loaded). Anything
+# else (no state file above all) reloads as it always did. The check and the reload hold terminals-forward.sh's
+# lock on the nginx folder, so a change of the terminals is never in the middle of them.
 reload_nginx=1
-if [[ -n "$TF" ]]; then
-  if terminals=$(NGINX_DIR="$NGINX_DIR" bash "$TF" status --brief 2>&1); then
-    echo "    terminals (/iclock): $terminals"
-  elif [[ -f "$TERMINALS_STATE" ]]; then
+exec 9<"$NGINX_DIR"
+if ! flock -w "${TERMINALS_LOCK_WAIT:-120}" 9; then
+  if [[ -f "$TERMINALS_STATE" ]]; then
     reload_nginx=0
-    warn "terminals (/iclock): $terminals"
-    warn "nginx is NOT reloaded by this run: the terminals' site file is not in the position terminals-forward.sh set.
-     Run: bash $TF status"
+    warn "a run of terminals-forward.sh or enable-tls.sh has held the lock on $NGINX_DIR for ${TERMINALS_LOCK_WAIT:-120} seconds:
+     nginx is NOT reloaded by this run. Once it is over: bash ${TF:-$SRC/deploy/terminals-forward.sh} status, then sudo systemctl reload nginx"
   else
-    echo "    terminals (/iclock): $terminals"
+    warn "something has held the lock on $NGINX_DIR for ${TERMINALS_LOCK_WAIT:-120} seconds; no state file: the reload goes on as it always did"
   fi
-elif [[ -f "$TERMINALS_STATE" ]]; then
+fi
+if [[ $reload_nginx == 1 && -n "$TF" ]]; then
+  rc=0; terminals=$(NGINX_DIR="$NGINX_DIR" bash "$TF" reload-ok 2>&1 9<&-) || rc=$?
+  case $rc in
+    0) echo "    terminals (/iclock): $terminals" ;;
+    3) reload_nginx=0
+       warn "terminals (/iclock): $terminals"
+       warn "nginx is NOT reloaded by this run: the terminals' site file is not in the position terminals-forward.sh checked.
+     Run: bash $TF status" ;;
+    *) warn "terminals (/iclock): the check could not be made ($terminals); the reload goes on as it always did" ;;
+  esac
+elif [[ $reload_nginx == 1 && -f "$TERMINALS_STATE" ]]; then
   reload_nginx=0
   warn "terminals-forward.sh is not beside this script nor in $SRC/deploy, so the terminals' position cannot be
      checked: nginx is NOT reloaded by this run."
 fi
 sudo nginx -t
-if [[ $reload_nginx == 1 ]]; then sudo systemctl reload nginx; fi
+if [[ $reload_nginx == 1 ]]; then sudo systemctl reload nginx 9<&-; fi
+exec 9<&-
 
 # =============================================================================
 # 7. Verify
@@ -395,7 +414,7 @@ API is up. From your laptop (tunnel up):  http://82.146.175.34/health
 
 Day to day:
   sudo systemctl status $SVC          sudo journalctl -u $SVC -f
-  bash ~/deploy-api.sh                (redeploy after a new sync)
+  bash ~/src/MokaCo.HRMS/deploy/deploy-api.sh   (redeploy after a new sync)
 
 Next: the front end.
 EOF
